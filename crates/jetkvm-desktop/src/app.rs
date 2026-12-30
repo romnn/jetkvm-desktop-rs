@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_client::discovery::Kind;
+use jetkvm_desktop_client::display;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
 use jetkvm_desktop_client::numbers::Load;
 use jetkvm_desktop_client::pairing::PublicKey;
@@ -61,6 +62,7 @@ use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
 use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
 use crate::reach::Drag;
+use crate::resolution;
 use crate::route::Whom;
 use crate::shape::Shape;
 use crate::shortcut::Shortcut;
@@ -157,6 +159,7 @@ pub struct App {
     side: Option<Box<SideWindow>>,
     /// The next launch can use a new address while power controls still name this JetKVM.
     next_address: Option<String>,
+    resolution_change: Option<resolution::Change>,
     /// Whether the side window stays above other windows.
     side_on_top: bool,
     /// Whether the buttons at the top edge show.
@@ -649,6 +652,7 @@ impl App {
             history: History::default(),
             side: None,
             next_address: None,
+            resolution_change: None,
             side_on_top: always_on_top,
             offers_buttons: false,
             tv: streaming,
@@ -703,6 +707,7 @@ impl App {
         self.output = Arc::default();
         self.audio = Arc::default();
         self.displays = Displays::default();
+        self.resolution_change = None;
         self.microphone.withdraw();
         if let Some(hud) = &mut self.hud {
             hud.reset();
@@ -1073,6 +1078,9 @@ impl App {
                     .session
                     .as_ref()
                     .is_some_and(|session| session.kind() == Kind::Computer),
+            resolution_pending: self.resolution_change.as_ref().is_some_and(|change| {
+                change.is_pending(self.shown().map(|picture| picture.size), Instant::now())
+            }),
             displays: self.video_state.guest_displays.clone(),
             missing_display: self.displays.missing(&self.video_state.guest_displays),
             audio: self.audio_controls(),
@@ -2411,8 +2419,18 @@ impl App {
                 settings.mqtt_broker = Some(broker);
             }
             Setting::DirectResolution(resolution) => {
+                let from = self.video.borrow().direct().resolution;
                 self.video
                     .send_modify(|video| video.chosen.resolution = resolution);
+                let to = self.video.borrow().direct().resolution;
+                if from != to {
+                    let now = Instant::now();
+                    self.resolution_change = display::shown_size(&self.video_state.guest_displays)
+                        .zip(self.shown())
+                        .and_then(|(display, picture)| {
+                            resolution::Change::new(display, picture.size, (from, to), now)
+                        });
+                }
                 edits.video.insert(
                     (Way::Direct, "resolution"),
                     resolution.map(|size| size.to_string().into()),

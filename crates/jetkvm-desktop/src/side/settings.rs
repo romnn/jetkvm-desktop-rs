@@ -1,9 +1,9 @@
 //! The Settings tab: what is streamed and how it is shown.
 
-use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, Vec2, pos2, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::address::DeviceAddress;
-use jetkvm_desktop_client::display::GuestDisplay;
+use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::Progress;
 use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_client::video::{Bitrate, Rates, Resolution};
@@ -41,6 +41,8 @@ enum Value<'a> {
         action: Option<Action>,
     },
     Choice(Vec<Choice>),
+    /// A choice whose current value does not show yet.
+    PendingChoice(Vec<Choice>),
     Button {
         /// No other button has it, wherever the list has moved this one meanwhile.
         id: Id,
@@ -55,7 +57,8 @@ enum Value<'a> {
 struct Choice {
     name: String,
     current: bool,
-    action: Action,
+    /// A disabled choice has no action.
+    action: Option<Action>,
 }
 
 /// Says that the settings are not saved, if that is so.
@@ -107,7 +110,7 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
                 .map(|&scaling| Choice {
                     name: capitalized(scaling.name()),
                     current: scaling == snapshot.scaling,
-                    action: Action::Change(Setting::Scaling(scaling)),
+                    action: Some(Action::Change(Setting::Scaling(scaling))),
                 })
                 .collect(),
         ),
@@ -175,7 +178,7 @@ fn window(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec
                     .map(|&theme| Choice {
                         name: <&str>::from(theme).to_owned(),
                         current: theme == snapshot.full_screen_bars,
-                        action: Action::Change(Setting::FullScreenBars(theme)),
+                        action: Some(Action::Change(Setting::FullScreenBars(theme))),
                     })
                     .collect(),
             ),
@@ -340,7 +343,7 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
         let choice = |name: &str, preference| Choice {
             name: name.into(),
             current: ways.preference == preference,
-            action: Action::Prefer(preference),
+            action: Some(Action::Prefer(preference)),
         };
         rows.push(Row {
             name: "Preferred",
@@ -495,27 +498,13 @@ fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
         }
     };
     if snapshot.has_direct_video {
-        let sizes = [(3840, 2160), (2560, 1440), (1920, 1080)]
-            .map(|(width, height)| Resolution { width, height });
-        let size = |r: Resolution| match (r.width, r.height) {
-            (3840, 2160) => "4K".into(),
-            (2560, 1440) => "1440p".into(),
-            (1920, 1080) => "1080p".into(),
-            _ => r.to_string(),
-        };
-        let mut rows = vec![video_choice(
-            "Resolution",
-            unset(Way::Direct),
-            (
-                video.chosen.resolution,
-                video.inherited.and_then(|base| base.resolution),
-            ),
-            &sizes,
-            size,
-            Setting::DirectResolution,
-        )];
+        let (resolution, reason) = resolution_row(snapshot, unset(Way::Direct));
+        let mut rows = vec![resolution];
         rows.extend(rate_rows(snapshot, Way::Direct, unset(Way::Direct)));
         group(ui, "Direct connection", rows, palette, actions);
+        if let Some(reason) = reason {
+            note(ui, &reason, palette);
+        }
     }
     if snapshot.has_jetkvm {
         let mut rows = Vec::from(rate_rows(snapshot, Way::JetKvm, unset(Way::JetKvm)));
@@ -533,6 +522,52 @@ fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
             palette,
         );
     }
+}
+
+/// Returns the row, and why some of its choices are disabled, if they are.
+fn resolution_row(snapshot: &Snapshot, unset: &str) -> (Row<'static>, Option<String>) {
+    let sizes = [(3840, 2160), (2560, 1440), (1920, 1080)]
+        .map(|(width, height)| Resolution { width, height });
+    let name = |size: Resolution| match (size.width, size.height) {
+        (3840, 2160) => "4K".into(),
+        (2560, 1440) => "1440p".into(),
+        (1920, 1080) => "1080p".into(),
+        _ => size.to_string(),
+    };
+    let display = display::shown_size(&snapshot.displays);
+    // A smaller one of them already gives the same picture.
+    let is_useless = |wanted: Resolution| {
+        let is_same = |smaller: &Resolution| {
+            display.is_some_and(|display| display.within(*smaller) == display.within(wanted))
+        };
+        let place = sizes.iter().position(|&size| size == wanted);
+        place.is_some_and(|place| sizes.iter().skip(place + 1).any(is_same))
+    };
+    let video = snapshot.video;
+    let mut row = video_choice(
+        "Resolution",
+        unset,
+        (
+            video.chosen.resolution,
+            video.inherited.and_then(|base| base.resolution),
+        ),
+        &sizes,
+        name,
+        |value| (!value.is_some_and(is_useless)).then_some(Setting::DirectResolution(value)),
+    );
+    row.value = match row.value {
+        Value::Choice(choices) if snapshot.resolution_pending => Value::PendingChoice(choices),
+        value => value,
+    };
+    let reason = display
+        .filter(|_| sizes.into_iter().any(is_useless))
+        .map(|display| {
+            format!(
+                "The other computer's display is {}, so a higher resolution looks the same.",
+                name(display)
+            )
+        });
+    (row, reason)
 }
 
 fn rate_rows(snapshot: &Snapshot, way: Way, unset: &str) -> [Row<'static>; 2] {
@@ -557,7 +592,7 @@ fn rate_rows(snapshot: &Snapshot, way: Way, unset: &str) -> [Row<'static>; 2] {
                 0 => "Automatic".into(),
                 _ => format!("{rate} fps"),
             },
-            |value| Setting::VideoFrameRate(way, value),
+            |value| Some(Setting::VideoFrameRate(way, value)),
         ),
         video_choice(
             "Bitrate",
@@ -568,7 +603,7 @@ fn rate_rows(snapshot: &Snapshot, way: Way, unset: &str) -> [Row<'static>; 2] {
                 0 => "Automatic".into(),
                 _ => format!("{} Mbit/s", rate.mbps()),
             },
-            |value| Setting::VideoBitrate(way, value),
+            |value| Some(Setting::VideoBitrate(way, value)),
         ),
     ]
 }
@@ -579,7 +614,7 @@ fn video_choice<T: Copy + PartialEq>(
     (current, inherited): (Option<T>, Option<T>),
     presets: &[T],
     label: impl Fn(T) -> String,
-    setting: impl Fn(Option<T>) -> Setting,
+    setting: impl Fn(Option<T>) -> Option<Setting>,
 ) -> Row<'static> {
     let mut values = vec![None];
     values.extend(presets.iter().copied().map(Some));
@@ -591,7 +626,7 @@ fn video_choice<T: Copy + PartialEq>(
     let choices = values.into_iter().map(|value| Choice {
         name: value.map_or_else(|| unset.into(), &label),
         current: value == current,
-        action: Action::Change(setting(value)),
+        action: setting(value).map(Action::Change),
     });
     Row {
         name,
@@ -617,10 +652,10 @@ fn displays(snapshot: &Snapshot) -> Option<Row<'static>> {
         Choice {
             name: format!("{name}, {width} × {height}"),
             current: *shown,
-            action: Action::ShowDisplay(ChosenDisplay {
+            action: Some(Action::ShowDisplay(ChosenDisplay {
                 id: id.clone(),
                 name: name.clone(),
-            }),
+            })),
         }
     });
     Some(Row {
@@ -657,6 +692,7 @@ fn group(
                 palette.ink
             },
         );
+        let pending = matches!(value, Value::PendingChoice(_));
         match value {
             Value::Text(text) => {
                 read(ui, row, (title, index), || format!("{name}, {text}"));
@@ -681,13 +717,13 @@ fn group(
             Value::Switch { id, on, action } => {
                 actions.extend(switch(ui, row, id, name, on, action, palette));
             }
-            Value::Choice(choices) => {
+            Value::Choice(choices) | Value::PendingChoice(choices) => {
                 choose(
                     ui,
                     row,
                     (title, name),
                     label.right(),
-                    choices,
+                    (choices, pending),
                     palette,
                     actions,
                 );
@@ -921,7 +957,7 @@ fn choose(
     row: Rect,
     (title, name): (&str, &str),
     label_end: f32,
-    choices: Vec<Choice>,
+    (choices, pending): (Vec<Choice>, bool),
     palette: &Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -932,6 +968,9 @@ fn choose(
         node.set_label(name);
         if let Some(current) = current {
             node.set_value(current.name.as_str());
+        }
+        if pending {
+            node.set_busy();
         }
     });
     let ink = if response.hovered() {
@@ -950,11 +989,11 @@ fn choose(
     );
     if let Some(current) = current {
         let text = match &current.action {
-            Action::ShowDisplay(display) => &display.name,
+            Some(Action::ShowDisplay(display)) => &display.name,
             _ => &current.name,
         };
         let right = icon.left() - 4.0;
-        write_short(
+        let written = write_short(
             ui,
             pos2(right, row.center().y),
             Align2::RIGHT_CENTER,
@@ -962,36 +1001,52 @@ fn choose(
             right - label_end - 8.0,
             ink,
         );
+        if pending {
+            let place = Align2::RIGHT_CENTER
+                .anchor_size(written.left_center() - vec2(8.0, 0.0), Vec2::splat(TEXT));
+            egui::Spinner::new()
+                .color(palette.quiet)
+                .paint_at(ui, place);
+        }
     }
     menu(&response, egui::RectAlign::BOTTOM_END, palette, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for choice in choices {
-            let (face, ink) = if choice.current {
-                (Face::Medium, palette.accent)
-            } else {
-                (Face::Regular, palette.ink)
+            let enabled = choice.action.is_some();
+            let (face, ink) = match (enabled, choice.current) {
+                (false, _) => (Face::Regular, palette.idle),
+                (true, true) => (Face::Medium, palette.accent),
+                (true, false) => (Face::Regular, palette.ink),
             };
             let job = egui::text::LayoutJob::single_section(choice.name, face.format(TEXT, ink));
             let galley = ui.painter().layout_job(job);
             let size = vec2(galley.size().x.max(CHOICE_MIN_WIDTH) + 20.0, 28.0);
-            let (row, response) = ui.allocate_at_least(size, Sense::click());
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (row, response) = ui.allocate_at_least(size, sense);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_role(egui::Role::MenuItemRadio);
+                if !enabled {
+                    node.set_disabled();
+                }
                 node.set_label(galley.text());
                 node.set_toggled(choice.current.into());
             });
-            if response.hovered() {
+            if response.hovered() && enabled {
                 ui.painter()
                     .rect_filled(row, CornerRadius::same(6), palette.on_floating().raised);
             }
             let left = row.left_center() + vec2(10.0, -galley.size().y / 2.0);
             ui.painter().galley(left, galley, ink);
             // The display that is shown can stand in for the one that the user chose before.
-            let counts = !choice.current || matches!(choice.action, Action::ShowDisplay(_));
+            let counts = !choice.current || matches!(choice.action, Some(Action::ShowDisplay(_)));
             if response.clicked() {
                 ui.close();
                 if counts {
-                    actions.push(choice.action);
+                    actions.extend(choice.action);
                 }
             }
         }
@@ -1068,7 +1123,7 @@ mod tests {
             (None, Some(60)),
             &[120, 60, 30],
             |fps| format!("{fps} fps"),
-            |fps| Setting::VideoFrameRate(Way::Direct, fps),
+            |fps| Some(Setting::VideoFrameRate(Way::Direct, fps)),
         );
         let Value::Choice(choices) = row.value else {
             return googletest::fail!("expected a menu for frame rate");
@@ -1081,8 +1136,45 @@ mod tests {
             .or_fail()?;
         assert!(matches!(
             fixed.action,
-            Action::Change(Setting::VideoFrameRate(Way::Direct, Some(60)))
+            Some(Action::Change(Setting::VideoFrameRate(
+                Way::Direct,
+                Some(60)
+            )))
         ));
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_resolution_is_disabled_when_a_smaller_one_looks_the_same() -> googletest::Result<()> {
+        use crate::side::preview::{self, State};
+
+        let mut snapshot = preview::snapshot(State::WithoutJetkvm, std::time::Instant::now());
+        // One from the settings file stays available, whatever the display.
+        snapshot.video.chosen.resolution = Some(Resolution {
+            width: 5120,
+            height: 2880,
+        });
+        for (width, height, disabled) in [
+            (1920, 1080, &["4K", "1440p"][..]),
+            (1921, 1079, &["4K", "1440p"]),
+            (1920, 1200, &["4K"]),
+            // Only 4K shows all of these.
+            (2560, 1600, &[]),
+            (1080, 1920, &[]),
+            (3840, 2160, &[]),
+        ] {
+            snapshot.displays = vec![preview::display_of(width, height)];
+            let (row, reason) = resolution_row(&snapshot, "Automatic");
+            let Value::Choice(choices) = row.value else {
+                return googletest::fail!("expected a menu");
+            };
+            let names = choices.iter().filter(|choice| choice.action.is_none());
+            let names: Vec<_> = names.map(|choice| choice.name.as_str()).collect();
+            expect_that!(names, eq(disabled));
+            expect_that!(reason.is_some(), eq(!disabled.is_empty()));
+        }
+        snapshot.displays.clear();
+        expect_that!(resolution_row(&snapshot, "Automatic").1, none());
         Ok(())
     }
 

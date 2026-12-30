@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::rpc::{METHOD_NOT_FOUND, RpcError};
 use crate::session::{CallError, Session};
+use crate::video::Resolution;
 
 /// A display that OS Services can show.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -28,6 +29,16 @@ pub struct GuestDisplay {
     pub wanted: bool,
     /// Whether the computer cannot capture it, and shows another one instead.
     pub failed: bool,
+}
+
+/// Returns the size of the display that the pictures show, where OS Services says so.
+#[must_use]
+pub fn shown_size(displays: &[GuestDisplay]) -> Option<Resolution> {
+    let shown = displays.iter().find(|display| display.shown)?;
+    Some(Resolution {
+        width: shown.width,
+        height: shown.height,
+    })
 }
 
 /// Asks for display `id`, or the default display without one.

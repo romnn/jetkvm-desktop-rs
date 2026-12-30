@@ -18,6 +18,33 @@ pub struct Resolution {
     pub height: u32,
 }
 
+impl Resolution {
+    /// The size that a display of this size has in the pictures under a viewer's `limit`.
+    ///
+    /// As in OS Services, it keeps the shape, is never larger, and has even sides.
+    #[must_use]
+    pub fn within(self, limit: Self) -> Self {
+        let Self { width, height } = self;
+        let (width, height) = if width <= limit.width && height <= limit.height {
+            (width, height)
+        } else if limit.width.saturating_mul(height) <= limit.height.saturating_mul(width) {
+            (
+                limit.width,
+                height.saturating_mul(limit.width) / width.max(1),
+            )
+        } else {
+            (
+                width.saturating_mul(limit.height) / height.max(1),
+                limit.height,
+            )
+        };
+        Self {
+            width: (width & !1).max(2),
+            height: (height & !1).max(2),
+        }
+    }
+}
+
 impl fmt::Display for Resolution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{}", self.width, self.height)
@@ -39,11 +66,17 @@ impl<'de> Deserialize<'de> for Resolution {
     }
 }
 
+/// The largest picture that OS Services sends to a viewer that sets no limit.
+pub const DEFAULT_RESOLUTION: Resolution = Resolution {
+    width: 3840,
+    height: 2160,
+};
+
 /// Optional resolution, frame rate and bitrate limits for a direct connection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DirectVideo {
-    /// Largest picture size; `None` uses 3840x2160.
+    /// Largest picture size; `None` uses [`DEFAULT_RESOLUTION`].
     pub resolution: Option<Resolution>,
     /// Highest frame rate in pictures a second; `None` uses 60.
     #[serde(default, deserialize_with = "direct_frame_rate")]
@@ -165,5 +198,28 @@ pub async fn set(session: &Session, video: DirectVideo) -> Result<bool, CallErro
         Ok(_) => Ok(true),
         Err(CallError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use super::{DEFAULT_RESOLUTION, Resolution};
+
+    #[gtest]
+    fn a_picture_keeps_the_shape_of_the_display_and_is_never_larger() {
+        let size = |width, height| Resolution { width, height };
+        for (display, limit, picture) in [
+            (size(1920, 1080), DEFAULT_RESOLUTION, size(1920, 1080)),
+            (size(3840, 2160), size(1920, 1080), size(1920, 1080)),
+            (size(2560, 1600), size(2560, 1440), size(2304, 1440)),
+            (size(5120, 1440), DEFAULT_RESOLUTION, size(3840, 1080)),
+            (size(1080, 1920), size(1920, 1080), size(606, 1080)),
+            (size(1367, 769), DEFAULT_RESOLUTION, size(1366, 768)),
+            (size(2560, 1441), size(1920, 1080), size(1918, 1080)),
+        ] {
+            expect_that!(display.within(limit), eq(picture));
+        }
     }
 }

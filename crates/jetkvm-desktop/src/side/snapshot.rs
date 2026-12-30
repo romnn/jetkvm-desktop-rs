@@ -54,6 +54,8 @@ pub struct Snapshot {
     /// The video settings this viewer requests on either way.
     pub video: VideoChoices,
     pub has_direct_video: bool,
+    /// Whether the pictures do not have the resolution yet that the user just chose.
+    pub resolution_pending: bool,
     /// The displays that the computer can show, where this viewer can choose one.
     pub displays: Vec<GuestDisplay>,
     /// The name of the display that the user chose, while the computer has not got it.

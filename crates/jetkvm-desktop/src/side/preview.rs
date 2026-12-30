@@ -13,6 +13,7 @@ use jetkvm_desktop_client::guest::{Progress, VideoRate};
 use jetkvm_desktop_client::network::{Network, Road};
 use jetkvm_desktop_client::power::{DirectAction, Extension, Power, WakeOnLanDevice};
 use jetkvm_desktop_client::state::{GuestInput, GuestOs, VideoState};
+use jetkvm_desktop_client::video::DEFAULT_RESOLUTION;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::Scaling;
 
@@ -376,6 +377,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         paste: None,
         video_rate: (state != State::WithoutJetkvm).then_some(VideoRate::Automatic),
         video: crate::config::VideoChoices::default(),
+        resolution_pending: false,
         has_direct_video: !matches!(
             state,
             State::ThroughJetkvm | State::OlderService | State::Overheating | State::Disconnected
@@ -536,6 +538,16 @@ fn with_question(computer: &Snapshot) -> Snapshot {
     machine.ask(Offer::Computer(DirectAction::Restart));
     snapshot.machine = machine.controls(snapshot.computers.title(), &snapshot.address);
     snapshot
+}
+
+/// The only display of a computer, with this size.
+pub fn display_of(width: u32, height: u32) -> GuestDisplay {
+    GuestDisplay {
+        width,
+        height,
+        shown: true,
+        ..GuestDisplay::default()
+    }
 }
 
 /// The window directly connected to a computer with several displays, whose `missing` one was chosen.
@@ -840,6 +852,38 @@ fn draw_the_displays() -> eyre::Result<()> {
             let file = directory.join(format!("{name}-displays-{what}.png"));
             let mut view = View::new();
             draw(&gpu, &file, SIZE, theme, clicks, |ui, elapsed| {
+                view.show(ui, snapshot, start + elapsed);
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the settings just after the user chose 4K, and for a computer whose display is smaller, light and
+/// dark, to `target/side-window`.
+#[test]
+#[ignore = "draws on a GPU, for a person to look at"]
+fn draw_the_resolutions() -> eyre::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/side-window");
+    std::fs::create_dir_all(&directory)?;
+    let gpu = Gpu::new(wgpu::Features::empty())?;
+    let start = Instant::now();
+    let mut large = snapshot(State::WithoutJetkvm, start);
+    large.displays = vec![display_of(3840, 2160)];
+    large.video.chosen.resolution = Some(DEFAULT_RESOLUTION);
+    let mut small = large.clone();
+    small.displays = vec![display_of(1920, 1080)];
+    large.resolution_pending = true;
+    let size = [SIZE[0], 1200];
+    let settings = below_header(215.0, 22.0);
+    for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
+        for (what, clicks, snapshot) in [
+            ("pending", &[settings][..], &large),
+            ("choice", &[settings, pos2(200.0, 647.0)], &small),
+        ] {
+            let file = directory.join(format!("{name}-resolution-{what}.png"));
+            let mut view = View::new();
+            draw(&gpu, &file, size, theme, clicks, |ui, elapsed| {
                 view.show(ui, snapshot, start + elapsed);
             })?;
         }
