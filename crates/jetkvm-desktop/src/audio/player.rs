@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 
 use super::playout::Playout;
-use super::safety::{self, Guard};
 use super::system::{Stream, System};
 use super::usb::Usb;
-use super::{AudioStatus, DeviceSettings, Output, SessionAudio, Sound};
+use super::{
+    ATTACHED, AudioStatus, DeviceSettings, Output, SessionAudio, Sound, THIS_COMPUTER, Target,
+};
 use crate::{UserEvent, WindowProxy};
 
 /// How long the player waits for a packet before it looks after the output.
@@ -87,12 +88,12 @@ struct Player<'a> {
     window: &'a WindowProxy,
     /// Whether the user muted the audio.
     muted: &'a AtomicBool,
-    usb: Usb,
+    /// Attached USB devices, watched while connected to a JetKVM.
+    usb: Option<Usb>,
     /// The connected device's settings, once read.
     settings: Option<DeviceSettings>,
-    /// Whether the session may have audio, once the settings are read: what to watch for, or
-    /// why not.
-    allowed: Option<Result<Guard, String>>,
+    /// Why audio is off because this session shows this computer.
+    blocked: Option<&'static str>,
     /// The codec the device sends, once a packet arrived.
     codec: Option<AudioCodec>,
     state: State,
@@ -113,9 +114,9 @@ pub fn run(sound: Sound, muted: &AtomicBool, window: &WindowProxy) {
     let mut player = Player {
         window,
         muted,
-        usb: Usb::open(),
+        usb: None,
         settings: None,
-        allowed: None,
+        blocked: None,
         codec: None,
         state: State::Closed {
             retry_at: Instant::now(),
@@ -166,30 +167,51 @@ impl Player<'_> {
     }
 
     fn on_settings(&mut self, settings: DeviceSettings) {
-        let allowed = Guard::check(settings.identity, self.usb.devices());
-        if let Err(reason) = &allowed {
-            tracing::info!(%reason, "audio is off for this session");
+        self.blocked = match settings.target {
+            Target::ThisComputer => Some(THIS_COMPUTER),
+            Target::Computer => None,
+            Target::JetKvm(configured) => {
+                let usb = Usb::open();
+                let blocked = usb.has_jetkvm(configured).then_some(ATTACHED);
+                self.usb = Some(usb);
+                blocked
+            }
+        };
+        if let Some(reason) = self.blocked {
+            tracing::info!(reason, "audio is off for this session");
         }
-        self.allowed = Some(allowed);
         self.settings = Some(settings);
     }
 
-    /// Ends audio for the session when the connected JetKVM may have been attached.
+    /// Updates audio playback when a JetKVM is attached to or detached from this computer.
     fn watch_usb(&mut self) {
-        let Some(Ok(Guard::JetKvm(identities))) = self.allowed else {
+        let (
+            Some(usb),
+            Some(DeviceSettings {
+                target: Target::JetKvm(configured),
+                ..
+            }),
+        ) = (&mut self.usb, &self.settings)
+        else {
             return;
         };
-        let attached = self.usb.poll();
-        if !attached.iter().any(|device| identities.matches(device)) {
+        usb.poll();
+        let blocked = usb.has_jetkvm(*configured).then_some(ATTACHED);
+        if blocked == self.blocked {
             return;
         }
-        tracing::warn!("a JetKVM was attached to this computer; audio is off for this session");
-        if let State::Open(open) = &self.state {
-            // The callback plays silence from its next period on, before the output closes.
-            open.playout.shared().set_muted(true);
+        self.blocked = blocked;
+        if blocked.is_some() {
+            tracing::warn!("a JetKVM was attached to this computer; audio is off");
+            if let State::Open(open) = &self.state {
+                // The callback plays silence from its next period on, before the output closes.
+                open.playout.shared().set_muted(true);
+            }
+            self.close(None, Instant::now());
+        } else {
+            tracing::info!("the JetKVM was detached from this computer; audio can play again");
+            self.retry.reset();
         }
-        self.allowed = Some(Err(safety::ATTACHED.into()));
-        self.close(None, Instant::now());
     }
 
     fn close(&mut self, reason: Option<String>, retry_at: Instant) {
@@ -205,14 +227,16 @@ impl Player<'_> {
         let now = Instant::now();
         match &mut self.state {
             State::Closed { retry_at, reason } => {
-                let (Some(Ok(guard)), Some(codec)) = (self.allowed.as_ref(), self.codec) else {
+                let (Some(settings), None, Some(codec)) =
+                    (&self.settings, self.blocked, self.codec)
+                else {
                     return;
                 };
                 if now < *retry_at {
                     return;
                 }
                 let previous = reason.take();
-                match self.open(now, *guard, codec) {
+                match self.open(now, settings.target, codec) {
                     Ok(open) => {
                         tracing::info!(output = %open.name, "audio output opened");
                         self.retry.reset();
@@ -264,16 +288,17 @@ impl Player<'_> {
         }
     }
 
-    /// Finds the default output, checks that it is safe under the `guard`, and starts playing on
-    /// it; returns why the audio stays silent otherwise.
-    fn open(&self, now: Instant, guard: Guard, codec: AudioCodec) -> Result<Open, String> {
+    /// Finds the default output and starts playing on it; returns why the audio stays silent
+    /// otherwise.
+    fn open(&self, now: Instant, target: Target, codec: AudioCodec) -> Result<Open, String> {
         let system = System::connect().map_err(|err| format!("{err:#}"))?;
-        let default = system.default_output().map_err(|err| format!("{err:#}"))?;
+        let Some(endpoint) = system.default_output().map_err(|err| format!("{err:#}"))? else {
+            return Err("there is no default output".into());
+        };
         let muted = self.muted.load(Ordering::Relaxed);
-        let endpoint = safety::select(default, guard)?;
-        let (playout, mut feed) = Playout::new(codec, endpoint.endpoint().rate, muted, now)
+        let (playout, mut feed) = Playout::new(codec, endpoint.rate, muted, now)
             .map_err(|err| format!("could not set up audio conversion: {err}"))?;
-        if let Guard::Nothing = guard {
+        if matches!(target, Target::Computer) {
             feed.gain = 1.0;
         }
         let stream = system
@@ -283,7 +308,7 @@ impl Player<'_> {
             stream,
             system,
             playout,
-            name: endpoint.endpoint().name.clone(),
+            name: endpoint.name,
             requests: 0,
             last_request: now,
             logged: now,
@@ -292,10 +317,10 @@ impl Player<'_> {
 
     /// Sends the window the player's state when it changed.
     fn publish(&mut self) {
-        let output = match (&self.allowed, &self.state) {
-            (Some(Err(reason)), _) => Output::Off(reason.clone()),
+        let output = match (self.blocked, &self.state) {
+            (Some(reason), _) => Output::Off(reason.into()),
             (
-                _,
+                None,
                 State::Closed {
                     reason: Some(reason),
                     ..

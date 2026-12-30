@@ -108,14 +108,9 @@ a call on it.
   sound already: the sound server's protocol on Linux, Core Audio on macOS, and cpal on Windows.
   cpal everywhere would bring back what ADR 13 left out: a link to `libasound`, and functions that only
   macOS 14.2 has.
-- **It refuses the inputs that may loop:** a USB device with a JetKVM's default identity or its name, what
-  could not be identified at all, and on Linux the monitor of an output and the microphone that OS Services
-  adds to this same computer.
-  "Could not be identified" is not "is something else": a Bluetooth headset, a laptop's own microphones and
-  a virtual device are known to be no USB device, and are taken.
-  A user who makes a virtual device the default input, such as Windows' _Stereo Mix_ or a noise filter,
-  chose what is behind it.
-  For a session with a JetKVM, its own USB identity counts too.
+- **It stays off when the viewer shows this computer,** by the same rule as playback
+  ([ADR 13](0013-audio-plays-only-where-it-cannot-loop.md)), and on Linux it refuses a sink monitor
+  that repeats what this computer plays.
 - **The macOS program carries the usage text in itself**, in the section that takes the place of a
   bundle's `Info.plist`, as the release is a program without a bundle.
 
@@ -152,14 +147,6 @@ a call on it.
 - On Linux and macOS, the clock that the age of the voice is measured by stops while the computer sleeps.
   If the session survives that, up to 100 ms from before can be sent after it.
 - Started from a terminal, macOS asks for the permission in the terminal's name.
-- A JetKVM's microphone with another USB identity and name is not recognized, nor one behind a virtual
-  device.
-- Where the sound server runs on another computer, a sound card there is refused unless the sound server
-  says that it is on PCI or Bluetooth.
-- PipeWire takes every source for hardware that does not call itself virtual, by `node.virtual` or its class,
-  so one that a user made without either is refused, with the reason in the window.
-- On Windows laptops whose USB audio goes through Intel's Smart Sound driver, a USB headset cannot be told
-  from a JetKVM and is refused; the laptop's own microphones and Bluetooth ones work.
 - Opening the microphone of a Bluetooth headset can turn its sound to telephone quality.
 - **The viewer does not cancel the echo from the speakers into the microphone, as the call does.**
   A program there that makes calls plays into the computer's output and records from its microphone, so it has both sounds.

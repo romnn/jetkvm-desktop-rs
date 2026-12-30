@@ -3,19 +3,15 @@
 //!
 //! One thread plays the audio of one session after the other, each from a bounded queue of its
 //! own, so nothing of one session's audio reaches the next.
-//! [`safety`] decides whether and where audio may play, so it never loops back through a
-//! JetKVM.
+//! Sound and microphone stay off when the viewer shows the computer it runs on.
 //! See [ADR 13](../../../../adr/0013-audio-plays-only-where-it-cannot-loop.md).
 
 pub mod codec;
 pub mod controls;
-#[cfg(any(windows, test))]
-mod instance;
 pub mod microphone;
 mod player;
 mod playout;
 pub mod resample;
-mod safety;
 mod usb;
 
 cfg_select! {
@@ -29,10 +25,6 @@ cfg_select! {
         use macos as system;
     }
     windows => {
-        #[expect(
-            unsafe_code,
-            reason = "the device an endpoint belongs to is read through the Configuration Manager"
-        )]
         mod windows;
         use windows as system;
     }
@@ -44,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio, UsbIdentity};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::session::Session;
 use tokio::sync::{oneshot, watch};
 
@@ -55,41 +48,73 @@ use crate::pipeline::NextAttempt;
 /// shorter packets of Opus.
 const PACKET_QUEUE: usize = 8;
 
+/// Why sound and microphone stay off on a direct connection to this computer.
+pub const THIS_COMPUTER: &str = "this computer would hear itself";
+
+/// Why sound and microphone stay off while a JetKVM is attached here by USB.
+pub const ATTACHED: &str = "a JetKVM is attached to this computer by USB";
+
+/// An audio output or a microphone, with what a stream on it needs.
+#[derive(Debug)]
+pub struct Endpoint<K> {
+    /// What the platform opens it by, pinned to it.
+    pub key: K,
+    /// Its name, for logs and the settings.
+    pub name: String,
+    /// Its frames per second.
+    pub rate: u32,
+}
+
 /// What the connected device's settings say about its audio, as read once per session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSettings {
     /// Whether the device sends audio, `None` when that could not be read.
     pub enabled: Option<bool>,
-    pub identity: Identity,
+    pub target: Target,
 }
 
-/// Asks the device what it presents to the computer it is plugged into.
-///
-/// A device that cannot answer leaves that unknown.
-pub async fn identity(session: &Session) -> Identity {
-    UsbIdentity::fetch(session)
+/// Identifies whether `session` is a JetKVM, another computer, or this one.
+pub async fn target(session: &Session) -> Target {
+    if session.kind() == Kind::Computer {
+        return if session.is_this_computer() {
+            Target::ThisComputer
+        } else {
+            Target::Computer
+        };
+    }
+    let usb = UsbIdentity::fetch(session)
         .await
         .inspect_err(
             |err| tracing::warn!(reason = %error_chain(err), "reading the USB identity failed"),
         )
-        .map_or(Identity::Unknown, |usb| match usb {
-            Some(usb) => Identity::Usb(usb),
-            None if session.is_this_computer() => Identity::ThisComputer,
-            None => Identity::NoJetkvm,
-        })
+        .ok()
+        .flatten();
+    Target::JetKvm(usb)
 }
 
-/// What the connected device presents to the computer it is plugged into.
+/// Returns why sound and microphone stay off when `session` shows this computer.
+pub async fn same_computer(session: &Session) -> Option<&'static str> {
+    match target(session).await {
+        Target::ThisComputer => Some(THIS_COMPUTER),
+        Target::Computer => None,
+        Target::JetKvm(configured) => {
+            let attached = tokio::task::spawn_blocking(move || usb::has_jetkvm(configured))
+                .await
+                .unwrap_or(false);
+            attached.then_some(ATTACHED)
+        }
+    }
+}
+
+/// What the session is connected to, for deciding whether audio may play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Identity {
-    /// The USB identity of a JetKVM.
-    Usb(UsbIdentity),
-    /// Nothing, as it says: it is a computer the app is connected to directly.
-    NoJetkvm,
-    /// The computer the app runs on, which would hear itself again and again.
+pub enum Target {
+    /// A JetKVM, with the USB identity its settings report if that could be read.
+    JetKvm(Option<UsbIdentity>),
+    /// Another computer connected directly.
+    Computer,
+    /// The computer the viewer runs on, which would hear itself.
     ThisComputer,
-    /// That could not be read.
-    Unknown,
 }
 
 /// Where the audio goes.
@@ -218,10 +243,10 @@ mod tests {
         let play = || {
             let (session, packets) = packets();
             let (read, settings) = oneshot::channel();
-            // With an unknown identity, no output is opened.
+            // Showing this computer opens no output.
             read.send(DeviceSettings {
                 enabled: Some(true),
-                identity: Identity::Unknown,
+                target: Target::ThisComputer,
             })
             .ok();
             let shared: Arc<SessionAudio> = Arc::default();

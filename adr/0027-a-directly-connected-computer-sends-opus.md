@@ -8,8 +8,7 @@ Over a direct connection, OS Services captures what the computer plays, at 48 kH
 People listen to music and watch films that way, so it has to sound as it does there.
 
 A JetKVM takes its sound from its USB sound card, in G.722 or PCMU.
-What plays here can get into that card and come back, which [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) and
-[ADR 18](0018-audio-plays-on-any-sound-hardware-but-a-jetkvms.md) prevent.
+What plays here can loop back when the viewer shows this computer, which [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) prevents.
 A computer that captures its own sound has no such card.
 
 ## Decision
@@ -21,8 +20,6 @@ A computer that captures its own sound has no such card.
   Only the sound of a JetKVM is 12 dB quieter, so that a loop would fade.
 - **One sound at a time:** that of the way in use, like the picture and the input.
 - **No sound from the computer that the viewer runs on.** It would hear itself again and again.
-- OS Services says that it is no USB device by answering `getUsbConfig` with `null`.
-  A device that cannot answer may be a JetKVM, and there is no sound.
 - `opus-rs` decodes it, which already encodes the sound for a TV ([ADR 23](0023-a-tv-plays-the-stream-with-moonlight.md)).
 - The resampler takes Opus too, though most outputs run at its 48 kHz: it also follows the output's clock,
   which no other part does.
