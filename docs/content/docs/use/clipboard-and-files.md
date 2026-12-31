@@ -47,7 +47,7 @@ Through a JetKVM, plain text of up to about 64 KB goes over.
 - **Marked passwords** stay on the computer where you copied them.
   To send one from here, enable [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), copy it after the viewer shows the computer and press a paste shortcut in the viewer.
   Even with that setting, a marked password already on your clipboard when the viewer first shows a computer stays here.
-- **Content copied for the viewer itself,** such as a pairing code or the password of a JetKVM, stays here even when you switch computers.
+- **Content copied for the viewer itself,** such as a pairing code or a password that it asks for, stays here even when you switch computers.
 - **Files** stay on their own computer.
   To bring back files, use [Paste here](#get-files-and-folders).
 - **Text that is [too long](#long-and-formatted-text)** stays where it is.

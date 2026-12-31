@@ -46,7 +46,7 @@ pub fn run(
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("A terminal is required on stdin and stdout.");
     }
-    let session = command::open(target, true, take_over, runtime)
+    let session = command::open(target, Some(command::ON_TERMINAL), take_over, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = runtime.block_on(attach(&session));
     session.close();
@@ -231,6 +231,7 @@ mod tests {
             destination: Destination::any(device.address().to_string().parse()?),
             cipher: Cipher::default(),
             login: None,
+            password: None,
             replaces: None,
         };
         let (session, _events) = command::connect(&mut attempt, &keyring).await?;

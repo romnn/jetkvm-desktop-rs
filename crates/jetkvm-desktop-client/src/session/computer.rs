@@ -220,7 +220,7 @@ async fn pair_with(opened: Opened, options: &PairOptions<'_>) -> Result<Paired, 
         return Err(ConnectError::Ended(CloseReason::lost("nothing to offer")).into());
     };
     let offer = proof.computer.offer(own, &sdp.to_sdp_string(), None);
-    let reply = reply_to(&setup, &mut socket, offer).await?;
+    let reply = first_reply(&setup, &mut socket, offer).await?;
     let viewer::Answer { paired, .. } = answer_after(&setup, &mut socket, reply).await?;
     // No wait follows the answer, so nobody can drop a pairing that the computer has saved.
     tokio::spawn(async move {
@@ -311,7 +311,7 @@ impl<'a> Known<'a> {
         } else {
             self.computer.offer(self.own, sdp, consent.take().as_ref())
         };
-        let reply = reply_to(setup, socket, offer).await?;
+        let reply = first_reply(setup, socket, offer).await?;
         *has_proved = true;
         match answer_after(setup, socket, reply).await?.place {
             Place::Given { sdp } => Ok(SdpAnswer::from_sdp_string(&sdp)?),
@@ -344,7 +344,21 @@ fn read_introduction(first: &str, own: Version) -> Result<Introduction, ConnectE
     }
 }
 
-/// Sends the next message of an `offer` and waits for the reply, by which the computer proves its key.
+/// Sends an `offer` and waits for the first reply, by which the computer proves its key.
+async fn first_reply(
+    setup: &Setup,
+    socket: &mut WebSocket,
+    offer: viewer::Offer,
+) -> Result<Reply, ConnectError> {
+    let reply = reply_to(setup, socket, offer).await;
+    reply.map_err(|err| match err {
+        // It said that it has the key, and cannot prove it.
+        ConnectError::Pairing(MessageError::Signature) => ConnectError::AnotherKey,
+        err => err,
+    })
+}
+
+/// Sends the next message of an `offer` and waits for the reply.
 async fn reply_to(
     setup: &Setup,
     socket: &mut WebSocket,
@@ -357,8 +371,6 @@ async fn reply_to(
         match waiting.read(&text) {
             Ok(Read::Next(reply)) => return Ok(reply),
             Ok(Read::Unknown(same)) => waiting = same,
-            // It said that it has the key, and cannot prove it.
-            Err(MessageError::Signature) => return Err(ConnectError::AnotherKey),
             Err(err) => return Err(err.into()),
         }
     }

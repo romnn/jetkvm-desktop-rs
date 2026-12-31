@@ -136,9 +136,33 @@ It has to be that of the computer itself, such as `office`.
 In the settings file, `address` is only for a JetKVM.
 Write the address of the computer as `direct` instead.
 
-### The password is refused
+### "Enter the password of office"
 
-- **"Wrong password"** is about the one of the JetKVM's web page, not that of the other computer.
+The owner of `office` set [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}).
+It is not the one for signing in there, unless they chose the same.
+
+- **"Wrong password":** type it once more.
+  If you forgot it, set a new one on `office`.
+- **"Too many wrong passwords":** `office` checks the next one only after a while.
+  The viewer says how long, and then tries the password that you typed last.
+  To type another one instead, press **Cancel** and then <kbd>Enter Password</kbd>.
+
+### "The computer requires a password"
+
+The viewer connected by itself, as after a restart of the other computer, and does not have [the password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}).
+Press <kbd>Enter Password</kbd>.
+With a JetKVM, that button is in the side window, in **Settings**, beside **Direct**.
+
+A command under `jetkvm-desktop machine` says this when a script runs it, as it asks only in a terminal.
+
+### "This computer asks for a password. Update jetkvm-desktop to connect"
+
+This viewer is too old for a computer with a password for viewers.
+[Update it]({{< ref "/docs/run/update.md" >}}).
+
+### The password of a JetKVM is refused
+
+- **"Wrong password"** under **Enter the JetKVM's password** is about the one of its web page, not that of the other computer.
 - **"The password file did not work"** means that the JetKVM refused what [the file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}) says.
   Correct it, and start the viewer again.
 - **"Reading the password in … failed"** says why the viewer could not use that file, such as that other users may read it.

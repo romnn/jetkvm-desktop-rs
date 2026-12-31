@@ -43,7 +43,9 @@ To pair them:
 
 The viewer then changes to the direct way.
 
-If somebody else is connected directly when you start the viewer, it asks whether to take over, and the JetKVM stays out of it until you answer.
+If `office` has [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}), the viewer asks for it when you start it.
+If somebody else is connected directly, it asks whether to take over.
+The JetKVM stays out of it until you answer, and **Cancel** shows you the computer through the JetKVM.
 
 ## When the JetKVM takes over
 
@@ -63,6 +65,7 @@ The direct connection comes back by itself as soon as it can, such as one to two
 Until then the viewer tries it again at least every ten seconds.
 It does not take the place of another viewer by itself: it comes back once that one has left, or when you press <kbd>Reconnect</kbd> and choose to take over.
 With OS Services 1.0.0, it waits for <kbd>Reconnect</kbd> then.
+If it needs [a password]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}) that you have not entered, it waits for <kbd>Enter Password</kbd>.
 
 Each change cancels file transfers and turns the microphone off, and the viewer says briefly which connection it is.
 
@@ -72,6 +75,7 @@ Each change cancels file transfers and turns the microphone off, and the viewer 
 
 - **Preferred** chooses the JetKVM by hand.
   This lasts until you change it back or close the viewer.
+  The viewer then forgets the password of the computer, and asks for it when you change it back.
 - **Direct** and **JetKVM** say how each connection is doing, and what is wrong with it.
   If somebody else has the direct one, it says who, such as **Direct: laptop is connected**, and <kbd>Reconnect</kbd> asks whether to take over.
 

@@ -23,7 +23,7 @@ use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::pairing::service::PasswordRegistration;
-use jetkvm_desktop_client::pairing::{Code, KeyPair, Name, Password};
+use jetkvm_desktop_client::pairing::{Code, KeyPair, MessageError, Name, Password};
 use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
@@ -38,6 +38,7 @@ use nanoaudio_g722::G722Encoder;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -434,23 +435,27 @@ async fn wrong_passwords_slow_down_their_viewer() -> googletest::Result<()> {
     Ok(())
 }
 
-/// What somebody between the viewer and the computer does with the answer to the first message of the
-/// password.
+/// What somebody between the viewer and the computer does with their messages about the password.
 #[derive(Clone, Copy)]
 enum Between {
-    /// They put another signature on it.
-    Signs,
-    /// They pass it on, and close the connection after the viewer's proof.
+    /// They put another signature on the first one of the computer.
+    SignsChallenge,
+    /// They put another signature on its answer to the viewer's proof.
+    SignsAnswer,
+    /// They close the connection after that proof.
     Closes,
 }
 
-/// Starts somebody between one viewer and `device`, who passes on all that comes before.
-async fn start_between(device: &Device, between: Between) -> googletest::Result<DeviceAddress> {
+/// Starts somebody between one viewer and `device`, who passes on all that comes before, and is done once the
+/// viewer has left.
+async fn start_between(
+    device: &Device,
+    between: Between,
+) -> googletest::Result<(DeviceAddress, JoinHandle<googletest::Result<()>>)> {
     let url = format!("ws://{}/webrtc/signaling/client", device.address());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string().parse()?;
-    tokio::spawn(relay(listener, url, between));
-    Ok(address)
+    Ok((address, tokio::spawn(relay(listener, url, between))))
 }
 
 async fn relay(listener: TcpListener, url: String, between: Between) -> googletest::Result<()> {
@@ -463,10 +468,13 @@ async fn relay(listener: TcpListener, url: String, between: Between) -> googlete
     computer.send(offer).await?;
     let challenge = computer.next().await.or_fail()??;
     match between {
-        Between::Signs => {
-            let mut challenge: Value = serde_json::from_str(challenge.to_text()?)?;
-            *challenge.pointer_mut("/data/signature").or_fail()? = BASE64.encode([1; 64]).into();
-            viewer.send(Message::text(challenge.to_string())).await?;
+        Between::SignsChallenge => viewer.send(signed_by_another(&challenge)?).await?,
+        Between::SignsAnswer => {
+            viewer.send(challenge).await?;
+            let proof = viewer.next().await.or_fail()??;
+            computer.send(proof).await?;
+            let answer = computer.next().await.or_fail()??;
+            viewer.send(signed_by_another(&answer)?).await?;
         }
         Between::Closes => {
             viewer.send(challenge).await?;
@@ -483,6 +491,13 @@ async fn relay(listener: TcpListener, url: String, between: Between) -> googlete
     Ok(())
 }
 
+/// Returns the `message` of a computer with a signature that does not fit.
+fn signed_by_another(message: &Message) -> googletest::Result<Message> {
+    let mut message: Value = serde_json::from_str(message.to_text()?)?;
+    *message.pointer_mut("/data/signature").or_fail()? = BASE64.encode([1; 64]).into();
+    Ok(Message::text(message.to_string()))
+}
+
 /// Only who cannot prove the key of the computer is passed over: once that is proved, a failure is that of
 /// the computer, and its address is known.
 #[gtest]
@@ -493,10 +508,12 @@ async fn a_computer_that_proved_its_key_is_the_one() -> googletest::Result<()> {
     let mut options = options_for(&device, Some(&password))?;
     let at_device = options.destination.addresses.clone();
     let mut through = async |first: Between| -> googletest::Result<_> {
-        let first = start_between(&device, first).await?;
+        let (first, relay) = start_between(&device, first).await?;
         options.destination.addresses = vec![first.clone()];
         options.destination.addresses.extend(at_device.clone());
         let connected = connect_with(&mut options).await?;
+        // They have passed on all that they were to.
+        within(relay).await???;
         let Acquaintance {
             proved_at,
             password,
@@ -506,9 +523,18 @@ async fn a_computer_that_proved_its_key_is_the_one() -> googletest::Result<()> {
         Ok((first, connected, proved_at.clone()))
     };
 
-    let (_, connected, proved_at) = through(Between::Signs).await?;
+    let (_, connected, proved_at) = through(Between::SignsChallenge).await?;
     connected?;
     expect_that!(proved_at.as_ref(), eq(at_device.first()));
+
+    let (first, connected, proved_at) = through(Between::SignsAnswer).await?;
+    expect_that!(
+        connected.err(),
+        some(matches_pattern!(ConnectError::Pairing(matches_pattern!(
+            MessageError::Signature
+        ))))
+    );
+    expect_that!(proved_at, some(eq(&first)));
 
     let (first, connected, proved_at) = through(Between::Closes).await?;
     let reason = CloseReason::Disconnected("the computer goes to sleep".into());

@@ -16,6 +16,7 @@ A viewer you have already paired can then show the sign-in screen and let you ty
 > **Every program that account runs can read the screen at any time, even while someone else is signed in.**
 > It can also take control of the graphics card before the sign-in screen starts.
 > Every viewer the account knows can try passwords and use any restart or shutdown buttons on that screen.
+> [A password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}) also counts there.
 
 ## Before you start
 

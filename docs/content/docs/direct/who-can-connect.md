@@ -1,6 +1,6 @@
 ---
 title: Who can connect
-description: "Only a viewer that you paired with the computer can connect: how to pair one, how to see and remove them, and what a stranger in the network can learn and disturb."
+description: "Only a viewer that you paired with the computer can connect: how to pair one, how to ask for a password too, how to see and remove viewers, and what a stranger in the network can learn and disturb."
 weight: 1
 ---
 
@@ -78,6 +78,78 @@ The picture appears, and next time one click connects.
 
 - **For several computers of your own,** you can write the keys into the settings, and [need no code]({{< ref "/docs/direct/without-codes.md" >}}).
 
+## Ask for a password too
+
+A paired viewer connects without a password, so whoever sits at your unlocked laptop can use it.
+You can set a password on the other computer, which every viewer then needs besides the pairing.
+There is none until you set it, and both computers need a version newer than 1.1.0.
+
+On the other computer, also over SSH:
+
+{{< tabs group="other-computer" >}}
+{{< tab name="linux" label="Linux" >}}
+
+```sh
+# With Homebrew
+ipkvm-os-services --set-password
+
+# With the AppImage
+~/.local/share/ipkvm-os-services/app/AppRun --set-password
+```
+
+{{< /tab >}}
+{{< tab name="windows" label="Windows" >}}
+
+```powershell
+& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --set-password
+```
+
+{{< /tab >}}
+{{< tab name="mac" label="Mac" >}}
+
+```sh
+ipkvm-os-services --set-password
+```
+
+{{< /tab >}}
+{{< /tabs >}}
+
+It asks for the password twice and shows nothing of what you type.
+Whoever is connected at that moment is disconnected about a second later.
+
+- **To change it,** run the same command again.
+- **To need none any more,** run it with `--remove-password` in place of `--set-password`.
+- **If you forgot it,** set a new one in the same way.
+  Nobody has to pair again.
+
+### When the viewer asks
+
+{{< window "password" "The viewer asks for the password of office, with the buttons Connect and Cancel" >}}
+
+It asks each time that you connect, and keeps the password only in memory:
+
+- **After a break in the network or a restart of OS Services,** it connects again without asking.
+- **It asks again** after you closed the viewer, went to another computer or chose the JetKVM.
+- **When it connects by itself** and has no password, it does not ask.
+  It says that the computer requires a password, and asks when you press <kbd>Enter Password</kbd>.
+- **After five wrong passwords,** the next one has to wait: 5 seconds at first, then twice as long each time, up to 5 minutes.
+  The viewer says how long, and goes on by itself.
+
+[A command in the terminal]({{< ref "/docs/use/terminal.md" >}}) asks there.
+
+### What it protects
+
+It protects everything over a direct connection: the picture, your input, the clipboard, files, the shell and the sign-in screen.
+
+It does not protect:
+
+- **A viewer that is connected.**
+  Whoever sits down at it can go on, so lock your screen when you leave.
+- **A JetKVM at that computer,** which is another way in.
+  [Give it a password of its own]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
+- **The account on the other computer.**
+  This password is only for viewers, and does not change the one for signing in there.
+
 ## See and remove viewers
 
 On the other computer, this lists who can connect:
@@ -112,7 +184,8 @@ A laptop that was stolen is one, or a computer where somebody else used a paired
 
 2. Give each of those computers a new key.
    Whoever could type there, or had a shell, can have copied the old one, and could pretend to be that computer.
-   Delete the key and start the service again:
+   Delete the key and start the service again.
+   [The password for viewers](#ask-for-a-password-too) goes with it, so set it again in between:
 
    {{< tabs group="other-computer" >}}
    {{< tab name="linux" label="Linux" >}}
@@ -155,6 +228,7 @@ Neither touches your SSH keys.
 
 - **The private key** proves who the program is, and stays in the file `key`.
   Whoever has a copy of it can act as that computer or viewer, so never copy it to another computer: each makes its own.
+  That of OS Services also has what checks [the password for viewers](#ask-for-a-password-too), and not the password itself.
 - **The public key** is a text such as `pair_u7Xc…`, and no secret.
   `--print-key` prints it, in both programs.
 
@@ -205,10 +279,12 @@ They are not told which viewers are paired, or whether one is connected.
 - **Somebody between the two computers** can break a connection, or have the viewer show a wrong reason.
   That lets nobody in.
 - **Every program that runs as you,** on either computer, can read the keys, and so can whoever uses your account.
+- **Whoever has your unlocked laptop,** or a copy of the viewer's key, gets in as you do.
+  [A password for viewers](#ask-for-a-password-too) prevents that.
 - **A JetKVM at the other computer** is another way in.
   Whoever connects to that sees and controls the computer at the same time, so [give it a password]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
 
-[ADR 38](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how the two programs do this.
+[ADR 38](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how the two programs do this, and [ADR 90](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0090-a-password-besides-the-key.md) how they check the password.
 
 ## In which networks
 

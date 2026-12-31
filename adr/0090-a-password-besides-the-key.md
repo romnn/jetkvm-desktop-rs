@@ -64,18 +64,25 @@ A change of `key` is one step for all processes, as that of `paired.toml`: a loc
 new file has taken its place as a whole, with the same rights.
 When it fails, the earlier file stays.
 
-The service reads the file for each offer, and about once a second while a viewer is connected.
+The service reads the file for each connection, again before it checks a proof, and about once a second while a viewer
+is connected.
 An exchange belongs to what the file had when it began.
-Once the service finds a password that was set or changed, it ends the exchanges that began before, and disconnects
-the viewer that came by one of them.
-**While the file cannot be read or is broken, the service lets nobody in and keeps nobody connected.**
+Once the service has read that the password was set or changed, also to the same one, no exchange that began before gets
+an answer, and the viewer that came by one is disconnected.
+So is whoever is connected when the file has another key.
+Where the password was removed and the key is the same, all go on.
+The service closes with 1011 and "This computer has a new password" or "This computer has a new key".
+**While the file is missing, broken or cannot be read, the service lets nobody in and keeps nobody connected,** also
+strangers, whom it refuses before its first message.
+What it says of the file has nothing of its content.
 That holds for each run of the service, also for those that show the sign-in screen.
 
 A service from before this cannot read the form with a password, and takes no connections when it starts with it.
 One that already runs keeps its key in memory and knows nothing of the password, so it protects the computer only
 once that service has ended.
 On a Mac that also counts for the copy that shows the sign-in screen, which an administrator installs.
-`--set-password` looks whether the service that runs is one that knows the password, and says so when it is not.
+`--set-password` says that an older version has to be updated and restarted, and names it when it sees one run.
+When there is no file yet, it makes the key and writes it together with the password.
 
 ### The messages
 
@@ -132,7 +139,8 @@ Another offer needs a new KE1 and the password again, which the viewer has in me
 - When the signature fits and OPAQUE refuses KE2, the viewer sends nothing more, forgets the password, says that it
   did not work, and tries it at no other address.
 - `passwordRequired` and `retryAfter` end the search for the computer, as `occupied` does.
-  After `retryAfter`, the viewer keeps the password, says how long to wait, and tries again no earlier.
+  After `retryAfter`, the viewer keeps the password, says how long to wait, and tries it again once that is over, unless
+  the person cancels.
   A command says it and ends.
 - After an offer with `{}`, it takes `passwordRequired`, `sdp` or `occupied`.
   After one with KE1, it takes 5a, `retryAfter`, `sdp` or `occupied`, and after 5b only `sdp` or `occupied`.

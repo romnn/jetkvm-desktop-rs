@@ -2362,7 +2362,9 @@ impl App {
     /// Carries out what the user chose in the viewer, and returns where they want to go.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) -> Option<Go> {
         match choice {
-            Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
+            Choice::Reconnect | Choice::Pair | Choice::Unlock | Choice::TakeBack => {
+                self.reconnect(self.shown_way());
+            }
             Choice::LogIn(entered) => {
                 if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
                     answer(password, entered);
@@ -2531,6 +2533,7 @@ impl App {
                 Decision::Paired(computer.key)
             }
             Outcome::TakeOver => Decision::TakeOver,
+            Outcome::Password(password) => Decision::Password(password),
         };
         if let Status::Asking(Pending { answer: to, .. }) = self.statuses.of_mut(way) {
             answer(to, decision);
@@ -2595,8 +2598,8 @@ impl App {
             }
             Action::Reconnect(way) => {
                 self.reconnect(way);
-                // The viewer asks what there is to ask, and its keyboard is to answer.
-                if let (Some(_), Some(view)) = (&self.dialog, &self.view) {
+                // The viewer asks what there is to ask a moment later, and its keyboard is to answer.
+                if let Some(view) = &self.view {
                     view.window.focus_window();
                 }
             }
@@ -2695,6 +2698,7 @@ impl App {
             choice = prompts::absence(context, &absence, offers, |offer| match offer {
                 Choice::Power(_) => "Press Power Button…",
                 Choice::Pair => "Pair",
+                Choice::Unlock => "Enter Password",
                 Choice::TakeBack => "Take Back",
                 Choice::AnotherComputer => "Choose Another Computer",
                 _ => "Reconnect",
@@ -2742,6 +2746,7 @@ impl App {
                 reconnect: Some(_),
             } => Some(match why {
                 Why::NotPaired => Choice::Pair,
+                Why::Password => Choice::Unlock,
                 Why::TakenOver { .. } => Choice::TakeBack,
                 Why::Failed(_) | Why::AnotherKey | Why::Occupied { .. } => Choice::Reconnect,
             }),
@@ -2786,6 +2791,8 @@ enum Choice {
     Reconnect,
     /// Asks for the code of the computer.
     Pair,
+    /// Asks for the password of the computer.
+    Unlock,
     /// Reconnects in the place of the one who took over.
     TakeBack,
     /// Answers the dialog.

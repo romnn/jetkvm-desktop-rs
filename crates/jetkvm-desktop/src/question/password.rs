@@ -1,4 +1,4 @@
-//! The question for the password of the JetKVM.
+//! The question for the password of the JetKVM, and the field in which any password is entered.
 
 use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, vec2};
 
@@ -10,12 +10,12 @@ use crate::side::theme::{Face, Palette};
 const LETTER: f32 = 17.0;
 const PADDING: f32 = 16.0;
 
-/// What stands in the question for the password, which goes on until the JetKVM has let this viewer in.
-#[derive(Debug)]
+/// What stands in the question for a password, which goes on until the JetKVM has let this viewer in.
+#[derive(Debug, Clone)]
 pub enum Password {
     /// The user has typed this much of one.
     Typing(String),
-    /// The JetKVM checks one of this many letters.
+    /// One of this many letters was sent, and is checked.
     Checking { letters: usize },
 }
 
@@ -23,6 +23,15 @@ impl Default for Password {
     fn default() -> Self {
         Self::Typing(String::new())
     }
+}
+
+/// What the user did in the field.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Entered {
+    /// Whether there is a password that can be sent.
+    is_ready: bool,
+    /// Whether they ended it with the Enter key.
+    is_ended: bool,
 }
 
 /// What the JetKVM says to a password.
@@ -64,42 +73,74 @@ impl Password {
     ) -> Option<String> {
         let id = Id::unique("password");
         frame(context, id, "Enter the JetKVM's password", palette, |ui| {
-            let entered = self.field(ui, id.with("field"), gate, palette);
-            let quiet = palette.quiet;
-            let (text, ink) = match gate {
-                Gate::Open { reason: None } => ("The same as on its web page.".to_owned(), quiet),
-                Gate::Open {
-                    reason: Some(reason),
-                }
-                | Gate::Shut { reason } => (capitalized(reason), palette.trouble_ink),
-                Gate::Checking => ("Connecting…".to_owned(), quiet),
-            };
-            let top = ui.cursor().top();
-            ui.add_space(10.0);
-            paragraph(ui, [(&text, Face::Regular.format(12.0, ink))]);
-            // A reason with a path in it takes more than two lines.
-            ui.add_space((top + NOTE - ui.cursor().top()).max(16.0));
-
-            let ready = matches!(gate, Gate::Open { .. }) && self.is_typed();
-            let look = if ready { accented(palette) } else { *palette };
+            let entered = self.fill(ui, id, gate, "The same as on its web page.", palette);
             let button = middle(ui);
-            let pressed = press(ui, button, id.with("log in"), "Log In", ready, &look);
-            if !ready || !(entered || pressed) {
-                return None;
-            }
-            // The field's undo history holds what was typed, in plain text.
-            ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id.with("field")));
-            let Self::Typing(typed) = self else {
-                return None;
-            };
-            let typed = std::mem::take(typed);
-            let letters = typed.chars().count();
-            *self = Self::Checking { letters };
-            Some(typed)
+            self.send(ui, id, button, "Log In", entered, palette)
         })
     }
 
-    /// Draws the field, which has the keyboard while the JetKVM takes a password; returns whether the
+    /// Draws the field and below it what the `gate` says, or else this `hint`.
+    pub(super) fn fill(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        gate: &Gate,
+        hint: &str,
+        palette: &Palette,
+    ) -> Entered {
+        let is_ended = self.field(ui, id.with("field"), gate, palette);
+        let quiet = palette.quiet;
+        let (text, ink) = match gate {
+            Gate::Open { reason: None } => (hint.to_owned(), quiet),
+            Gate::Open {
+                reason: Some(reason),
+            }
+            | Gate::Shut { reason } => (capitalized(reason), palette.trouble_ink),
+            Gate::Checking => ("Connecting…".to_owned(), quiet),
+        };
+        let top = ui.cursor().top();
+        ui.add_space(10.0);
+        paragraph(ui, [(&text, Face::Regular.format(12.0, ink))]);
+        // A reason with a path in it takes more than two lines.
+        ui.add_space((top + NOTE - ui.cursor().top()).max(16.0));
+        Entered {
+            is_ready: matches!(gate, Gate::Open { .. }) && self.is_typed(),
+            is_ended,
+        }
+    }
+
+    /// Draws the button that sends what the user `entered`; returns the password once they do.
+    pub(super) fn send(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        button: Rect,
+        label: &str,
+        entered: Entered,
+        palette: &Palette,
+    ) -> Option<String> {
+        let Entered { is_ready, is_ended } = entered;
+        let look = if is_ready {
+            accented(palette)
+        } else {
+            *palette
+        };
+        let is_pressed = press(ui, button, id.with("go on"), label, is_ready, &look);
+        if !is_ready || !(is_ended || is_pressed) {
+            return None;
+        }
+        // The field's undo history holds what was typed, in plain text.
+        ui.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id.with("field")));
+        let Self::Typing(typed) = self else {
+            return None;
+        };
+        let typed = std::mem::take(typed);
+        let letters = typed.chars().count();
+        *self = Self::Checking { letters };
+        Some(typed)
+    }
+
+    /// Draws the field, which has the keyboard while the `gate` takes a password; returns whether the
     /// user ended it with the Enter key.
     fn field(&mut self, ui: &mut Ui, id: Id, gate: &Gate, palette: &Palette) -> bool {
         let mut letters;

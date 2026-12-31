@@ -283,11 +283,13 @@ impl WayState {
                     Why::NotPaired => gave_up("not paired yet".to_owned()),
                     Why::AnotherKey => gave_up("something else may answer there".to_owned()),
                     Why::Occupied { by } => gave_up(format!("{by} is connected")),
+                    Why::Password => with_problem("Locked", "the computer requires a password"),
                     Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
                     Why::TakenOver { by: None } => gave_up("another viewer took over".to_owned()),
                 };
                 let label = match why {
                     Why::NotPaired => "Pair",
+                    Why::Password => "Enter Password",
                     _ => "Reconnect",
                 };
                 Self {
@@ -348,6 +350,7 @@ pub fn presented(
             ),
             Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
             Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
+            Why::Password => absent("Locked", "The computer requires a password."),
             Why::TakenOver { by: Some(by) } => absent("Disconnected", &format!("{by} took over.")),
             Why::TakenOver { by: None } => absent("Disconnected", "Another viewer took over."),
         },
@@ -601,6 +604,7 @@ mod tests {
         let failed = || Why::Failed("nobody can tell which computer it is".into());
         expect_that!(remedy(failed(), answer()), some(eq("Reconnect")));
         expect_that!(remedy(Why::NotPaired, answer()), some(eq("Pair")));
+        expect_that!(remedy(Why::Password, answer()), some(eq("Enter Password")));
         expect_that!(remedy(failed(), None), none());
     }
 

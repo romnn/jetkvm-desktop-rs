@@ -611,20 +611,23 @@ impl std::fmt::Debug for Command {
     }
 }
 
-/// The deadline of the setup, which is one for all steps up to the answer of a computer.
+/// The deadline of the setup.
+///
+/// A JetKVM has the whole time for each step, and a computer once for all of them up to its answer.
 struct Setup {
     deadline: Instant,
 }
 
 impl Setup {
-    fn start() -> Self {
+    fn since(start: Instant) -> Self {
         Self {
-            deadline: Instant::now() + SETUP_STEP_TIMEOUT,
+            deadline: start + SETUP_STEP_TIMEOUT,
         }
     }
 
+    /// Gives the next step the whole time.
     fn advance(&mut self) {
-        self.deadline = Instant::now() + SETUP_STEP_TIMEOUT;
+        *self = Self::since(Instant::now());
     }
 
     /// Runs one step of the setup within the deadline, which stays as it is.
@@ -641,10 +644,9 @@ impl Setup {
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
-    /// To find the device, to open signaling there and to get its answer may take 10 seconds each, and a
-    /// computer has to answer within 10 seconds of the connection.
-    /// Each step after the answer must finish within 10 seconds of the previous one.
-    /// Those steps run in the session's task, which ends with
+    /// Each step of the setup, from finding the device to the HID handshake, must finish within 10 seconds of
+    /// the previous one, and a computer has to answer the offer within 10 seconds of the connection.
+    /// The steps after the answer run in the session's task, which ends with
     /// [`CloseReason::Disconnected`] when one stalls.
     ///
     /// Encoded video goes to `video` without ever blocking: when the queue is full, the
@@ -2033,10 +2035,10 @@ fn peer_connection(
     Ok(rtc)
 }
 
-/// Opens the signaling WebSocket at whichever of the `resolved` addresses answers, with the login's
-/// cookie for a device with a password.
+/// Opens the signaling WebSocket over the connection to the `device`, with the login's cookie for one with a
+/// password.
 async fn open_signaling(
-    resolved: Vec<SocketAddr>,
+    stream: TcpStream,
     device: &Endpoint,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
@@ -2044,8 +2046,6 @@ async fn open_signaling(
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
-    let stream = http::connect(resolved, SETUP_STEP_TIMEOUT).await;
-    let stream = stream.map_err(ConnectError::Connect)?;
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
@@ -2295,10 +2295,9 @@ async fn join(
         let answer = Box::pin(known.answer(&setup, &mut socket, &sdp, consent, has_proved));
         rtc.sdp_api().accept_answer(pending, answer.await?)?;
     } else {
-        // Only OS Services wants to be done ten seconds after the connection.
-        setup.advance();
         let offer = Message::text(signaling::encode_offer(&sdp));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
+        setup.advance();
         setup
             .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
@@ -2324,17 +2323,30 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
     // A login is only for the device that gave it, and another one may answer now.
     let login = login.filter(|login| login.device == device);
 
+    let mut setup = Setup::since(Instant::now());
     let resolved = async { Ok(http::resolve(&device).await?) };
-    let addresses = Setup::start().step(resolved).await?;
+    let addresses = setup.step(resolved).await?;
+    setup.advance();
 
     // Signaling: the device speaks first.
+    let stream = async {
+        let stream = http::connect(addresses, SETUP_STEP_TIMEOUT).await;
+        stream.map_err(ConnectError::Connect)
+    };
+    let stream = setup.step(stream).await?;
+    let connected = Instant::now();
     // The WebSocket handshake's future is large and runs once, so it lives on the heap
     // instead of in every caller's future.
-    let setup = Setup::start();
     let mut socket = setup
-        .step(Box::pin(open_signaling(addresses, &device, login)))
+        .step(Box::pin(open_signaling(stream, &device, login)))
         .await?;
+    setup.advance();
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
+    match kind {
+        Kind::JetKvm => setup.advance(),
+        // OS Services counts from there too.
+        Kind::Computer => setup = Setup::since(connected),
+    }
     Ok(Opened {
         address: address.clone(),
         device,
@@ -2728,6 +2740,58 @@ mod tests {
         Ok(())
     }
 
+    /// Opens signaling at a device that takes its connection and sends this `introduction` only after a while.
+    ///
+    /// Returns the deadline of the step that follows, and when the device was ready to take the connection, was
+    /// asked for signaling, and was about to introduce itself.
+    #[cfg(target_os = "linux")]
+    async fn slow_steps(introduction: String) -> googletest::Result<(Instant, [Instant; 3])> {
+        const WHILE: Duration = Duration::from_millis(100);
+
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        // Linux lets one connection wait, and no other gets through until that is accepted.
+        let listener = socket.listen(0)?;
+        let address = listener.local_addr()?;
+        let _first = TcpStream::connect(address).await?;
+        let device = async {
+            tokio::time::sleep(WHILE).await;
+            let ready = Instant::now();
+            listener.accept().await?;
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let asked = Instant::now();
+            tokio::time::sleep(WHILE).await;
+            let introduces = Instant::now();
+            socket.send(Message::text(introduction)).await?;
+            Ok(([ready, asked, introduces], socket))
+        };
+        let address = DeviceAddress::from(Endpoint::from(address));
+        let (opened, device): (_, googletest::Result<_>) =
+            tokio::join!(open_at(&address, None), device);
+        let (times, _socket) = device?;
+        Ok((opened?.setup.deadline, times))
+    }
+
+    /// The time for a computer begins with the connection, as on its side, and a JetKVM has all of it for each
+    /// step.
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    #[tokio::test]
+    async fn the_time_for_the_answer_begins_with_the_connection() -> googletest::Result<()> {
+        let key = Arc::new(KeyPair::generate());
+        let version = env!("CARGO_PKG_VERSION");
+        let computer = Connection::new(key, Name::new("office")?, version, None);
+        let (deadline, [ready, asked, _]) = slow_steps(computer.message().to_owned()).await?;
+        expect_that!(deadline, ge(ready + SETUP_STEP_TIMEOUT));
+        expect_that!(deadline, le(asked + SETUP_STEP_TIMEOUT));
+
+        let jetkvm = json!({"type": "device-metadata", "data": {"deviceVersion": "0.5.12"}});
+        let (deadline, [_, _, introduces]) = slow_steps(jetkvm.to_string()).await?;
+        expect_that!(deadline, ge(introduces + SETUP_STEP_TIMEOUT));
+        Ok(())
+    }
+
     /// What a client offered a device.
     struct Offered {
         sdp: String,
@@ -2923,8 +2987,8 @@ mod tests {
             device: device.clone(),
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let resolved = http::resolve(&device).await?;
-        let signal = match open_signaling(resolved, &device, Some(&login)).await {
+        let stream = TcpStream::connect(device.host_and_port()).await?;
+        let signal = match open_signaling(stream, &device, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
@@ -2958,7 +3022,7 @@ mod tests {
                 device: listener.local_addr()?.into(),
                 cookie: HeaderValue::from_static("authToken=7d2e"),
             };
-            let resolved = http::resolve(&login.device).await?;
+            let stream = TcpStream::connect(login.device.host_and_port()).await?;
             let refuse = async {
                 for status in ["401 Unauthorized", status] {
                     let (mut stream, _) = listener.accept().await?;
@@ -2980,7 +3044,7 @@ mod tests {
                 std::future::pending::<googletest::Result<Infallible>>().await
             };
             tokio::select! {
-                signaling = open_signaling(resolved, &login.device, Some(&login)) => {
+                signaling = open_signaling(stream, &login.device, Some(&login)) => {
                     signaling.err().or_fail()
                 }
                 Err(err) = refuse => Err(err),

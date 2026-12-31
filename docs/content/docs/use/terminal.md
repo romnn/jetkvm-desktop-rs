@@ -54,6 +54,7 @@ This needs [OS Services behind the JetKVM]({{< ref "/docs/behind-jetkvm" >}}), a
   To open it directly, name the computer itself, such as `office.example.ts.net`.
 - **It takes the place of a window** of the same computer of yours, and the other way round.
   That window offers to reconnect.
+- **If the computer has [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}),** a direct connection asks for it in the terminal, each time.
 - **If somebody else is connected directly,** the command names them, and ends.
   To take over, add `--take-over`:
 

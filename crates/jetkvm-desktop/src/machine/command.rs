@@ -6,8 +6,8 @@ use std::io::{IsTerminal as _, Write as _};
 use color_eyre::eyre::{self, WrapErr as _};
 use jetkvm_desktop_client::address::Endpoint;
 use jetkvm_desktop_client::auth::{self, Login, LoginError};
-use jetkvm_desktop_client::pairing::Code;
 use jetkvm_desktop_client::pairing::viewer::Occupied;
+use jetkvm_desktop_client::pairing::{Code, Password};
 use jetkvm_desktop_client::power::{Action, Offer, Power};
 use jetkvm_desktop_client::session::{
     Acquaintance, Cipher, CloseReason, ConnectError, Destination, Expected, Session, SessionEvent,
@@ -83,6 +83,12 @@ struct ActionOptions {
     #[arg(long)]
     yes: bool,
 }
+
+/// Asks for a password with this text, and returns what the user typed.
+pub(super) type Prompt = fn(&str) -> std::io::Result<String>;
+
+/// Asks on the terminal, and shows nothing of what is typed.
+pub(super) const ON_TERMINAL: Prompt = |text| rpassword::prompt_password(text);
 
 /// A power action, as the command line names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +198,7 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the computer");
     }
-    let session = open(target, interactive, false, runtime)
+    let session = open(target, interactive.then_some(ON_TERMINAL), false, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = confirm_and_send(action, target, yes, device, &session, runtime);
     session.close();
@@ -200,39 +206,48 @@ fn act(
     result
 }
 
-/// Opens a session for a machine command, logging in to a device with a password, and waits until it
-/// takes calls.
+/// Opens a session for a machine command, and waits until it takes calls.
 ///
+/// The `prompt` asks for the password of a JetKVM or a computer that has one, and there is none without a
+/// terminal.
 /// Whoever is connected to a computer stays, unless this is to `take_over`.
 pub(super) fn open(
     target: &Target,
-    interactive: bool,
-    take_over: bool,
+    prompt: Option<Prompt>,
+    mut take_over: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Session> {
     let mut attempt = Attempt {
         destination: target.route.main.destination()?,
         cipher: target.settings.cipher.unwrap_or_default(),
         login: None,
+        password: None,
         replaces: None,
     };
     let keyring = &target.route.keyring;
-    let connected = match runtime.block_on(connect(&mut attempt, keyring)) {
-        Err(Failure::NoSession(ConnectError::PasswordRequired { device })) => {
-            let file = target.route.password_file.as_ref();
-            attempt.login = log_in(&device, file, interactive, runtime)?;
-            attempt.destination = Destination {
-                addresses: vec![device.into()],
-                // Only a JetKVM asks for a login.
-                expected: Expected::JetKvm,
-            };
-            runtime.block_on(connect(&mut attempt, keyring))
+    let connected = loop {
+        match runtime.block_on(connect(&mut attempt, keyring)) {
+            Err(Failure::NoSession(ConnectError::PasswordRequired { device }))
+                if attempt.login.is_none() =>
+            {
+                let file = target.route.password_file.as_ref();
+                attempt.login = log_in(&device, file, prompt, runtime)?;
+                attempt.destination = Destination {
+                    addresses: vec![device.into()],
+                    // Only a JetKVM asks for a login.
+                    expected: Expected::JetKvm,
+                };
+            }
+            Err(Failure::NoSession(ConnectError::ComputerPasswordRequired)) => {
+                attempt.password = Some(ask_for_password(&target.route.name, prompt)?);
+            }
+            // Whoever is there by the next attempt was not meant.
+            Err(Failure::NoSession(ConnectError::Occupied(by))) if take_over => {
+                take_over = false;
+                attempt.replaces = Some(by);
+            }
+            connected => break connected,
         }
-        Err(Failure::NoSession(ConnectError::Occupied(by))) if take_over => {
-            attempt.replaces = Some(by);
-            runtime.block_on(connect(&mut attempt, keyring))
-        }
-        connected => connected,
     };
     let (session, mut events) = connected.map_err(|failure| match failure {
         Failure::Files(err) => err,
@@ -274,6 +289,8 @@ pub(super) struct Attempt {
     pub destination: Destination,
     pub cipher: Cipher,
     pub login: Option<Login>,
+    /// The password of the computer, until that refuses it.
+    pub password: Option<Password>,
     /// Who has to leave for it.
     pub replaces: Option<Occupied>,
 }
@@ -289,6 +306,7 @@ pub(super) async fn connect(
         cipher: attempt.cipher,
         acquaintance: Acquaintance {
             take_over: attempt.replaces.take(),
+            password: attempt.password.take(),
             ..Acquaintance::default()
         },
         destination: attempt.destination.clone(),
@@ -303,6 +321,7 @@ pub(super) async fn connect(
     };
     let connected = keyring.connect(&mut options, video, None).await;
     attempt.destination = options.destination;
+    attempt.password = options.acquaintance.password;
     connected
 }
 
@@ -324,12 +343,21 @@ fn pair(
     Ok(())
 }
 
-/// Logs in to the device with the password from its file, or else asks for it on the terminal, without
-/// echo.
+/// Asks for the password of the computer called `name`.
+fn ask_for_password(name: &str, prompt: Option<Prompt>) -> eyre::Result<Password> {
+    let Some(prompt) = prompt else {
+        eyre::bail!("the computer requires a password, which this command asks for on a terminal");
+    };
+    let typed = prompt(&format!("Password for viewers of {name}: "))
+        .wrap_err("reading the password failed")?;
+    Ok(Password::new(&typed)?)
+}
+
+/// Logs in to the device with the password from its file, or else asks for it.
 fn log_in(
     device: &Endpoint,
     file: Option<&PasswordFile>,
-    interactive: bool,
+    prompt: Option<Prompt>,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<Option<Login>> {
     let log_in = |password: String| match runtime.block_on(auth::login(device, &password)) {
@@ -348,18 +376,18 @@ fn log_in(
             },
             Err(err) => err,
         };
-        if !interactive {
+        if prompt.is_none() {
             return Err(problem);
         }
         eprintln!("{problem:#}");
     }
-    if !interactive {
+    let Some(prompt) = prompt else {
         eyre::bail!(
             "the JetKVM requires a password, which this command takes from the `password-file` of a \
              connection, or asks for on a terminal"
         );
-    }
-    let password = rpassword::prompt_password(format!("Password for the JetKVM at {device}: "))
+    };
+    let password = prompt(&format!("Password for the JetKVM at {device}: "))
         .wrap_err("reading the password failed")?;
     log_in(password).wrap_err("logging in failed")
 }
@@ -466,6 +494,7 @@ mod tests {
     use googletest::prelude::*;
     use indoc::formatdoc;
     use jetkvm_desktop_client::pairing::KeyPair;
+    use jetkvm_desktop_client::pairing::service::PasswordRegistration;
     use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
     use std::collections::HashMap;
@@ -523,6 +552,59 @@ mod tests {
         pair(&own, "office", code, &runtime).or_fail()?;
         let own = config(&key, &data)?;
         assert_that!(own.connections().paired, elements_are![eq(&key.public())]);
+        Ok(())
+    }
+
+    /// A command asks for the password of a computer before it hears who is connected there, and once.
+    #[gtest]
+    fn a_command_asks_for_the_password_of_a_computer() -> googletest::Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let key = Arc::new(KeyPair::generate());
+        let options = DeviceOptions {
+            computer: Some(Computer {
+                key: Arc::clone(&key),
+                password: Some(PasswordRegistration::new(&Password::new("open sesame")?)),
+                ..Computer::default()
+            }),
+            ..DeviceOptions::default()
+        };
+        let mut device = runtime.block_on(Device::start(options))?;
+        let address = device.address();
+        runtime.spawn(async move {
+            let mut viewer = device.accept().await;
+            while let Some(current) = &mut viewer {
+                while current.next().await.is_some() {}
+                viewer = device.accept().await;
+            }
+        });
+        let open_from = |data: &TempDir, prompt, take_over| -> googletest::Result<_> {
+            let text = formatdoc! {r#"
+                [connections.office]
+                direct = "{address}"
+                key = "{}"
+            "#, key.public()};
+            let config = Config::for_test(&text, data.path()).or_fail()?;
+            let target = config.find("office").or_fail()?;
+            Ok(open(&target, prompt, take_over, &runtime).map_err(|err| format!("{err:#}")))
+        };
+        let right: Option<Prompt> = Some(|_| Ok("open sesame".into()));
+        let wrong: Option<Prompt> = Some(|_| Ok("open says me".into()));
+
+        let (laptop, tablet) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let _laptop = open_from(&laptop, right, false)?.or_fail()?;
+        for (prompt, take_over, says) in [
+            (
+                None,
+                true,
+                "requires a password, which this command asks for on a terminal",
+            ),
+            (wrong, true, "the password of the computer did not work"),
+            (right, false, "--take-over connects in their place"),
+        ] {
+            let refused = open_from(&tablet, prompt, take_over)?.err();
+            expect_that!(refused, some(contains_substring(says)));
+        }
+        expect_that!(open_from(&tablet, right, true)?.err(), none());
         Ok(())
     }
 

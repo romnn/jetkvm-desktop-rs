@@ -150,4 +150,5 @@ studio = "pair_m1Rv…"
 - **The file `paired.toml`,** which the programs write themselves.
 
 [Keys and files]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) says where both are.
+If a computer has [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}), those from the settings need it too.
 Codes go on working beside the files, for a computer that you do not manage this way.
