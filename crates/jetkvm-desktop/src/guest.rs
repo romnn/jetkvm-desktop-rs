@@ -2822,6 +2822,7 @@ mod tests {
         shared.target.copy_image(b"screenshot", false);
         shared.target.refuses.store(true, Ordering::Relaxed);
         shared.set(false, true).await;
+        shared.target.transferring.notified().await;
         shared.settle().await;
         assert!(shared.local.png.lock().is_none());
 
