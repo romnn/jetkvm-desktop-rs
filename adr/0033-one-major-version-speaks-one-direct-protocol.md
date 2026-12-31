@@ -54,7 +54,8 @@ whichever of the two is the older one.
 
 ## Consequences
 
-- A change to the protocol that an older release cannot take part in costs a release of both programs.
+- A change that keeps an older release out without anybody having turned something on costs a new major version of both
+  programs.
   Whatever can be added so that an older one ignores it should be.
 - The first message, with the version and the source in it, has to stay readable in every major version.
 - After an update of OS Services, the direct way comes back by itself beside a JetKVM.

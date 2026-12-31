@@ -24,7 +24,7 @@ ipkvm-os-services --remove-password
 ```
 
 The first asks for it twice and shows nothing of it, and also replaces an earlier one.
-It is no argument and stands in no settings file, and nothing sets or removes it from the other side.
+It is no argument and stands in no settings file, and the exchange has no message that sets or removes it.
 It has 1 to 1024 bytes of UTF-8, taken as they are.
 
 **The viewer asks for it each time that somebody connects,** and only after the computer has proved its key.
@@ -34,15 +34,15 @@ It keeps it in memory for as long as that person goes on using this computer:
 |---|---|
 | a break in the network, a restart of the service, a change from the sign-in screen to the desktop | the person disconnects, or changes to another computer or to the list |
 | the JetKVM stands in meanwhile | the person chooses the JetKVM |
-| the question whether to take over from somebody | the password turned out to be wrong, or the computer has another key |
+| the question whether to take over from somebody | the password turned out to be wrong, or the person pairs with another key in place of this computer |
 | | the viewer or the command ends |
 
 A viewer that connects by itself opens no question.
 It says that the computer wants its password, and the person asks for the direct way again.
-The commands under `jetkvm-desktop machine` ask in the terminal, and fail without one.
+A command under `jetkvm-desktop machine` that needs the password asks in the terminal, and fails without one.
 
 **It protects the direct connection, all of it:** picture, input, clipboard, files, the shell and the sign-in screen.
-A JetKVM at that computer is another way in with a password of its own, and `--set-password` says so.
+A JetKVM at that computer is another way in with settings of its own, and `--set-password` says so.
 
 ### What the service stores
 
@@ -54,14 +54,28 @@ password = "…"
 ```
 
 Without a password, the file is the one line of ADR 38.
-A service from before this cannot read the other form, and refuses to start instead of letting viewers in without
-the password.
-So does a service whose file is broken.
-`password` is base64 of OPAQUE's server setup and then its password file.
+The other form needs both fields.
+`password` is base64 of 320 bytes, as `opaque-ke` 4.0.1 writes them: 128 of its `ServerSetup`, which are the seed of
+the OPRF with 64, the private key with 32 and a public key that stands in for unknown users with 32, and then 192 of
+its `ServerRegistration`, which are the public key with 32, the masking key with 64 and the envelope with 96.
 Each `--set-password` makes both anew, plays both parts of the registration by itself, and keeps the private key.
 
-A service that runs looks at the file as it looks at its lists, and disconnects whoever is connected when the
-password was set or changed.
+A change of `key` is one step for all processes, as that of `paired.toml`: a lock is held from reading it until the
+new file has taken its place as a whole, with the same rights.
+When it fails, the earlier file stays.
+
+The service reads the file for each offer, and about once a second while a viewer is connected.
+An exchange belongs to what the file had when it began.
+Once the service finds a password that was set or changed, it ends the exchanges that began before, and disconnects
+the viewer that came by one of them.
+**While the file cannot be read or is broken, the service lets nobody in and keeps nobody connected.**
+That holds for each run of the service, also for those that show the sign-in screen.
+
+A service from before this cannot read the form with a password, and takes no connections when it starts with it.
+One that already runs keeps its key in memory and knows nothing of the password, so it protects the computer only
+once that service has ended.
+On a Mac that also counts for the copy that shows the sign-in screen, which an administrator installs.
+`--set-password` looks whether the service that runs is one that knows the password, and says so when it is not.
 
 ### The messages
 
@@ -74,16 +88,20 @@ What it signs has one more field:
 | `{}` | it can send one, and has none |
 | `{"message": …}` | KE1 of OPAQUE, 96 bytes in base64 |
 
-Without a password on the computer, nothing else changes, and an older service ignores the field.
-With one, the service looks at the offer in this order, and nothing of it is used before the last step:
+An older service ignores the field.
+The signed text of an answer now holds exactly one of `sdp`, `occupied`, `passwordRequired`, which is `true`, and
+`retryAfter`, a whole number of seconds from 1 to 300.
+After the last two, the service closes the connection.
+
+Without a password on the computer, the service answers as in ADR 38, also when the offer has KE1.
+With one, it looks at the offer in this order, and uses nothing of it before the last step:
 
 1. The key and the signature, as before.
    A stranger is refused as before and learns nothing of a password.
 2. Without the field, it closes with 1011 and "This computer asks for a password. Update jetkvm-desktop to connect".
-   With `{}`, its signed answer has `passwordRequired: true` in place of `sdp` and `occupied`, and ends the
-   connection.
-3. With KE1, it counts a try, and refuses one that comes too early with a signed answer that has `retryAfter`, the
-   seconds until the next one.
+   With `{}`, it answers `passwordRequired`.
+3. With KE1, it looks whether this viewer may try now, and answers `retryAfter` if not
+   (see [Wrong passwords](#wrong-passwords)).
 4. Otherwise it goes on:
 
 ```text
@@ -96,42 +114,69 @@ With one, the service looks at the offer in this order, and nothing of it is use
 
 **5a. `password`** has `message`, KE2 with 320 bytes, and `signature`, the service's, both in base64.
 **5b. `password`** has `message`, KE3 with 64 bytes in base64.
-The answer is as before, also with `occupied`: who is there is told only to somebody with the password.
+The answer after it says `sdp` or `occupied`.
 
-`H` is the SHA-512 of the offer's `signed` text, as sent, and `K` the bytes of KE2:
+`H` is the SHA-512 of `O` with 64 bytes, and `K` is KE2 with 320 bytes, after base64:
 
 ```text
 OPAQUE's context   E("os-services-direct/1 password", M, V, H)
 the service signs  E("os-services-direct/1 password", M, V, H, K)
 ```
 
-So a proof counts for one offer alone, with its certificate, its `takeOver` and its `ifFree`, and the viewer takes
-KE2 only from the computer that it expects.
-Another KE1 for another offer needs the password again, which the viewer has in memory.
+So a proof counts for one offer alone, with its certificate, its `takeOver` and its `ifFree`.
+Another offer needs a new KE1 and the password again, which the viewer has in memory.
 
-OPAQUE is that of ADR 38 with these two differences:
+**The viewer** checks the signature of 5a before it gives KE2 to OPAQUE, and sends 5b only when both fit.
+
+- When the signature does not fit, the computer has not proved its key, and the next address has its turn.
+- When the signature fits and OPAQUE refuses KE2, the password is wrong.
+  The viewer sends nothing more, forgets it and says so, and tries it at no other address.
+- `passwordRequired` and `retryAfter` end the search for the computer, as `occupied` does.
+  After `retryAfter`, the viewer keeps the password, says how long to wait, and tries again no earlier.
+  A command says it and ends.
+- After an offer with `{}`, it takes `passwordRequired` or an answer as before, and after one with KE1 also
+  `retryAfter` and 5a.
+- A closing code alone never says that the password was wrong.
+
+**The service** checks KE3 against the exchange that made 5a.
+Only then does it read the SDP, look at `takeOver` and `ifFree`, make a WebRTC peer, or say who has the place.
+After a KE3 that does not fit, it closes with 1011, and whoever has the place keeps it.
+
+OPAQUE is that of ADR 38, with the password of the computer in place of the eight digits and these two differences:
 
 | | |
 |---|---|
-| Key stretching | Argon2id 1.3 with 64 MiB, 3 passes and 4 lanes, 64 bytes, on the viewer |
+| Key stretching | Argon2id 1.3 with a salt of 16 zero bytes, 64 MiB, 3 passes and 4 lanes, 64 bytes, without a secret or other data |
 | Credential identifier | `os-services-direct/1 password` |
 
+The service stretches the password when it is set, and the viewer when it connects.
 The ten seconds for the whole exchange stay.
 Nobody types meanwhile, as the question comes between two connections.
 
 **A code still pairs by itself.**
-When the computer has a password, the pairing ends with a signed answer that says `passwordRequired`, as it can end
-with `occupied`, and the viewer asks as for any other connection.
-Whoever can have a code shown on that computer could also set its password.
+A code makes a viewer known, and with a password set, that alone gives it no access.
+After message 4, the viewer sends its offer with `{}`, also when it has a password in memory, and the service takes
+none with KE1 there.
+When the computer has a password, the service checks the key and the signature, saves the viewer, and answers
+`passwordRequired`, and the viewer saves the computer after the check of that answer.
+That ends the pairing, as `occupied` can.
+`machine pair` is done then, and whoever goes on connects as a known viewer.
+A viewer from before this gets its refusal before it is saved, and the code is used.
 
 ### Wrong passwords
 
-The service counts a try for each key of a viewer, as it sends KE2, because KE2 already tells the viewer whether the
-password was right.
-Five are free.
-Then the viewer has to wait 5 seconds, and twice as long after each further one, up to 5 minutes.
-A right password ends the count.
-It is one count for all networks, and in memory only.
+KE2 already tells the viewer whether the password was right, so the service counts a try for the key of the viewer
+before it sends KE2.
+Nothing takes a try back when the connection ends without KE3.
+
+- **The first five need no wait.**
+  From the fifth on, the next one may begin after 5 seconds, then after 10, 20, 40, 80, 160 and at last 300, each
+  measured from the try before.
+- **A try that comes too early** gets `retryAfter`, with the seconds that are left, rounded up.
+  It is not counted, and changes no wait.
+- **A right KE3 ends the count** for that key.
+- To look and to count are one step for all connections with that key.
+  It is one count for all networks, in memory, by a clock that nobody sets.
 
 So who has stolen one viewer's key slows down that key and no other.
 The way to stop them is to remove the viewer.
@@ -142,7 +187,7 @@ The way to stop them is to remove the viewer.
   Argon2id.
   Whoever has that copy has the computer's private key as well.
 - **A restart of the service** starts the count anew.
-  Nothing in the exchange can cause one.
+  No message of the exchange asks for one.
 - **An open viewer** that is connected, or tries to connect again, has the password in memory.
   Whoever sits down at it can go on.
 - **Somebody who listens in the local network** sees that a password was asked for, by the messages.
