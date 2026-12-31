@@ -125,6 +125,12 @@ class Viewer(Elsewhere):
     def run(self, *arguments):
         return run(*self.command("/opt/e2e/jetkvm-desktop", *arguments), check=False)
 
+    def set_own_password(self, password):
+        terminal = Terminal(self.name, *self.command("/opt/e2e/jetkvm-desktop", "--set-password"))
+        terminal.enter("New password: ", password)
+        terminal.enter("New password again: ", password)
+        terminal.ends("The password is set.", well=True)
+
 
 class Terminal:
     """A program in a terminal, in which somebody types."""
@@ -398,6 +404,20 @@ def check():
     time.sleep(3)
     sixth.works()
     Shell(laptop, "--take-over", at="desk").works()
+
+    # A password of the viewer itself comes before all others, and the key stays the same.
+    laptop.set_own_password("correct horse")
+    if laptop.run("--print-key").returncode == 0:
+        raise Failed("the viewer tells its key without its password")
+    own = "Password of the viewer on this computer: "
+    wrong = Shell(laptop, "--take-over", at="desk")
+    wrong.enter(own, "wrong horse")
+    wrong.ends("the password did not open the key")
+    computer.set_password("open sesame")
+    both = Shell(laptop, "--take-over", at="desk")
+    both.enter(own, "correct horse")
+    both.enter(question, "open sesame")
+    both.works()
 
 
 def main(check):

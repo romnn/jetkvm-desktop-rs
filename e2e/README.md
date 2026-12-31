@@ -27,6 +27,7 @@ Then it allows the local network, from which nobody gets in before that, and has
 although another one has the first of its addresses.
 At the end somebody sets a password at the computer: the viewer that is connected goes, a wrong one lets nobody in,
 and once it is removed the key is enough again.
+Then the viewer gets a password of its own, which it asks for before that of the computer.
 
 `CHECK=window` uses the viewer as people do, with its window and its keys, and `window.py` says how.
 The viewer is on a computer of its own in the same machine, with a network and a screen that is only in memory, so
@@ -36,7 +37,7 @@ It checks that the window shows the picture and takes the mouse and the keys, an
 last here, also right after the copy and while a long text is still on its way.
 It checks that a text and a picture from the computer are here once the viewer loses the focus, and that no copy
 goes back to where it came from.
-The computer has a password, which the window has to ask for, also after a wrong one.
+The viewer and the computer each have a password, which the window has to ask for, also after a wrong one.
 Under sway, the monitor sleeps before the viewer connects, which has to say so, and a key has to wake it.
 At the end another user takes the screen for a while: the viewer has to say so, and its keys must arrive nowhere.
 
