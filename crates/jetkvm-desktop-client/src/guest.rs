@@ -68,6 +68,9 @@ pub struct ClipboardContent {
     /// Whether an unmarked picture is available at this count.
     #[serde(default)]
     pub picture: bool,
+    /// Whether the text has formatting too, which goes over with it on a channel of its own.
+    #[serde(default)]
+    pub formatted: bool,
 }
 
 impl ClipboardContent {

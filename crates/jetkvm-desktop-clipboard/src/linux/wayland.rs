@@ -10,8 +10,9 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use wl_clipboard_rs::paste::{ClipboardType, Seat};
 use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 
-use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
-use crate::{CapturedPicture, Error, Held, LARGEST_PNG, LARGEST_TEXT, Reading, classify};
+use super::{FILES, HTML, MARK, PATIENCE, PNG, Watch, desktop};
+use crate::whole::LARGEST_WHOLE_TEXT;
+use crate::{CapturedPicture, Error, Held, LARGEST_COPY, Reading, classify};
 
 /// The types of a plain text, the best first.
 const PLAIN: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
@@ -44,21 +45,22 @@ fn read_offer<P: Read + AsFd>(
     if marked && !read.secrets() {
         return Ok(Held::Secret(None));
     }
+    let most = read.longest_text();
     let find = |wanted: &str| types.iter().find(|ty| ty.eq_ignore_ascii_case(wanted));
     let plain = PLAIN
         .into_iter()
         .find_map(find)
-        .map(|format| receive(format).and_then(text))
+        .map(|format| receive(format).and_then(|pipe| text(pipe, most)))
         .transpose()?;
-    let held = classify(plain, marked);
-    if held == Held::Other
-        && find(FILES).is_none()
-        && let Some(format) = find(PNG)
-    {
-        return read
-            .picture(|| read_from(&mut receive(format)?, LARGEST_PNG).map(CapturedPicture::png));
+    match (classify(plain, marked, most), find(HTML), find(PNG)) {
+        (Held::Text(text), Some(format), _) => {
+            let html = || read_from(&mut receive(format)?, LARGEST_WHOLE_TEXT);
+            Ok(read.formatted(text, html))
+        }
+        (Held::Other, _, Some(format)) if find(FILES).is_none() => read
+            .picture(|| read_from(&mut receive(format)?, LARGEST_COPY).map(CapturedPicture::png)),
+        (held, _, _) => Ok(held),
     }
-    Ok(held)
 }
 
 pub fn watch(tell: impl Fn() + Send + 'static) -> Result<Watch, Error> {
@@ -80,10 +82,10 @@ fn watcher(selection: ClipboardType) -> Result<Watcher, Error> {
     Watcher::new(selection.into(), seat).map_err(desktop)
 }
 
-fn text(mut pipe: impl Read + AsFd) -> Result<String, Error> {
-    let bytes = read_from(&mut pipe, LARGEST_TEXT)?;
+fn text(mut pipe: impl Read + AsFd, most: usize) -> Result<String, Error> {
+    let bytes = read_from(&mut pipe, most)?;
     // One byte more than fits tells that it is too long, whichever character that cuts.
-    if bytes.len() > LARGEST_TEXT {
+    if bytes.len() > most {
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     String::from_utf8(bytes).map_err(|_| Error::Damaged)
@@ -222,6 +224,36 @@ mod tests {
             reader.take().ok_or(Error::Damaged)
         })?;
         expect_that!(secret == Held::Secret(Some("private".into())), eq(true));
+        Ok(())
+    }
+
+    /// A look at the clipboard does not wait for formatting, and a picture from a web page stays one.
+    #[gtest]
+    fn formatting_is_only_read_on_request() -> googletest::Result<()> {
+        let pipe = |format: &str| {
+            let (reader, mut writer) = std::io::pipe().map_err(desktop)?;
+            let content = if format == HTML {
+                "<b>text</b>"
+            } else {
+                "text"
+            };
+            writer.write_all(content.as_bytes()).map_err(desktop)?;
+            Ok(reader)
+        };
+        let types = ["text/plain", HTML].map(str::to_owned);
+        let held = read_offer(&types, Reading::Held { secrets: false }, |format| {
+            expect_that!(format, eq("text/plain"));
+            pipe(format)
+        })?;
+        expect_that!(held == Held::Formatted("text".into()), eq(true));
+
+        let mut html = None;
+        read_offer(&types, Reading::Text(&mut html), pipe)?;
+        expect_that!(html, some(eq("<b>text</b>")));
+
+        let picture = [HTML, PNG].map(str::to_owned);
+        let held = read_offer(&picture, Reading::Held { secrets: false }, pipe)?;
+        expect_that!(held == Held::Picture, eq(true));
         Ok(())
     }
 

@@ -17,8 +17,16 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
-use super::{FILES, MARK, PATIENCE, PNG, Watch, desktop};
-use crate::{CapturedPicture, Error, Held, LARGEST_PNG, Reading, classify, if_there};
+use super::{FILES, HTML, MARK, PATIENCE, PNG, Watch, desktop};
+use crate::whole::LARGEST_WHOLE_TEXT;
+use crate::{CapturedPicture, Error, Held, LARGEST_COPY, Reading, classify, if_there};
+
+/// The types of a text in UTF-8, one of which nearly every program offers.
+const UNICODE: [&str; 3] = [
+    "UTF8_STRING",
+    "text/plain;charset=utf-8",
+    "text/plain;charset=UTF-8",
+];
 
 pub fn read(
     clipboard: &mut arboard::Clipboard,
@@ -41,18 +49,41 @@ pub fn read(
         ClipboardType::Regular => LinuxClipboardKind::Clipboard,
         ClipboardType::Primary => LinuxClipboardKind::Primary,
     };
-    let plain = if_there(clipboard.get().clipboard(selection).text())?;
-    let mut held = classify(plain, is_marked);
-    if held == Held::Other {
-        let target = owner.atom(PNG)?;
-        if types.contains(&target) && !types.contains(&owner.atom(FILES)?) {
-            held = read.picture(|| {
-                owner
-                    .read_bytes(target, LARGEST_PNG)
-                    .map(CapturedPicture::png)
-            })?;
+    let offered = |name| -> Result<_, Error> {
+        let atom = owner.atom(name)?;
+        Ok(types.contains(&atom).then_some(atom))
+    };
+    // `arboard` sets no limit to a long text.
+    let long = if let Reading::Text(_) = &read {
+        UNICODE
+            .into_iter()
+            .find_map(|name| offered(name).transpose())
+            .transpose()?
+    } else {
+        None
+    };
+    let plain = match long {
+        Some(plain) => {
+            let plain = owner.read_bytes(plain, LARGEST_WHOLE_TEXT)?;
+            Some(String::from_utf8(plain).map_err(|_| Error::Damaged)?)
         }
-    }
+        None => if_there(clipboard.get().clipboard(selection).text())?,
+    };
+    let held = match classify(plain, is_marked, read.longest_text()) {
+        Held::Text(text) => match offered(HTML)? {
+            Some(html) => read.formatted(text, || owner.read_bytes(html, LARGEST_WHOLE_TEXT)),
+            None => Held::Text(text),
+        },
+        Held::Other if offered(FILES)?.is_none() => match offered(PNG)? {
+            Some(png) => read.picture(|| {
+                owner
+                    .read_bytes(png, LARGEST_COPY)
+                    .map(CapturedPicture::png)
+            })?,
+            None => Held::Other,
+        },
+        held => held,
+    };
     owner.check_unchanged()?;
     Ok(held)
 }

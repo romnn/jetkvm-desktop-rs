@@ -4,38 +4,17 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageError, codecs::png::PngDecoder};
 
-use crate::{Error, Held, LARGEST_PNG};
+use crate::{Error, LARGEST_COPY};
 
 const LARGEST_PIXELS: u64 = 16 << 20;
 
 pub fn check_size(size: usize, png: bool) -> Result<(), Error> {
     let limit = if png {
-        LARGEST_PNG
+        LARGEST_COPY
     } else {
         (128 << 20) + (1 << 20)
     };
     (size <= limit).then_some(()).ok_or(Error::PictureTooLarge)
-}
-
-pub enum Reading<'a> {
-    Held { secrets: bool },
-    Picture(&'a mut Option<CapturedPicture>),
-}
-
-impl Reading<'_> {
-    pub fn secrets(&self) -> bool {
-        matches!(self, Self::Held { secrets: true })
-    }
-
-    pub fn picture(
-        self,
-        read: impl FnOnce() -> Result<CapturedPicture, Error>,
-    ) -> Result<Held, Error> {
-        if let Self::Picture(picture) = self {
-            *picture = Some(read()?);
-        }
-        Ok(Held::Picture)
-    }
 }
 
 /// Picture bytes captured while the clipboard copy and its marks could still be checked.
@@ -130,5 +109,5 @@ impl From<ImageError> for Error {
 fn rejects_a_picture_above_either_limit() {
     assert!(dimensions(4096, 4096).is_ok());
     assert!(dimensions(4097, 4096).is_err());
-    assert!(check_size(LARGEST_PNG + 1, true).is_err());
+    assert!(check_size(LARGEST_COPY + 1, true).is_err());
 }

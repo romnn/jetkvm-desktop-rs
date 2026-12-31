@@ -2,8 +2,10 @@
 //! Clipboard calls can wait for the owner, so they run away from the window and network threads.
 
 mod picture;
-use picture::Reading;
+mod whole;
 pub use picture::{CapturedPicture, DecodedPicture};
+use whole::Reading;
+pub use whole::{Captured, CopiedText, Kind, LARGEST_COPY, Received};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -23,11 +25,6 @@ use windows as platform;
 /// Keep one message worth of text so OS Services can cut a long reply at a character boundary.
 const LARGEST_TEXT: usize = 64 << 10;
 
-/// The largest PNG that can cross the connection, in bytes.
-///
-/// X11 takes a copied picture in one request of just under 16 MiB, and encoding it again there can make it larger.
-pub const LARGEST_PNG: usize = 12 << 20;
-
 /// What a clipboard holds.
 #[derive(PartialEq, Eq)]
 pub enum Held {
@@ -39,6 +36,8 @@ pub enum Held {
     Picture,
     /// Plain text without a secret mark.
     Text(String),
+    /// The same for a text that has formatting too, which is only read on request.
+    Formatted(String),
     /// A marked copy, with its text only if requested.
     Secret(Option<String>),
     /// The start of a longer text, for a truncated reply to a KVM.
@@ -107,38 +106,36 @@ impl Clipboard {
             .read(&mut self.writer, Reading::Held { secrets })
     }
 
-    /// Reads the unmarked picture at `expected`, using the change count from [`Self::watch`].
+    /// Reads the unmarked copy of this `kind` at `expected`, using the change count from [`Self::watch`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] if the copy changed or the clipboard, its marks or its picture cannot be read.
-    pub fn capture_picture(
+    /// Returns [`Error`] if the copy changed or the clipboard, its marks or the copy cannot be read.
+    pub fn capture(
         &mut self,
+        kind: Kind,
         changes: &Changes,
         expected: u64,
-    ) -> Result<Option<CapturedPicture>, Error> {
+    ) -> Result<Option<Captured>, Error> {
         if changes.count() != expected {
             return Err(Error::Changed);
         }
-        let mut picture = None;
-        let held = self
-            .reader
-            .read(&mut self.writer, Reading::Picture(&mut picture));
+        let (mut picture, mut html) = (None, None);
+        let read = match kind {
+            Kind::Picture => Reading::Picture(&mut picture),
+            Kind::Text => Reading::Text(&mut html),
+        };
+        let held = self.reader.read(&mut self.writer, read);
         if changes.count() != expected {
             return Err(Error::Changed);
         }
-        held?;
-        Ok(picture)
-    }
-
-    /// Puts a decoded picture on the regular clipboard.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error`] when the desktop refuses the write.
-    pub fn copy_picture(&mut self, picture: DecodedPicture) -> Result<(), Error> {
-        self.writer.set_image(picture.0)?;
-        Ok(())
+        Ok(match (kind, held?) {
+            (Kind::Picture, _) => picture.map(Captured::Picture),
+            (Kind::Text, Held::Text(text) | Held::Formatted(text)) => {
+                Some(Captured::Text(CopiedText { text, html }))
+            }
+            (Kind::Text, _) => None,
+        })
     }
 
     /// Puts plain text on the clipboard.
@@ -148,6 +145,23 @@ impl Clipboard {
     /// Returns [`Error`] when the desktop refuses the write.
     pub fn copy(&mut self, text: &str) -> Result<(), Error> {
         self.writer.set_text(text)?;
+        Ok(())
+    }
+
+    /// Puts a copy that came over whole on the regular clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the desktop refuses the write.
+    pub fn copy_whole(&mut self, copy: Received) -> Result<(), Error> {
+        match copy {
+            Received::Picture(DecodedPicture(image)) => self.writer.set_image(image)?,
+            Received::Text(CopiedText { text, html: None }) => self.writer.set_text(text)?,
+            Received::Text(CopiedText {
+                text,
+                html: Some(html),
+            }) => self.writer.set().html(html, Some(text))?,
+        }
         Ok(())
     }
 
@@ -176,14 +190,14 @@ impl Changes {
     }
 }
 
-fn classify(plain: Option<String>, marked: bool) -> Held {
+fn classify(plain: Option<String>, marked: bool, most: usize) -> Held {
     let text = plain.filter(|text| !text.is_empty());
     if marked {
-        return Held::Secret(text.filter(|text| text.len() <= LARGEST_TEXT));
+        return Held::Secret(text.filter(|text| text.len() <= most));
     }
     match text {
-        Some(mut text) if text.len() > LARGEST_TEXT => {
-            text.truncate(text.floor_char_boundary(LARGEST_TEXT));
+        Some(mut text) if text.len() > most => {
+            text.truncate(text.floor_char_boundary(most));
             Held::TooLarge(text)
         }
         Some(text) => Held::Text(text),
@@ -209,19 +223,28 @@ mod tests {
     fn only_unmarked_text_can_be_shared_automatically() {
         let text = || Some("text".to_owned());
         expect_that!(
-            classify(text(), false) == Held::Text("text".into()),
+            classify(text(), false, LARGEST_TEXT) == Held::Text("text".into()),
             eq(true)
         );
-        expect_that!(classify(text(), true) == Held::Secret(text()), eq(true));
+        expect_that!(
+            classify(text(), true, LARGEST_TEXT) == Held::Secret(text()),
+            eq(true)
+        );
         let long = || Some("a".repeat(LARGEST_TEXT + 1));
-        expect_that!(classify(long(), true) == Held::Secret(None), eq(true));
+        expect_that!(
+            classify(long(), true, LARGEST_TEXT) == Held::Secret(None),
+            eq(true)
+        );
         let long = Some("€".repeat(LARGEST_TEXT / 3 + 1));
         expect_that!(
-            matches!(classify(long, false), Held::TooLarge(part) if part.len() == LARGEST_TEXT - 1),
+            matches!(classify(long, false, LARGEST_TEXT), Held::TooLarge(part) if part.len() == LARGEST_TEXT - 1),
             eq(true)
         );
         for empty in [None, Some(String::new())] {
-            expect_that!(classify(empty, false) == Held::Other, eq(true));
+            expect_that!(
+                classify(empty, false, LARGEST_TEXT) == Held::Other,
+                eq(true)
+            );
         }
     }
 }

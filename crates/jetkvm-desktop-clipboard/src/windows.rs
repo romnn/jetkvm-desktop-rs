@@ -1,7 +1,7 @@
 //! Windows gives us exclusive access while we check the marks and read the clipboard.
 
 use std::io::Cursor;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use clipboard_win::{
 };
 use image::codecs::bmp::BmpDecoder;
 
+use crate::whole::LARGEST_WHOLE_TEXT;
 use crate::{CapturedPicture, Error, Held, Reading, classify, picture};
 
 /// How often to try again, 5 ms apart, while another program has the clipboard open.
@@ -22,6 +23,7 @@ pub struct Reader {
     /// Those of Windows that mark one unless their value is 1, which allows what they are about.
     permissions: [u32; 2],
     png: u32,
+    html: u32,
 }
 
 impl Reader {
@@ -40,6 +42,7 @@ impl Reader {
                 format("CanUploadToCloudClipboard")?,
             ],
             png: format("PNG")?,
+            html: format("HTML Format")?,
         })
     }
 
@@ -56,7 +59,21 @@ impl Reader {
             .then(|| clipboard_win::get::<String, _>(Unicode))
             .transpose()
             .map_err(desktop)?;
-        let held = classify(plain, is_marked);
+        let held = match classify(plain, is_marked, read.longest_text()) {
+            Held::Text(text) if is_format_avail(self.html) => {
+                return Ok(read.formatted(text, || {
+                    // The document around the copied part is longer.
+                    let most = 2 * LARGEST_WHOLE_TEXT;
+                    let size = raw::size(self.html).map_or(0, NonZeroUsize::get);
+                    let mut bytes = vec![0; if size <= most { size } else { 0 }];
+                    let read = raw::get(self.html, &mut bytes).map_err(desktop)?;
+                    bytes.truncate(read);
+                    drop(open);
+                    html_fragment(&bytes).map(<[u8]>::to_vec)
+                }));
+            }
+            held => held,
+        };
         if held != Held::Other || is_format_avail(CF_HDROP) {
             return Ok(held);
         }
@@ -95,6 +112,30 @@ impl Reader {
     pub fn watch(&self) -> Result<Changes, Error> {
         Ok(Changes)
     }
+}
+
+/// Returns the part that was copied, as the document around it can have more than that.
+fn html_fragment(bytes: &[u8]) -> Result<&[u8], Error> {
+    let place = |name: &str| {
+        // The header comes first, and has a line for each place.
+        let mut lines = bytes.split(|&byte| matches!(byte, b'\r' | b'\n'));
+        let value = lines.find_map(|line| line.strip_prefix(name.as_bytes()))?;
+        std::str::from_utf8(value).ok()?.trim().parse().ok()
+    };
+    place("StartFragment:")
+        .zip(place("EndFragment:"))
+        .and_then(|(start, end)| bytes.get(start..end))
+        .ok_or(Error::Damaged)
+}
+
+#[test]
+fn only_the_copied_part_of_a_document_is_read() -> Result<(), Error> {
+    let header = "Version:0.9\r\nStartFragment:0000000066\r\nEndFragment:0000000067\r\n";
+    let document = format!("{header}<x>b</x>");
+    assert_eq!(html_fragment(document.as_bytes())?, b"b");
+    assert!(html_fragment(header.as_bytes()).is_err());
+    assert!(html_fragment(b"no header").is_err());
+    Ok(())
 }
 
 fn dib_decoder(mut bytes: Vec<u8>) -> Result<BmpDecoder<Cursor<Vec<u8>>>, Error> {

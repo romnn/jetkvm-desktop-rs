@@ -4,6 +4,7 @@ use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::NSString;
 
+use crate::whole::LARGEST_WHOLE_TEXT;
 use crate::{CapturedPicture, Error, Held, Reading, classify, if_there, picture};
 
 /// The common secret mark and the one from 1Password, listed at <https://nspasteboard.org>.
@@ -11,6 +12,7 @@ const MARKS: [&str; 2] = [
     "org.nspasteboard.ConcealedType",
     "com.agilebits.onepassword",
 ];
+const HTML: &str = "public.html";
 
 pub struct Reader;
 
@@ -58,18 +60,22 @@ fn held(clipboard: &mut arboard::Clipboard, read: Reading<'_>) -> Result<Held, E
         return Ok(Held::Secret(None));
     }
     let plain = if_there(clipboard.get_text())?;
-    let mut held = classify(plain, is_marked);
-    if held == Held::Other
-        && !has("public.file-url")
-        && !has("NSFilenamesPboardType")
-        && let Some(format) = ["public.png", "public.tiff"]
-            .into_iter()
-            .find(|&format| has(format))
-    {
-        held = read.picture(|| {
-            let data = pasteboard
-                .dataForType(&NSString::from_str(format))
-                .ok_or(Error::Damaged)?;
+    let data = |format: &str| {
+        let data = pasteboard.dataForType(&NSString::from_str(format));
+        data.ok_or(Error::Damaged)
+    };
+    let has_files = has("public.file-url") || has("NSFilenamesPboardType");
+    let picture = ["public.png", "public.tiff"]
+        .into_iter()
+        .find(|&format| has(format));
+    let held = match (classify(plain, is_marked, read.longest_text()), picture) {
+        (Held::Text(text), _) if has(HTML) => read.formatted(text, || {
+            let html = data(HTML)?;
+            let fits = html.len() <= LARGEST_WHOLE_TEXT;
+            Ok(if fits { html.to_vec() } else { Vec::new() })
+        }),
+        (Held::Other, Some(format)) if !has_files => read.picture(|| {
+            let data = data(format)?;
             let is_png = format == "public.png";
             picture::check_size(data.len(), is_png)?;
             let bytes = data.to_vec();
@@ -81,8 +87,9 @@ fn held(clipboard: &mut arboard::Clipboard, read: Reading<'_>) -> Result<Held, E
                     picture::encode(tiff)
                 })
             })
-        })?;
-    }
+        })?,
+        (held, _) => held,
+    };
     if pasteboard.changeCount() != before {
         return Err(Error::Changed);
     }
