@@ -17,6 +17,7 @@ pub const FULL_SCREEN: &str = "\u{e1d0}";
 pub const EXIT_FULL_SCREEN: &str = "\u{e1ce}";
 pub const MICROPHONE: &str = "\u{e326}";
 pub const MICROPHONE_OFF: &str = "\u{e328}";
+pub const TV: &str = "\u{e404}";
 pub const SPEAKER: &str = "\u{e44a}";
 pub const SPEAKER_OFF: &str = "\u{e45a}";
 

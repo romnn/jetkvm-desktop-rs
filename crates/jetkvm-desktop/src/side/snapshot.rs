@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use jetkvm_desktop_cast::{PinRequest, Tv};
+use jetkvm_desktop_cast::{Failure, PinRequest, Tv};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::VideoRate;
@@ -96,9 +96,9 @@ pub struct Snapshot {
     pub send_all_keys: bool,
     /// Whether the manual "Hold the mouse" switch is on, or `None` when relative mouse is unavailable.
     pub hold_mouse: Option<bool>,
-    /// Whether the switch for streaming to TVs is on.
-    pub tv_on: bool,
     pub tv: tv::State,
+    /// Why the TV that was to play last does not.
+    pub tv_failure: Option<Failure>,
     /// Why the TVs the user wanted to forget are still paired, if they are.
     pub tvs_unforgotten: Option<String>,
     /// The settings file that does not have what the user changed, and why, if that is so.
@@ -189,7 +189,6 @@ pub enum Setting {
     SoftwareDecoding(bool),
     Address(DeviceAddress),
     MqttBroker(String),
-    Tv(bool),
     DirectResolution(Option<Resolution>),
     VideoFrameRate(Way, Option<u32>),
     VideoBitrate(Way, Option<Bitrate>),
@@ -214,6 +213,8 @@ pub enum Action {
     Prefer(Preference),
     /// Has the connection on this way, which gave up, try again.
     Reconnect(Way),
+    /// Looks for TVs, or only until none plays any more.
+    LookForTvs(bool),
     /// Enters the PIN the TV of this request shows.
     EnterPin {
         request: PinRequest,

@@ -72,8 +72,6 @@ pub struct Settings {
     pub always_on_top: Option<bool>,
     /// Whether the side window opens with the viewer.
     pub side_window: Option<bool>,
-    /// Whether TVs with Moonlight can play the stream.
-    pub tv: Option<bool>,
     /// Whether a paste shortcut can send a marked password to the target.
     pub share_clipboard_passwords: Option<bool>,
     /// Whether the desktop also leaves its shortcuts to the viewer outside full screen.
@@ -202,7 +200,6 @@ impl Settings {
             mqtt_broker: self.mqtt_broker.or(other.mqtt_broker),
             always_on_top: self.always_on_top.or(other.always_on_top),
             side_window: self.side_window.or(other.side_window),
-            tv: self.tv.or(other.tv),
             send_all_keys: self.send_all_keys.or(other.send_all_keys),
             follow_mouse: self.follow_mouse.or(other.follow_mouse),
             keep_shortcuts: self.keep_shortcuts.or(other.keep_shortcuts),
@@ -3534,7 +3531,7 @@ mod tests {
         );
         std::fs::write(&path, "")?;
         save(Settings {
-            tv: Some(true),
+            always_on_top: Some(true),
             ..Settings::default()
         })?;
         expect_that!(
@@ -3543,7 +3540,7 @@ mod tests {
         );
         expect_that!(
             std::fs::read_to_string(&path)?,
-            eq("audio = false\ntv = true\n")
+            eq("audio = false\nalways-on-top = true\n")
         );
         Ok(())
     }

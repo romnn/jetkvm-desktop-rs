@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use jetkvm_desktop_cast::Failure;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::display;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
@@ -588,16 +589,11 @@ impl App {
             full_screen_bars,
             cipher,
             always_on_top,
-            tv,
             share_clipboard_passwords,
             send_all_keys,
             follow_mouse,
             keep_shortcuts,
         } = preferences;
-        let mut streaming = Tv::new(proxy.clone());
-        if tv {
-            streaming.switch(true);
-        }
         Self {
             machine: Machine::default(),
             keys: Keys::default(),
@@ -613,6 +609,7 @@ impl App {
             writer: resources.writer,
             saving: Saving::default(),
             microphone: Microphone::new(proxy.clone()),
+            tv: Tv::new(proxy.clone()),
             inquiry: Inquiry::new(proxy.clone()),
             tasks,
             devices: resources.devices,
@@ -655,7 +652,6 @@ impl App {
             resolution_change: None,
             side_on_top: always_on_top,
             offers_buttons: false,
-            tv: streaming,
             drag: Drag::default(),
             touches: Touches::default(),
             pointer_source: PointerSource::Mouse,
@@ -1122,11 +1118,20 @@ impl App {
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
             hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
-            tv_on: self.tv.is_switched_on(),
             tv: self.tv.state().clone(),
+            tv_failure: self.tv.failure().cloned(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
             settings_unsaved: self.saving.problem().cloned(),
         }
+    }
+
+    /// Says that a TV does not play, unless the list of the TVs does.
+    fn on_tv_failure(&mut self, failure: Failure) {
+        if !self.tv.is_looked_at() {
+            let message = Message::tv_failed(&failure.tv);
+            self.notices.say(message, Instant::now());
+        }
+        self.tv.on_failure(failure);
     }
 
     /// Asks the JetKVM for a keyframe, which the TV needs.
@@ -1195,6 +1200,14 @@ impl App {
         }
     }
 
+    /// Shows the TVs in the side window, opening it if needed.
+    pub fn show_tvs(&mut self, event_loop: &ActiveEventLoop) {
+        self.show_side(event_loop);
+        if let Some(side) = &self.side {
+            side.show_tvs();
+        }
+    }
+
     fn open_side(&mut self, event_loop: &ActiveEventLoop) {
         let (None, Some(view)) = (&self.side, &self.view) else {
             return;
@@ -1226,10 +1239,11 @@ impl App {
         }
     }
 
-    /// Closes the side window, and with it the microphone and a confirmation that waits there.
+    /// Closes the side window, and with it the microphone, a confirmation that waits there and the TVs' panel.
     fn close_side(&mut self) {
         self.machine.cancel();
         self.end_microphone();
+        self.tv.look(false);
         self.side = None;
         self.update_side();
     }
@@ -2394,10 +2408,6 @@ impl App {
                 self.keep_side_on_top();
                 settings.always_on_top = Some(on);
             }
-            Setting::Tv(on) => {
-                self.tv.switch(on);
-                settings.tv = Some(on);
-            }
             Setting::OpenAtLaunch(open) => {
                 self.target.settings.side_window = Some(open);
                 settings.side_window = Some(open);
@@ -2575,6 +2585,7 @@ impl App {
                 self.hold.manual = on;
                 self.hold.active &= on || self.hold.remote;
             }
+            Action::LookForTvs(looks) => self.tv.look(looks),
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),
@@ -3344,7 +3355,12 @@ impl App {
             self.side.as_ref().filter(|side| side.id() == window)?;
             return self.act_on_side(event_loop, action);
         }
+        let asked = self.tv.asks_pin();
         self.take(event);
+        if self.tv.asks_pin() && !asked {
+            // The user enters the PIN there.
+            self.open_side(event_loop);
+        }
         None
     }
 
@@ -3457,6 +3473,7 @@ impl App {
                 self.share_clipboard();
                 return self.update_side();
             }
+            UserEvent::TvFailed(failure) => self.on_tv_failure(failure),
             UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
         self.show_news();

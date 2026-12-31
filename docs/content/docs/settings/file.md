@@ -101,7 +101,7 @@ To start muted and still be able to turn on **Audio**, use `audio = false`.
 ## What the side window saves
 
 **Settings** saves your choices for this connection, or for every connection if this one is missing from the file.
-The mute setting (`audio`), scaling, **Full screen bars**, the TV, **Always on top** and **Send all keys** change right away.
+The mute setting (`audio`), scaling, **Full screen bars**, **Always on top** and **Send all keys** change right away.
 
 These choices take effect the next time you open the viewer.
 

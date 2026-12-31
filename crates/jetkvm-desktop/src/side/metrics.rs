@@ -17,6 +17,7 @@ use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
 use super::snapshot::{Action, Picture, Snapshot, Stream};
 use super::theme::{self, Face, Palette, ink_on, mix};
+use super::tvs::Tvs;
 use super::view::{
     MARGIN, SMALL, TEXT, announce, focus_ring, read, write, write_dotted, write_job, write_number,
 };
@@ -172,6 +173,7 @@ pub struct Metrics {
     /// The metric the user picked for a section's graph.
     picked: HashMap<Owner, Metric>,
     diagram: Diagram,
+    pub tvs: Tvs,
 }
 
 /// One frame of the tab.
@@ -187,9 +189,10 @@ struct Frame<'a> {
 }
 
 impl Metrics {
-    /// A session can change while another tab is open.
-    pub fn clear_counters(&mut self) {
+    /// Hears that another tab is open now, during which the session can change.
+    pub fn leave(&mut self) {
         self.numbers.clear();
+        self.tvs.close();
     }
 
     /// Draws the tab, at least as tall as the `visible` part of the window.
@@ -334,7 +337,13 @@ impl Metrics {
     }
 
     /// The latency in large, what the viewer shows, and whether all is well.
-    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, actions: &mut Vec<Action>) {
+    fn hero(
+        &mut self,
+        frame: &Frame<'_>,
+        rect: Rect,
+        snapshot: &Snapshot,
+        actions: &mut Vec<Action>,
+    ) {
         let Frame { ui, palette, .. } = frame;
         let rect = rect.shrink2(vec2(MARGIN, 0.0));
         let (left, right) = (rect.left(), rect.right());
@@ -354,7 +363,13 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
-        let edge = audio_buttons(frame, pos2(right, rect.top() + 8.0), snapshot, actions);
+        let edge = buttons(
+            frame,
+            pos2(right, rect.top() + 8.0),
+            snapshot,
+            &mut self.tvs,
+            actions,
+        );
         let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
@@ -742,18 +757,21 @@ impl Metrics {
 }
 
 /// Draws the switches and returns the right edge available to the headline.
-fn audio_buttons(
+fn buttons(
     frame: &Frame<'_>,
     top_right: Pos2,
     snapshot: &Snapshot,
+    tvs: &mut Tvs,
     actions: &mut Vec<Action>,
 ) -> f32 {
     const SIZE: f32 = 34.0;
     const GAP: f32 = 8.0;
     let Frame { ui, palette, .. } = frame;
     let audio = &snapshot.audio;
-    let sound = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let tv = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let sound = tv.translate(vec2(-SIZE - GAP, 0.0));
     let microphone = sound.translate(vec2(-SIZE - GAP, 0.0));
+    tvs.show(ui, tv, snapshot, palette, actions);
     let icon = |rect: Rect, glyph, ink| {
         write(
             ui,
@@ -772,7 +790,7 @@ fn audio_buttons(
             read(ui, sound, "microphone light", || status);
             return sound.left() - GAP;
         }
-        return top_right.x;
+        return tv.left() - GAP;
     }
 
     let mut button = |rect, name, control: Control, plain, crossed, light| {

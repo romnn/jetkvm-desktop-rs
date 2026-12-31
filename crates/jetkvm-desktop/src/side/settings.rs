@@ -1,7 +1,6 @@
 //! The Settings tab: what is streamed and how it is shown.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, Vec2, pos2, vec2};
-use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status};
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::Progress;
@@ -12,18 +11,14 @@ use strum::VariantArray as _;
 
 use super::snapshot::{Action, Setting, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
-use super::view::{INSET, TEXT, list, menu, read, write, write_short};
+use super::view::{INSET, TEXT, input, link, list, menu, note, read, write, write_short};
+use crate::VERSION;
 use crate::audio::controls::{Change, Control};
 use crate::guest::{Delivery, Services, video_rate_name};
 use crate::pairing::ChosenDisplay;
-use crate::tv;
 use crate::ways::{Preference, Way};
-use crate::{NAME, VERSION};
 
 const CHOICE_MIN_WIDTH: f32 = 84.0;
-/// The field for a TV's PIN, and how many digits that has.
-const PIN: &str = "pin";
-const PIN_DIGITS: usize = 4;
 
 /// One line of a group: its name, and what stands at its right edge.
 struct Row<'a> {
@@ -49,8 +44,6 @@ enum Value<'a> {
         label: &'static str,
         action: Action,
     },
-    /// Where the user enters the PIN the TV of this request shows.
-    Pin(PinRequest),
 }
 
 /// One of several values on offer, and what picking it does.
@@ -149,7 +142,6 @@ pub fn show(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut V
     }
     video(ui, snapshot, palette, actions);
     files(ui, snapshot, palette, actions);
-    television(ui, snapshot, palette, actions);
 
     window(ui, snapshot, palette, actions);
     connection(ui, snapshot, palette, actions);
@@ -398,93 +390,6 @@ fn connection(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut
     }
 }
 
-/// Shows the switch for streaming to TVs, the TVs there are, and what one needs from the user.
-fn television(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    let mut rows = vec![toggle("Stream to a TV", snapshot.tv_on, Setting::Tv)];
-    let hint = match &snapshot.tv {
-        tv::State::Off => None,
-        tv::State::Failed(reason) => Some(reason.clone()),
-        tv::State::Waiting(reason) => Some(format!("No TV can play yet: {reason}.")),
-        tv::State::On(status) => {
-            rows.extend(tvs(status));
-            hint(status)
-        }
-    };
-    group(ui, "TV", rows, palette, actions);
-    // Whatever the TVs do meanwhile, until forgetting them works.
-    let unforgotten = snapshot.tvs_unforgotten.as_ref();
-    let unforgotten = unforgotten.map(|reason| format!("The TVs are still paired: {reason}."));
-    for text in unforgotten.into_iter().chain(hint) {
-        note(ui, &text, palette);
-    }
-}
-
-fn tvs(status: &Status) -> Vec<Row<'_>> {
-    let playing = status.playing.as_ref();
-    // One that came with Moonlight, or has not answered the search for a while
-    let other = playing.map(|playing| &playing.tv);
-    let other = other.filter(|tv| status.found.iter().all(|found| found.id != tv.id));
-    let tvs = status.found.iter().chain(other);
-    let mut rows: Vec<_> = tvs
-        .map(|tv| {
-            let (label, action) = match playing.filter(|playing| playing.tv.id == tv.id) {
-                Some(Playing { stage, .. }) => match stage {
-                    Stage::Connecting => ("Cancel", Action::StopTv),
-                    Stage::Streaming => ("Stop", Action::StopTv),
-                },
-                None => ("Play", Action::PlayOnTv(tv.clone())),
-            };
-            Row {
-                name: &tv.name,
-                value: Value::Button {
-                    id: Id::unique(("tv", &tv.id, label)),
-                    label,
-                    action,
-                },
-            }
-        })
-        .collect();
-    if let Some(request) = status.pairing {
-        rows.push(Row {
-            name: "PIN on the TV",
-            value: Value::Pin(request),
-        });
-    }
-    rows.push(Row {
-        name: "Paired TVs",
-        value: Value::Button {
-            id: Id::unique("forget"),
-            label: "Forget",
-            action: Action::ForgetTvs,
-        },
-    });
-    rows
-}
-
-/// Says what the TV is doing, what went wrong, or what the user can do.
-fn hint(status: &Status) -> Option<String> {
-    if status.pairing.is_some() {
-        return None;
-    }
-    if let Some(playing) = &status.playing {
-        let name = &playing.tv.name;
-        return match playing.stage {
-            Stage::Connecting if playing.needs_h264 => Some(format!(
-                "{name} takes only H.264, so the stream begins anew."
-            )),
-            Stage::Connecting => Some(format!("Connecting to {name}…")),
-            Stage::Streaming => None,
-        };
-    }
-    if let Some(Failure { tv, reason }) = &status.failure {
-        return Some(format!("{tv} does not play: {reason}."));
-    }
-    Some(match &status.moonlight {
-        Some(err) => format!("Play on a TV here. The Moonlight app cannot: {err}."),
-        None => format!("Play on a TV here, or open the Moonlight app on one and choose {NAME}."),
-    })
-}
-
 fn video(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
     let video = snapshot.video;
     let unset = |way| {
@@ -729,16 +634,13 @@ fn group(
                 );
             }
             Value::Button { id, label, action } => {
-                let response = button(ui, row, id, label, palette);
+                let response = link(ui, row, id, label, palette);
                 ui.ctx().accesskit_node_builder(id, |node| {
                     node.set_role(egui::Role::Button);
                     node.set_label(match action {
                         Action::Press(_) => format!("Send {name}"),
                         Action::Paste(_) => label.to_owned(),
                         Action::StopPaste(_) => "Stop receiving files".to_owned(),
-                        Action::PlayOnTv(_) => format!("Play on {name}"),
-                        Action::StopTv => format!("{label} streaming to {name}"),
-                        Action::ForgetTvs => "Forget paired TVs".to_owned(),
                         _ => format!("{name}, {label}"),
                     });
                 });
@@ -746,27 +648,8 @@ fn group(
                     actions.push(action);
                 }
             }
-            Value::Pin(request) => {
-                if let Some(pin) = pin(ui, row, name, request, palette) {
-                    actions.push(Action::EnterPin { request, pin });
-                }
-            }
         }
     }
-}
-
-/// Draws `label` at the right edge of `row`.
-fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> egui::Response {
-    let response = ui.interact(row, id, Sense::click());
-    // Its color tells it from the plain text of other rows.
-    let ink = if response.hovered() {
-        palette.ink
-    } else {
-        palette.accent
-    };
-    let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
-    write(ui, at, align, label, Face::Regular, TEXT, ink);
-    response
 }
 
 #[derive(Debug, Clone, Copy, Hash)]
@@ -850,70 +733,6 @@ impl Field {
         }
         problem.map_or(Ok(None), Err)
     }
-}
-
-/// The rows lie where the layout has already been.
-fn input(
-    ui: &mut Ui,
-    row: Rect,
-    name: &str,
-    field: egui::TextEdit<'_>,
-    palette: &Palette,
-) -> egui::Response {
-    let rect = Rect::from_center_size(row.center(), vec2(row.width(), 26.0));
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(6),
-        mix(palette.raised, palette.ink, 0.08),
-    );
-    let response = ui.place(rect.shrink2(vec2(6.0, 4.0)), field);
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_label(name));
-    response
-}
-
-/// The digits the user has typed of a PIN, and the request they are for.
-#[derive(Clone)]
-struct Typed {
-    request: PinRequest,
-    digits: String,
-}
-
-/// Draws a field for the PIN of `request` at the right edge of `row`, which takes the keyboard
-/// as it appears; returns the PIN once it is complete.
-fn pin(
-    ui: &mut Ui,
-    row: Rect,
-    name: &str,
-    request: PinRequest,
-    palette: &Palette,
-) -> Option<String> {
-    let id = Id::unique(PIN);
-    // What was typed for another request is not this one's.
-    let typed = ui.data(|data| data.get_temp::<Typed>(id));
-    let typed = typed.filter(|typed| typed.request == request);
-    let appeared = typed.is_none();
-    let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
-    let field = egui::TextEdit::singleline(&mut digits)
-        .password(true)
-        .id(id)
-        .frame(egui::Frame::NONE)
-        .font(egui::FontId::monospace(TEXT))
-        .text_color(palette.ink)
-        .align(egui::Align2::CENTER_CENTER);
-    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
-    let response = input(ui, rect, name, field, palette);
-    if appeared {
-        response.request_focus();
-    }
-    digits.retain(|character| character.is_ascii_digit());
-    digits.truncate(PIN_DIGITS);
-    if digits.len() == PIN_DIGITS {
-        ui.data_mut(|data| data.remove::<Typed>(id));
-        return Some(digits);
-    }
-    ui.data_mut(|data| data.insert_temp(id, Typed { request, digits }));
-    None
 }
 
 fn switch(
@@ -1053,61 +872,11 @@ fn choose(
     });
 }
 
-fn note(ui: &mut Ui, text: &str, palette: &Palette) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin {
-            left: 30,
-            right: 30,
-            top: 8,
-            bottom: 0,
-        })
-        .show(ui, |ui| {
-            let job = egui::text::LayoutJob::single_section(
-                text.to_owned(),
-                Face::Regular.format(12.0, palette.quiet),
-            );
-            ui.add(egui::Label::new(job).selectable(false).wrap());
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::side::preview;
     use color_eyre::eyre;
     use googletest::prelude::*;
-    use std::time::Instant;
-
-    /// Draws the tab while a TV waits for the PIN of its request of this `number` and the user
-    /// types `text`; returns the PINs which that completes.
-    fn typed(context: &egui::Context, number: u64, text: &str) -> Vec<String> {
-        let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
-        if let tv::State::On(status) = &mut snapshot.tv
-            && let Some(request) = &mut status.pairing
-        {
-            *request = PinRequest(number);
-        }
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(312.0, 834.0))),
-            events: vec![egui::Event::Text(text.to_owned())],
-            ..egui::RawInput::default()
-        };
-        let mut actions = Vec::new();
-        let mut output = context.run_ui(input, |ui| {
-            show(
-                ui,
-                &snapshot,
-                &Palette::of(egui::Theme::Light),
-                &mut actions,
-            );
-        });
-        output.textures_delta.clear();
-        let pins = actions.into_iter().filter_map(|action| match action {
-            Action::EnterPin { pin, .. } => Some(pin),
-            _ => None,
-        });
-        pins.collect()
-    }
 
     fn context() -> egui::Context {
         let context = egui::Context::default();
@@ -1287,27 +1056,5 @@ mod tests {
                 "broker.example:1883"
             )))))
         );
-    }
-
-    /// The field for a TV's PIN takes the keyboard by itself, and hands over four digits.
-    #[gtest]
-    fn a_pin_is_done_at_its_fourth_digit() {
-        let context = context();
-        expect_that!(typed(&context, 1, "7"), is_empty());
-        expect_that!(typed(&context, 1, "12x"), is_empty());
-        expect_that!(typed(&context, 1, "3"), is_empty());
-        expect_that!(typed(&context, 1, "45"), elements_are![eq("1234")]);
-        expect_that!(typed(&context, 1, "5"), is_empty());
-    }
-
-    /// What the user typed for one request is not there for the next one, also when the window
-    /// never drew the time in which no TV waited.
-    #[gtest]
-    fn a_pin_is_typed_for_one_request() {
-        let context = context();
-        expect_that!(typed(&context, 1, ""), is_empty());
-        expect_that!(typed(&context, 1, "12"), is_empty());
-        expect_that!(typed(&context, 2, "34"), is_empty());
-        expect_that!(typed(&context, 2, "56"), elements_are![eq("3456")]);
     }
 }

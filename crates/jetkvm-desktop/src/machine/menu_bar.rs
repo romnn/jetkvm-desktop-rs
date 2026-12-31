@@ -59,6 +59,7 @@ pub struct Menu {
     side_window: CheckMenuItem,
     microphone: CheckMenuItem,
     microphone_control: Control,
+    tvs: MenuItem,
     quit: MenuItem,
     /// The session's offers, which keep their items while the session lasts.
     items: Vec<Item>,
@@ -150,6 +151,7 @@ impl Menu {
         let view = Submenu::new("View", true);
         let side_window = CheckMenuItem::new(crate::side::TITLE, false, false, None);
         let microphone = CheckMenuItem::new("Microphone", false, false, None);
+        let tvs = MenuItem::new(format!("{}…", crate::side::TVS), false, None);
         // The predefined item ends the process without the app closing its windows first.
         let command_q = Accelerator::new(Modifiers::META, Code::KeyQ);
         let quit = MenuItem::new(format!("Quit {NAME}"), true, Some(command_q));
@@ -169,6 +171,7 @@ impl Menu {
                 view.append_items(&[
                     &side_window,
                     &microphone,
+                    &tvs,
                     &PredefinedMenuItem::separator(),
                     // AppKit gives it the name of what it does now.
                     &PredefinedMenuItem::fullscreen(Some("Enter Full Screen")),
@@ -197,6 +200,7 @@ impl Menu {
             side_window,
             microphone,
             microphone_control: Control::Missing,
+            tvs,
             quit,
             items: Vec::new(),
             enabled: true,
@@ -334,6 +338,7 @@ impl Menu {
         }
         self.disconnect.set_enabled(is_open);
         self.side_window.set_enabled(is_open);
+        self.tvs.set_enabled(is_open);
         self.side_window.set_checked(has_side_window);
     }
 
@@ -446,6 +451,7 @@ impl Menu {
             (self.disconnect.id(), Picked::Go(Go::ToList)),
             (self.quit.id(), Picked::Go(Go::Quit)),
             (self.side_window.id(), Picked::SideWindow),
+            (self.tvs.id(), Picked::Tvs),
         ];
         let mut items = items.into_iter();
         if let Some((_, picked)) = items.find(|(item, _)| **item == id) {

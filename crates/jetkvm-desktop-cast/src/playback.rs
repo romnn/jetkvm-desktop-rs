@@ -56,7 +56,10 @@ pub(crate) async fn serve<P>(
             }
             Order::Stop => None,
         };
-        report.change(|status| status.playing = None);
+        // The next one says so itself, so there is no moment in which none plays.
+        if next.is_none() {
+            report.change(|status| status.playing = None);
+        }
     }
 }
 

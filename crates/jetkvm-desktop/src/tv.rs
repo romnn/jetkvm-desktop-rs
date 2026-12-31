@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use jetkvm_desktop_cast::{
-    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Stage, Status, Tv as Device,
+    Cast, Codec, Event, Failure, Feed, Options, Picture, PinRequest, Playing, Sound, Stage, Status,
+    Tv as Device,
 };
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
@@ -37,13 +38,18 @@ pub enum State {
 }
 
 impl State {
+    /// The TV that plays the stream, or is about to.
+    pub fn playing(&self) -> Option<&Playing> {
+        match self {
+            Self::On(status) => status.playing.as_ref(),
+            Self::Off | Self::Waiting(_) | Self::Failed(_) => None,
+        }
+    }
+
     /// Whether a TV plays the stream.
     pub fn plays(&self) -> bool {
-        let Self::On(status) = self else {
-            return false;
-        };
-        let stage = status.playing.as_ref().map(|playing| playing.stage);
-        stage == Some(Stage::Streaming)
+        self.playing()
+            .is_some_and(|playing| playing.stage == Stage::Streaming)
     }
 }
 
@@ -58,10 +64,12 @@ pub struct Link {
 /// Streaming to TVs, on or off.
 pub struct Tv {
     outlet: Arc<Outlet>,
-    /// Started the first time it is switched on.
+    /// Started the first time it is needed.
     cast: Option<Cast>,
-    /// Whether the user wants it on, which only the user changes.
-    wanted: bool,
+    /// Whether the user looks at the list of the TVs.
+    looks: bool,
+    /// Why the TV that was to play last does not.
+    failure: Option<Failure>,
     /// How it is doing, which only the thread of the [`Cast`] tells.
     state: State,
     /// What that thread told last, until the window has looked at it.
@@ -78,7 +86,8 @@ impl Tv {
         Self {
             outlet: Arc::default(),
             cast: None,
-            wanted: false,
+            looks: false,
+            failure: None,
             state: State::Off,
             news: Arc::default(),
             unforgotten: None,
@@ -104,24 +113,32 @@ impl Tv {
         matches!(&self.state, State::On(status) if status.pairing.is_some())
     }
 
-    /// Whether its switch is on: the user wants it, and it has not failed since.
-    ///
-    /// After a failure, switching it on tries again.
-    pub fn is_switched_on(&self) -> bool {
-        self.wanted && !matches!(self.state, State::Failed(_))
+    /// Whether the user looks at the list of the TVs.
+    pub fn is_looked_at(&self) -> bool {
+        self.looks
     }
 
-    pub fn switch(&mut self, on: bool) {
-        self.wanted = on;
-        if on && self.cast.is_none() {
+    /// Looks for the TVs while the user `looks` at their list; one that plays goes on without that.
+    pub fn look(&mut self, looks: bool) {
+        self.looks = looks;
+        if looks && self.cast.is_none() {
             match self.start() {
                 Ok(cast) => self.cast = Some(cast),
                 Err(err) => self.state = failed(&err),
             }
         }
         if let Some(cast) = &self.cast {
-            cast.switch(on);
+            cast.look(looks);
         }
+    }
+
+    /// Why the TV the user picked last does not play, if so.
+    pub fn failure(&self) -> Option<&Failure> {
+        self.failure.as_ref()
+    }
+
+    pub fn on_failure(&mut self, failure: Failure) {
+        self.failure = Some(failure);
     }
 
     fn start(&self) -> eyre::Result<Cast> {
@@ -139,6 +156,7 @@ impl Tv {
         let (cast, feed) = Cast::start(options, decode, move |event| {
             let state = match event {
                 Event::KeyframeWanted => return wake(UserEvent::TvNeedsKeyframe),
+                Event::Failed(failure) => return wake(UserEvent::TvFailed(failure)),
                 Event::Forgot(outcome) => return wake(UserEvent::TvsForgotten(outcome)),
                 Event::On(status) => State::On(status),
                 Event::Waiting(err) => State::Waiting(err.to_string()),
@@ -158,10 +176,12 @@ impl Tv {
     /// Looks at what the thread told last.
     pub fn take_news(&mut self) {
         if let Some(state) = self.news.lock().take() {
-            let playing = match &state {
-                State::On(status) => status.playing.as_ref(),
-                State::Off | State::Waiting(_) | State::Failed(_) => None,
-            };
+            let playing = state.playing();
+            let tv = |state: &State| state.playing().map(|playing| playing.tv.clone());
+            if playing.is_some() && tv(&state) != tv(&self.state) {
+                // Another attempt began, whichever way.
+                self.failure = None;
+            }
             self.outlet.watched.send_replace(playing.is_some());
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);

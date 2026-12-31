@@ -267,6 +267,8 @@ pub enum UserEvent {
     Read(u64, Result<Arc<Config>, String>),
     /// Streaming to TVs has news, which wait where the window looks for them.
     TvNews,
+    /// A TV does not play the stream it was to play.
+    TvFailed(jetkvm_desktop_cast::Failure),
     /// The TV that plays needs a keyframe to start or go on.
     TvNeedsKeyframe,
     /// The paired TVs are forgotten, or why they are not.
@@ -384,7 +386,6 @@ impl Options {
             mqtt_broker,
             always_on_top,
             side_window: _,
-            tv,
             share_clipboard_passwords,
             send_all_keys,
             follow_mouse,
@@ -416,7 +417,6 @@ impl Options {
             full_screen_bars: full_screen_bars.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
             always_on_top: always_on_top.unwrap_or(false),
-            tv: tv.unwrap_or(false),
             share_clipboard_passwords: share_clipboard_passwords && trusted,
             send_all_keys: send_all_keys.unwrap_or(false),
             follow_mouse: follow_mouse.unwrap_or(true),
@@ -516,8 +516,6 @@ pub struct Preferences {
     pub cipher: Cipher,
     /// Whether the side window stays above other windows, until the user changes it.
     pub always_on_top: bool,
-    /// Whether TVs can play the stream, until the user changes it.
-    pub tv: bool,
     /// Whether a paste shortcut can send a marked password to the target.
     pub share_clipboard_passwords: bool,
     /// Whether the desktop leaves its shortcuts to the viewer outside full screen too.

@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
-use crate::{Event, PinRequest, Status};
+use crate::{Event, Failure, PinRequest, Playing, Stage, Status, Tv};
 
 /// The number of the next request for a PIN, which no other one gets.
 static REQUESTS: AtomicU64 = AtomicU64::new(1);
@@ -20,9 +20,11 @@ struct State {
     entered: Option<oneshot::Sender<String>>,
 }
 
-/// The status of one time of being switched on, which begins with nothing in it.
+/// The status of one time of being there for the TVs, which begins with nothing in it.
 pub(crate) struct Report<'a> {
     state: RefCell<State>,
+    /// Told of each change.
+    changed: Notify,
     events: &'a dyn Fn(Event),
 }
 
@@ -30,6 +32,7 @@ impl<'a> Report<'a> {
     pub(crate) fn new(events: &'a dyn Fn(Event)) -> Self {
         Self {
             state: RefCell::default(),
+            changed: Notify::new(),
             events,
         }
     }
@@ -42,6 +45,36 @@ impl<'a> Report<'a> {
             let status = state.status.clone();
             state.reported = Some(status.clone());
             (self.events)(Event::On(status));
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Tells that `tv` is about to play the stream.
+    pub(crate) fn connect(&self, tv: &Tv) {
+        let playing = Playing {
+            tv: tv.clone(),
+            stage: Stage::Connecting,
+            needs_h264: false,
+        };
+        self.change(|status| status.playing = Some(playing));
+    }
+
+    pub(crate) fn fail(&self, failure: Failure) {
+        (self.events)(Event::Failed(failure));
+    }
+
+    /// Waits until no TV plays the stream, is about to, or waits for its PIN.
+    pub(crate) async fn idle(&self) {
+        loop {
+            let changed = self.changed.notified();
+            let is_idle = {
+                let status = &self.state.borrow().status;
+                status.playing.is_none() && status.pairing.is_none()
+            };
+            if is_idle {
+                return;
+            }
+            changed.await;
         }
     }
 
@@ -66,6 +99,14 @@ impl<'a> Report<'a> {
             request,
         };
         pin.await.ok()
+    }
+
+    /// Takes back the question for a PIN if it is all that is going on, as the user does not answer it.
+    pub(crate) fn dismiss_pin(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.status.playing.is_none() {
+            state.entered = None;
+        }
     }
 
     /// Hands over the PIN the user entered for `request`, if that still waits for it.

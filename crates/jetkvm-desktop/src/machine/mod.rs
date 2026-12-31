@@ -42,6 +42,7 @@ pub enum Picked {
     Go(Go),
     Offer(Offer),
     SideWindow,
+    Tvs,
     Audio(Change),
     Press(Press),
 }

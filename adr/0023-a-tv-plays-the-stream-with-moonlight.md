@@ -23,7 +23,7 @@ Android.
 **`jetkvm-desktop-cast` speaks Moonlight's protocol as the computer it plays from.**
 It takes encoded pictures and packets of sound, and knows no window, UI, decoder or JetKVM protocol,
 which `depfence.toml` enforces.
-The app connects it to the sessions, in `tv.rs`, and to the side window's settings.
+The app connects it to the sessions, in `tv.rs`, and to the side window.
 
 - **The pictures are passed on as they are**, without decoding and encoding them again.
   Only a keyframe gets the newest parameter sets in front of it, and nothing else, as Moonlight finds
@@ -45,8 +45,16 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   ([ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md)).
   A TV may cause one when it starts, and then after growing pauses, of up to ten seconds.
   A gap in what the JetKVM sent is the decoder's to ask for, not the TV's too.
+- **Streaming is something one does, and no setting.**
+  A button in Metrics opens a panel with the TVs, and so does **View → Stream to a TV…** on macOS.
+  The side window alone decides whether the panel is open, and tells the thread when that changes.
+  The thread alone decides when it is done: once nobody looks and no TV plays or is about to.
+  Nothing of this is saved, and a TV with Moonlight that stopped needs the panel once more before it can play
+  again.
+  A TV that asks for its PIN opens the side window and the panel.
+  While the panel is closed, the viewer says over the picture that a TV does not play.
 - **Only paired TVs, and only encrypted.**
-  It is off until the user turns it on, and then answers only private networks.
+  It answers only private networks.
   The ports of the stream itself are open only while a TV plays, on the address of this computer the
   TV reached: from another one, which a computer with two network connections may pick by itself, the
   TV takes nothing.
@@ -58,23 +66,24 @@ The app connects it to the sessions, in `tv.rs`, and to the side window's settin
   each, and nothing of a stream's control channel, which takes only what comes from the address of
   the stream's TV.
   Forgetting the TVs changes the file at once, so it holds also when the app quits right after.
-  It ends all there is of them, and when the file cannot be written, the settings say that the TVs are
-  still paired.
+  It ends all there is of them, and when the file cannot be written, the panel says that the TVs are still
+  paired.
   A TV is paired only once the file names it.
 - **One task owns a stream, from its first port to its last.**
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
   stream begins.
   A stream ends when its TV leaves the control channel or does not come to it, when the pictures
-  change their codec, when the next stream starts, and when streaming is switched off.
+  change their codec, when the next stream starts, and when the user stops it.
   None of these names a stream, so nothing of an earlier stream can end or disturb the next.
   A TV's request to cancel is answered and changes nothing, as nothing runs here beyond a stream.
-- **What belongs to the TVs ends with the switch.**
+- **What belongs to the TVs ends as one.**
   The connections, the pairing, what a TV launched and the stream are parts of one task, which begins
-  when streaming is switched on, and ends as a whole before the thread reports that it is off.
-  The thread does what the window tells it in that order, on, off and forgetting the TVs alike.
+  when somebody opens the panel, and ends as a whole before the thread reports that it is over.
+  The thread does what the window tells it in that order.
+  So a TV that was picked plays also when the panel closes right after.
 - **Only the thread knows how it is doing.**
-  It reports on or off, what the TVs do, and what keeps Moonlight from playing, whenever that changed.
-  The settings show the last report, and the switch shows what the user wants.
+  It reports whether it is there for the TVs, what they do, and what keeps Moonlight from playing, whenever that changed.
+  The panel shows the last report.
   A TV's request for a PIN has a number, so a PIN is typed and entered for that request alone.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the
   BSD 2-Clause License.

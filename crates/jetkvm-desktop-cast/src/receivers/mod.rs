@@ -26,13 +26,15 @@ use crate::receivers::attempt::Attempt;
 use crate::refresh::Refresh;
 use crate::report::Report;
 use crate::sounds::Sounds;
-use crate::{FAREWELL, Failure, Playing, Stage, Tv, TvError};
+use crate::{FAREWELL, Failure, Tv, TvError};
 
 pub(crate) use pairings::Pairings;
 
 /// How long the TVs have to answer each time they are looked for, and the pause after that.
-const SEARCH: Duration = Duration::from_secs(3);
-const SEARCH_PAUSE: Duration = Duration::from_secs(5);
+///
+/// The user may turn one on while they look at the list, so it has to appear soon.
+const SEARCH: Duration = Duration::from_secs(2);
+const SEARCH_PAUSE: Duration = Duration::from_secs(1);
 /// How long a TV stays on the list after it answered last, as an answer can get lost.
 const REMEMBERED: Duration = Duration::from_secs(30);
 
@@ -149,6 +151,24 @@ impl Found {
         tvs.collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_for_test(&self, name: &str) -> Tv {
+        let tv = Tv {
+            id: name.into(),
+            name: name.into(),
+        };
+        self.0.borrow_mut().push(Listed {
+            answered: Instant::now(),
+            receiver: Receiver {
+                tv: tv.clone(),
+                target: format!("airplay:{name}"),
+                rate: AIRPLAY_RATE,
+                wants_pin: false,
+            },
+        });
+        tv
+    }
+
     /// Notes that `tv` is paired, which the next search finds out too.
     fn note_paired(&self, tv: &Tv) {
         let mut list = self.0.borrow_mut();
@@ -199,15 +219,7 @@ impl Receivers {
         pictures: &mut Pictures,
         sounds: &mut Sounds<P>,
     ) -> Option<Order> {
-        let playing = Playing {
-            tv: receiver.tv.clone(),
-            stage: Stage::Connecting,
-            needs_h264: false,
-        };
-        report.change(|status| {
-            status.playing = Some(playing);
-            status.failure = None;
-        });
+        report.connect(&receiver.tv);
         let mut attempt = Attempt {
             receivers: self,
             receiver: &receiver,
@@ -223,7 +235,7 @@ impl Receivers {
                 if let Err(reason) = ended {
                     let tv = receiver.tv.name.clone();
                     tracing::warn!(tv, %reason, "the TV does not play the stream");
-                    report.change(|status| status.failure = Some(Failure { tv, reason }));
+                    report.fail(Failure { tv, reason });
                 }
                 None
             }

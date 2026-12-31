@@ -67,7 +67,7 @@ fn main() -> eyre::Result<()> {
             }
         }
     })?;
-    cast.switch(true);
+    cast.look(true);
     let (mut wanted, mut asked) = (tv, None);
     let (lines, typed) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

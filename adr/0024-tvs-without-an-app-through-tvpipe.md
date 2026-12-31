@@ -26,9 +26,10 @@ It was first released in November 2026, after ADR 23 had found no maintained one
 - **One loop plays every stream**, whichever way it goes to its TV, so one TV plays at a time and the
   last one to start wins.
   It takes two kinds of orders: a stream that a TV launched with Moonlight, and a TV the user picked.
-- **One switch turns both ways on, and neither depends on the other.**
-  The search for TVs runs only meanwhile, and a TV that has not answered for 30 seconds leaves the
-  list.
+- **Both ways are there together, and neither depends on the other.**
+  The search for TVs repeats every three seconds while the panel is open or a TV plays, as somebody may turn a
+  TV on while they look at the list.
+  A TV that has not answered for 30 seconds leaves the list.
   Moonlight needs fixed ports, which another program may have, or a connection the system happened to
   give one of them; it tries again until they are free, while the TVs that need none play.
 - **One copy of the app has the TVs at a time**, which a file lock settles; another window says so and
@@ -59,7 +60,7 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   tvpipe reads the pairings, works for up to minutes, and writes them back.
   It does so through a store of ours, in which every call gets an access of its own; forgetting ends all
   of them, so nothing that was underway brings a TV back.
-  When the disk refuses, the settings say so, and nothing makes up for it later: by then another window
+  When the disk refuses, the panel says so, and nothing makes up for it later: by then another window
   may have paired a TV.
 - **Another size begins another stream**, as tvpipe settles it when a stream starts.
 - **FairPlay is left to those who build from source.**

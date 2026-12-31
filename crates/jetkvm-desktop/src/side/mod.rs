@@ -20,6 +20,7 @@ pub mod preview;
 mod settings;
 pub mod snapshot;
 pub mod theme;
+mod tvs;
 pub mod view;
 mod worker;
 
@@ -44,6 +45,8 @@ use crate::placement;
 
 /// What the window is called, also in the menu bar and where the viewer offers it.
 pub const TITLE: &str = "Controls";
+/// The same action is in the side window and in the menu bar.
+pub const TVS: &str = "Stream to a TV";
 pub const SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 834.0 + HEADER as f64);
 const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(312.0, 418.0 + HEADER as f64);
 /// The space between the viewer and the side window.
@@ -134,6 +137,11 @@ impl SideWindow {
 
     pub fn show(&self, snapshot: Snapshot) {
         self.inbox.lock().put_snapshot(snapshot);
+    }
+
+    /// Opens the panel with the TVs.
+    pub fn show_tvs(&self) {
+        self.inbox.lock().show_tvs();
     }
 
     /// Brings the window to the front, for a click in the `viewer` or its menu.
