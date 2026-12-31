@@ -283,13 +283,15 @@ impl WayState {
                     Why::NotPaired => gave_up("not paired yet".to_owned()),
                     Why::AnotherKey => gave_up("something else may answer there".to_owned()),
                     Why::Occupied { by } => gave_up(format!("{by} is connected")),
-                    Why::Password => with_problem("Locked", "the computer requires a password"),
+                    Why::Password { was_wrong } => {
+                        with_problem("Locked", password_problem(*was_wrong))
+                    }
                     Why::TakenOver { by: Some(by) } => gave_up(format!("{by} took over")),
                     Why::TakenOver { by: None } => gave_up("another viewer took over".to_owned()),
                 };
                 let label = match why {
                     Why::NotPaired => "Pair",
-                    Why::Password => "Enter Password",
+                    Why::Password { .. } => "Enter Password",
                     _ => "Reconnect",
                 };
                 Self {
@@ -350,7 +352,7 @@ pub fn presented(
             ),
             Why::AnotherKey => absent("Disconnected", "Something else may answer there."),
             Why::Occupied { by } => absent("Disconnected", &format!("{by} is connected.")),
-            Why::Password => absent("Locked", "The computer requires a password."),
+            Why::Password { was_wrong } => after_failure("Locked", password_problem(*was_wrong)),
             Why::TakenOver { by: Some(by) } => absent("Disconnected", &format!("{by} took over.")),
             Why::TakenOver { by: None } => absent("Disconnected", "Another viewer took over."),
         },
@@ -366,6 +368,15 @@ pub fn presented(
             (None, None, Some(setback)) => after_failure("Reconnecting", &setback.reason),
             (None, None, None) => absent("Connected", "Waiting for a picture."),
         },
+    }
+}
+
+/// Says why the computer waits for its password, of which the last one `was_wrong` or was missing.
+fn password_problem(was_wrong: bool) -> &'static str {
+    if was_wrong {
+        "the password did not work"
+    } else {
+        "the computer requires a password"
     }
 }
 
@@ -604,7 +615,10 @@ mod tests {
         let failed = || Why::Failed("nobody can tell which computer it is".into());
         expect_that!(remedy(failed(), answer()), some(eq("Reconnect")));
         expect_that!(remedy(Why::NotPaired, answer()), some(eq("Pair")));
-        expect_that!(remedy(Why::Password, answer()), some(eq("Enter Password")));
+        expect_that!(
+            remedy(Why::Password { was_wrong: true }, answer()),
+            some(eq("Enter Password"))
+        );
         expect_that!(remedy(failed(), None), none());
     }
 

@@ -614,6 +614,7 @@ impl std::fmt::Debug for Command {
 /// The deadline of the setup.
 ///
 /// A JetKVM has the whole time for each step, and a computer once for all of them up to its answer.
+#[derive(Clone, Copy)]
 struct Setup {
     deadline: Instant,
 }
@@ -2116,7 +2117,7 @@ impl<'a> Candidates<'a> {
         let attempts = addresses.iter().zip(0..).map(|(address, turn)| {
             let attempt = async move {
                 tokio::time::sleep(HEAD_START * turn).await;
-                (address.clone(), open_at(address, login).await)
+                (address.clone(), open_at(address, *expected, login).await)
             };
             attempt.boxed()
         });
@@ -2318,7 +2319,12 @@ async fn join(
     })
 }
 
-async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opened, ConnectError> {
+/// Opens signaling at a device, which introduces itself there.
+async fn open_at(
+    address: &DeviceAddress,
+    expected: Expected,
+    login: Option<&Login>,
+) -> Result<Opened, ConnectError> {
     let device = locate(address, SETUP_STEP_TIMEOUT).await?;
     // A login is only for the device that gave it, and another one may answer now.
     let login = login.filter(|login| login.device == device);
@@ -2334,18 +2340,24 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
         stream.map_err(ConnectError::Connect)
     };
     let stream = setup.step(stream).await?;
-    let connected = Instant::now();
+    // OS Services counts from here too.
+    let for_computer = Setup::since(Instant::now());
+    let is_computer = matches!(expected, Expected::Computer(_));
+    if is_computer {
+        setup = for_computer;
+    }
     // The WebSocket handshake's future is large and runs once, so it lives on the heap
     // instead of in every caller's future.
     let mut socket = setup
         .step(Box::pin(open_signaling(stream, &device, login)))
         .await?;
-    setup.advance();
+    if !is_computer {
+        setup.advance();
+    }
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
     match kind {
         Kind::JetKvm => setup.advance(),
-        // OS Services counts from there too.
-        Kind::Computer => setup = Setup::since(connected),
+        Kind::Computer => setup = for_computer,
     }
     Ok(Opened {
         address: address.clone(),
@@ -2768,7 +2780,7 @@ mod tests {
         };
         let address = DeviceAddress::from(Endpoint::from(address));
         let (opened, device): (_, googletest::Result<_>) =
-            tokio::join!(open_at(&address, None), device);
+            tokio::join!(open_at(&address, Expected::Any, None), device);
         let (times, _socket) = device?;
         Ok((opened?.setup.deadline, times))
     }
@@ -2789,6 +2801,40 @@ mod tests {
         let jetkvm = json!({"type": "device-metadata", "data": {"deviceVersion": "0.5.12"}});
         let (deadline, [_, _, introduces]) = slow_steps(jetkvm.to_string()).await?;
         expect_that!(deadline, ge(introduces + SETUP_STEP_TIMEOUT));
+        Ok(())
+    }
+
+    /// Where a computer has to be, its time covers the introduction too, however long the handshake took.
+    #[gtest]
+    #[tokio::test]
+    async fn a_silent_computer_has_no_more_time_than_a_quick_one() -> googletest::Result<()> {
+        const HANDSHAKE: Duration = Duration::from_secs(2);
+
+        let given_up_after = async |expected| -> googletest::Result<Duration> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let address = DeviceAddress::from(Endpoint::from(listener.local_addr()?));
+            let begun = Instant::now();
+            let device = async {
+                let (stream, _) = listener.accept().await?;
+                tokio::time::sleep(HANDSHAKE).await;
+                Ok(tokio_tungstenite::accept_async(stream).await?)
+            };
+            let opens = async {
+                let opened = open_at(&address, expected, None).await;
+                (opened.err(), begun.elapsed())
+            };
+            let ((refused, after), socket): (_, googletest::Result<_>) =
+                tokio::join!(opens, device);
+            let _socket = socket?;
+            expect_that!(refused, some(matches_pattern!(ConnectError::Timeout)));
+            Ok(after)
+        };
+        let (computer, any) = tokio::join!(
+            given_up_after(Expected::Computer(None)),
+            given_up_after(Expected::Any)
+        );
+        expect_that!(computer?, lt(SETUP_STEP_TIMEOUT + HANDSHAKE / 2));
+        expect_that!(any?, ge(SETUP_STEP_TIMEOUT + HANDSHAKE));
         Ok(())
     }
 
@@ -2935,7 +2981,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_name_says_so() -> googletest::Result<()> {
         for address in ["attic.invalid", "attic.invalid:8080"] {
-            let missing = open_at(&address.parse()?, None).await.err();
+            let missing = open_at(&address.parse()?, Expected::Any, None).await.err();
             let missing = missing.map(|err| err.to_string());
             assert_that!(
                 missing,

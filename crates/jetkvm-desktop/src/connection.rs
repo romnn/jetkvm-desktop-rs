@@ -31,6 +31,7 @@ use jetkvm_desktop_client::system_state::{self, Broker, Feed};
 use jetkvm_desktop_client::video;
 use jetkvm_desktop_video::VideoContext;
 use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
 use crate::audio::{AudioWorker, DeviceSettings, Sound};
 use crate::config::VideoChoices;
@@ -84,7 +85,7 @@ pub enum Status {
     /// once it accepts them.
     PasswordRequired {
         reason: Option<String>,
-        password: Answer<String>,
+        password: Answer<Zeroizing<String>>,
     },
 }
 
@@ -150,8 +151,8 @@ pub enum Why {
     AnotherKey,
     /// The viewer named `by` had the place at the computer.
     Occupied { by: Name },
-    /// The computer asks for its password.
-    Password,
+    /// The computer asks for its password, and one that this viewer had `was_wrong`.
+    Password { was_wrong: bool },
     /// Another client took the place of this one, whose name only a computer tells.
     TakenOver { by: Option<Name> },
 }
@@ -203,7 +204,10 @@ impl Finding {
             Self::Occupied(by) => Why::Occupied {
                 by: by.name().clone(),
             },
-            Self::Password { .. } | Self::TooEarly { .. } => Why::Password,
+            Self::Password { was_wrong } => Why::Password {
+                was_wrong: *was_wrong,
+            },
+            Self::TooEarly { .. } => Why::Password { was_wrong: false },
         }
     }
 }
@@ -407,10 +411,7 @@ impl Link<'_> {
             let wanted = |preference: &Preference| way.is_wanted(*preference);
             // Where this has to wait, it goes on because the user asks for this way, and for no more.
             if !wanted(&self.preference.borrow()) {
-                self.cause = Cause::User;
-                self.only_if_free = false;
-                self.stopped = None;
-                self.password = None;
+                self.turned_down();
                 consent = None;
             }
             if self.has_left()
@@ -447,7 +448,10 @@ impl Link<'_> {
                 }
             });
             match next {
-                Next::Again => self.consume_press(),
+                Next::Again => {
+                    self.cause = cause;
+                    self.consume_press();
+                }
                 Next::Answered(given) => {
                     self.cause = Cause::User;
                     self.only_if_free = false;
@@ -488,6 +492,16 @@ impl Link<'_> {
                 }
             }
         }
+    }
+
+    /// Notes that the user chose the JetKVM instead, wherever that is seen first.
+    ///
+    /// They can want this way again before the next attempt, which then begins as if they had just come.
+    fn turned_down(&mut self) {
+        self.cause = Cause::User;
+        self.only_if_free = false;
+        self.stopped = None;
+        self.password = None;
     }
 
     /// Takes any stopped button and notes if the user pressed it while an attempt was under way.
@@ -540,8 +554,9 @@ impl Link<'_> {
                 self.only_if_free = false;
             }
             // Once the user leaves, this fails, while the window may never hear of the question, nor drop it.
-            unwanted = self.preference.wait_for(|preference| !way.is_wanted(*preference)) => {
-                unwanted.map_err(|_| WindowGone)?;
+            unwanted = Self::unwanted(way, &mut self.preference) => {
+                unwanted?;
+                self.turned_down();
             }
             // By itself it asks nothing, and takes nobody's place.
             () = tokio::time::sleep(ASKS_AGAIN), if comes_back => {
@@ -563,7 +578,7 @@ impl Link<'_> {
             Why::Occupied { .. } => true,
             Why::Failed(_) | Why::NotPaired | Why::AnotherKey => self.way == Way::Direct,
             // Another attempt would hear the same.
-            Why::Password => false,
+            Why::Password { .. } => false,
         }
     }
 
@@ -577,6 +592,15 @@ impl Link<'_> {
         while preference.changed().await.is_ok() {}
     }
 
+    /// Waits until the user chooses the JetKVM instead of this `way`, and fails once they have left.
+    async fn unwanted(
+        way: Way,
+        preference: &mut watch::Receiver<Preference>,
+    ) -> Result<(), WindowGone> {
+        let unwanted = preference.wait_for(|preference| !way.is_wanted(*preference));
+        unwanted.await.map(|_| ()).map_err(|_| WindowGone)
+    }
+
     /// Does `step` unless the user leaves the computer first, or wants this way no more.
     ///
     /// It is dropped then, so it must be none that has a session.
@@ -587,7 +611,7 @@ impl Link<'_> {
     ) -> Option<T> {
         tokio::select! {
             done = step => Some(done),
-            _ = preference.wait_for(|preference| !way.is_wanted(*preference)) => None,
+            _ = Self::unwanted(way, &mut preference) => None,
         }
     }
 
@@ -649,7 +673,8 @@ impl Link<'_> {
         let decision = tokio::select! {
             biased;
             // The user chose the JetKVM instead, which counts also when both come at once, or left.
-            _ = self.preference.wait_for(|preference| !way.is_wanted(*preference)) => {
+            _ = Self::unwanted(way, &mut self.preference) => {
+                self.turned_down();
                 Decision::Cancelled
             }
             decision = decision => decision.map_err(|_| WindowGone)?,
@@ -697,7 +722,10 @@ impl Link<'_> {
             let logs_in =
                 Self::while_wanted(self.way, self.preference.clone(), self.log_in(device));
             match logs_in.await {
-                None => return Ended::AGAIN,
+                None => {
+                    self.turned_down();
+                    return Ended::AGAIN;
+                }
                 Some(Ok(new)) => *login = new,
                 Some(Err(err)) => {
                     let next = Next::Retry(error_chain(err.as_ref()).into());
@@ -787,7 +815,7 @@ impl Link<'_> {
             match tokio::task::spawn_blocking(move || file.read()).await? {
                 Ok(password) => {
                     self.show(Status::Connecting { failure: None })?;
-                    match try_password(device, password).await {
+                    match try_password(device, &password).await {
                         // A device locks its logins after a few wrong ones, so the file has no other try.
                         Err(LoginError::Refused(refusal)) => {
                             self.password_file = None;
@@ -808,7 +836,7 @@ impl Link<'_> {
             })?;
             let password = answer.await?;
             self.show(Status::Connecting { failure: None })?;
-            match try_password(device, password).await {
+            match try_password(device, &password).await {
                 Err(LoginError::Refused(refusal)) => {
                     self.wait_out(&refusal).await?;
                     reason = match refusal {
@@ -894,6 +922,7 @@ impl Link<'_> {
         let connects = keyring.connect(&mut options, video_sender, audio);
         let connects = Self::while_wanted(self.way, self.preference.clone(), connects);
         let Some(connected) = connects.await else {
+            self.turned_down();
             return Ok(Ended::AGAIN);
         };
         // It is gone from there if it did not work.
@@ -1001,7 +1030,6 @@ impl Link<'_> {
     ) -> Ended {
         let shared = self.shared;
         let way = self.way;
-        let unwanted = |preference: &Preference| !way.is_wanted(*preference);
         let displays = media.displays.requests();
         let mut media = Some(media);
         let mut useful_since: Option<Instant> = None;
@@ -1036,14 +1064,15 @@ impl Link<'_> {
                     continue;
                 }
                 // A session has the codecs it began with, so the TV needs a new one.
-                Ok(_) = self.needs_h264.wait_for(|needed| *needed), if !only_h264 && !closing => {
+                Ok(()) = needs_h264(&mut self.needs_h264), if !only_h264 && !closing => {
                     tracing::info!("connecting anew for H.264, which the TV needs");
                     closing = true;
                     session.close();
                     continue;
                 }
                 // This also tells that the user has left.
-                _ = self.preference.wait_for(unwanted), if !closing => {
+                _ = Self::unwanted(way, &mut self.preference), if !closing => {
+                    self.turned_down();
                     closing = true;
                     session.close();
                     continue;
@@ -1098,9 +1127,14 @@ impl Link<'_> {
     }
 }
 
+/// Waits until a TV needs H.264.
+async fn needs_h264(needed: &mut watch::Receiver<bool>) -> Result<(), watch::error::RecvError> {
+    needed.wait_for(|needed| *needed).await.map(|_| ())
+}
+
 /// Logs in to `device` with a `password`, unless that was removed there and no login is needed any more.
-async fn try_password(device: &Endpoint, password: String) -> Result<Option<Login>, LoginError> {
-    match auth::login(device, &password).await {
+async fn try_password(device: &Endpoint, password: &str) -> Result<Option<Login>, LoginError> {
+    match auth::login(device, password).await {
         Err(LoginError::NoPassword) => Ok(None),
         outcome => outcome.map(Some),
     }
@@ -1512,7 +1546,11 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use crate::pairing::{ChosenDisplay, Folder, PairOptions, PairedComputer};
+    use crate::picker::preview::{Pages, press as key};
+    use crate::question::{Connections, Work};
     use crate::side::snapshot::WayState;
+    use crate::tasks::Tasks;
+    use egui::Key;
     use googletest::prelude::*;
     use jetkvm_desktop_client::address::DeviceAddress;
     use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage};
@@ -1528,6 +1566,7 @@ mod tests {
     use std::io::Write as _;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicU32;
     use tempfile::TempDir;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::task::JoinSet;
@@ -1552,9 +1591,9 @@ mod tests {
         }
     }
 
-    /// OS Services that asks for the password "open sesame".
-    fn locked_computer() -> googletest::Result<Computer> {
-        let password = PasswordRegistration::new(&Password::new("open sesame")?);
+    /// OS Services that asks for this password.
+    fn locked_computer(password: &str) -> googletest::Result<Computer> {
+        let password = PasswordRegistration::new(&Password::new(password)?);
         Ok(Computer {
             password: Some(password),
             ..os_services()
@@ -1601,11 +1640,11 @@ mod tests {
             Self::with_options(options, state).await
         }
 
-        /// Starts OS Services that asks for the password "open sesame" and shows a picture.
-        async fn locked(address: SocketAddr) -> googletest::Result<Self> {
+        /// Starts OS Services that asks for this password and shows a picture.
+        async fn locked(address: SocketAddr, password: &str) -> googletest::Result<Self> {
             let options = DeviceOptions {
                 address,
-                computer: Some(locked_computer()?),
+                computer: Some(locked_computer(password)?),
                 ..DeviceOptions::default()
             };
             Self::with_options(options, report(true, true)).await
@@ -2781,31 +2820,9 @@ mod tests {
     #[tokio::test]
     async fn transient_error_keeps_asking_only_if_free() -> googletest::Result<()> {
         let (mut device, [_, tablet]) = strict(["laptop", "tablet"], None).await?;
-        let target = device.address();
-        let listener = tokio::net::TcpListener::bind(any_port()).await?;
-        let proxy = listener.local_addr()?;
-        let mut tasks = JoinSet::new();
-        tasks.spawn(async move {
-            let mut forwarders = JoinSet::new();
-            let mut seen = 0_u32;
-            while let Ok((mut client, _)) = listener.accept().await {
-                seen += 1;
-                // Drop the first poll after takeover so `Link` hits `Next::Retry` and clears `stopped`.
-                if seen == 2 {
-                    continue;
-                }
-                forwarders.spawn(async move {
-                    if let Ok(mut server) = tokio::net::TcpStream::connect(target).await
-                        && let Err(err) =
-                            tokio::io::copy_bidirectional(&mut client, &mut server).await
-                    {
-                        tracing::debug!(%err, "test proxy ended");
-                    }
-                });
-            }
-        });
-
-        let mut app = App::with(Endpoint::from(proxy), None, files_with(&tablet)?);
+        // Drop the first poll after takeover so `Link` hits `Next::Retry` and clears `stopped`.
+        let relay = Relay::start(device.address(), Some(2)).await?;
+        let mut app = App::with(Endpoint::from(relay.address), None, files_with(&tablet)?);
         within(device.accept()).await?;
         let other = another_viewer(&device, &tablet, None).await?;
         let mut seat = within(device.accept()).await?.or_fail()?;
@@ -2842,6 +2859,54 @@ mod tests {
         Ok(())
     }
 
+    /// Passes connections on to a device, and counts them, until it is dropped.
+    struct Relay {
+        address: SocketAddr,
+        seen: Arc<AtomicU32>,
+        #[expect(
+            dead_code,
+            reason = "held, never read: dropping the set ends the relay"
+        )]
+        running: JoinSet<()>,
+    }
+
+    impl Relay {
+        /// Passes on all to `target` but the connection of the number that it `drops`.
+        async fn start(target: SocketAddr, drops: Option<u32>) -> googletest::Result<Self> {
+            let listener = tokio::net::TcpListener::bind(any_port()).await?;
+            let address = listener.local_addr()?;
+            let seen = Arc::<AtomicU32>::default();
+            let mut running = JoinSet::new();
+            let counter = Arc::clone(&seen);
+            running.spawn(async move {
+                let mut forwarders = JoinSet::new();
+                while let Ok((mut client, _)) = listener.accept().await {
+                    let number = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if drops == Some(number) {
+                        continue;
+                    }
+                    forwarders.spawn(async move {
+                        if let Ok(mut server) = tokio::net::TcpStream::connect(target).await
+                            && let Err(err) =
+                                tokio::io::copy_bidirectional(&mut client, &mut server).await
+                        {
+                            tracing::debug!(%err, "test proxy ended");
+                        }
+                    });
+                }
+            });
+            Ok(Self {
+                address,
+                seen,
+                running,
+            })
+        }
+
+        fn seen(&self) -> u32 {
+            self.seen.load(Ordering::Relaxed)
+        }
+    }
+
     /// Reads what a connection asks out of what the window is told.
     fn asked(event: UserEvent) -> Option<Pending> {
         match event {
@@ -2850,9 +2915,18 @@ mod tests {
         }
     }
 
+    /// Waits for the next question, and fails if a session is put in use before that.
+    async fn asked_first(app: &mut App) -> googletest::Result<Pending> {
+        let asks = app.next(|event| match event {
+            UserEvent::Session { .. } => Some(None),
+            event => asked(event).map(Some),
+        });
+        asks.await?.or_fail()
+    }
+
     /// Enters this password when the connection asks for one next, and returns whether the last one was wrong.
     async fn enter(app: &mut App, password: &str) -> googletest::Result<bool> {
-        let Pending { request, answer } = app.next(asked).await?;
+        let Pending { request, answer } = asked_first(app).await?;
         verify_that!(request, matches_pattern!(Request::Password { .. }))?;
         let decision = Decision::Password(Password::new(password)?);
         answer.or_fail()?.send(decision).ok();
@@ -2875,22 +2949,189 @@ mod tests {
     #[tokio::test]
     async fn a_password_lasts_until_the_user_wants_the_jetkvm() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::locked(any_port()).await?;
+        let direct = StandIn::locked(any_port(), "open sesame").await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
         expect_that!(enter(&mut app, "open says me").await?, eq(false));
-        expect_that!(enter(&mut app, "open sesame").await?, eq(true));
+        let Pending { request, answer } = asked_first(&mut app).await?;
+        expect_that!(request, eq(&Request::Password { was_wrong: true }));
+        // The user takes longer to answer than the JetKVM waits at the start.
+        let in_use = app.next(|event| matches!(event, UserEvent::Session { .. }).then_some(()));
+        let waited = tokio::time::timeout(Duration::from_secs(3), in_use).await;
+        expect_that!(waited.is_err(), eq(true), "the JetKVM stood in");
+        let right = Decision::Password(Password::new("open sesame")?);
+        answer.or_fail()?.send(right).ok();
         unasked(&mut app, Way::Direct).await?;
 
         let address = direct.stop();
         unasked(&mut app, Way::JetKvm).await?;
-        let _direct = StandIn::locked(address).await?;
+        let _direct = StandIn::locked(address, "open sesame").await?;
         unasked(&mut app, Way::Direct).await?;
 
         app.preference.send_replace(Preference::JetKvm);
         unasked(&mut app, Way::JetKvm).await?;
         app.preference.send_replace(Preference::Automatic);
         expect_that!(enter(&mut app, "open sesame").await?, eq(false));
+        unasked(&mut app, Way::Direct).await?;
+
+        // The user wants the direct way again while its session still closes: this task runs after the
+        // connection has seen the first choice, and before the session has.
+        let preference = app.preference.clone();
+        app.preference.send_replace(Preference::JetKvm);
+        tokio::spawn(async move { preference.send_replace(Preference::Automatic) });
+        let asks = app.next(asked).await?;
+        expect_that!(asks.request, eq(&Request::Password { was_wrong: false }));
+        Ok(())
+    }
+
+    /// Where the password was changed meanwhile, a viewer that connects by itself says that the one it
+    /// remembers did not work, and asks nothing.
+    #[gtest]
+    #[tokio::test]
+    async fn a_changed_password_waits_for_the_user() -> googletest::Result<()> {
+        let jetkvm = StandIn::jetkvm().await?;
+        let direct = StandIn::locked(any_port(), "open sesame").await?;
+        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+        enter(&mut app, "open sesame").await?;
+        unasked(&mut app, Way::Direct).await?;
+        let address = direct.stop();
+        unasked(&mut app, Way::JetKvm).await?;
+        let _direct = StandIn::locked(address, "open says me").await?;
+        let status = app.next(asked_or_stopped).await?;
+        let Status::Stopped { why, reconnect } = status else {
+            return fail!("expected it to stop, not {status:?}");
+        };
+        expect_that!(why, eq(&Why::Password { was_wrong: true }));
+        reconnect.or_fail()?.send(()).ok();
+        enter(&mut app, "open says me").await?;
         unasked(&mut app, Way::Direct).await
+    }
+
+    /// A viewer with what its connections ask, and a user who types.
+    struct Screen {
+        app: App,
+        connections: Connections,
+        pages: Pages,
+        tasks: Tasks,
+    }
+
+    impl Screen {
+        fn new(app: App) -> Self {
+            Self {
+                app,
+                connections: Connections::new(),
+                pages: Pages::new(),
+                tasks: Tasks::new(tokio::runtime::Handle::current()),
+            }
+        }
+
+        /// Follows the connections until they are as `wanted`.
+        async fn until(&mut self, wanted: impl Fn(&Connections) -> bool) -> googletest::Result<()> {
+            let Self {
+                app, connections, ..
+            } = self;
+            app.next(|event| {
+                match event {
+                    UserEvent::Status(way, status) => connections.take(way, status, "office"),
+                    UserEvent::Session { way, .. } => connections.in_use = Some(way),
+                    UserEvent::SessionEnded => connections.in_use = None,
+                    _ => {}
+                }
+                wanted(connections).then_some(())
+            })
+            .await?;
+            // The question finds its place, and its field gets the keyboard.
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            Ok(())
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let Self {
+                app,
+                pages,
+                connections,
+                tasks,
+            } = self;
+            let reply = pages.show(events, |ui| {
+                connections.show(ui.ctx(), |task| {
+                    let keyring = Keyring::for_test(app.data.path(), Vec::new());
+                    Work::begin(task, keyring, tasks, WindowProxy::new(|_| Ok(())))
+                })
+            });
+            if let Some(reply) = reply {
+                self.connections.answer(reply);
+            }
+        }
+
+        fn type_in(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.into())]);
+        }
+    }
+
+    /// The JetKVM and the computer both ask for a password, and each gets its own whole: the question that the
+    /// user has begun to answer stays, and the other one comes after it.
+    #[gtest]
+    #[tokio::test]
+    async fn no_question_interrupts_a_password() -> googletest::Result<()> {
+        let locked_jetkvm = async |address| {
+            let options = DeviceOptions {
+                address,
+                password: Some("of the JetKVM".into()),
+                ..DeviceOptions::default()
+            };
+            StandIn::with_options(options, json!({"ready": true, "source": "physical"})).await
+        };
+        let direct = StandIn::locked(any_port(), "open sesame").await?;
+        let direct_asks = |connections: &Connections| {
+            matches!(connections.status(Way::Direct), Status::Asking(_))
+        };
+
+        // The user chose the JetKVM, has begun with its password, and wants the direct way after all.
+        let jetkvm = locked_jetkvm(any_port()).await?;
+        let app = App::connect(jetkvm.address, Some(direct.address))?;
+        app.preference.send_replace(Preference::JetKvm);
+        let mut screen = Screen::new(app);
+        screen.until(Connections::asks_password).await?;
+        screen.type_in("x");
+        screen.frame(vec![key(Key::Backspace)]);
+        screen.app.preference.send_replace(Preference::Automatic);
+        screen.until(direct_asks).await?;
+        expect_that!(screen.connections.asks_password(), eq(true));
+        screen.type_in("of the JetKVM");
+        screen.frame(vec![key(Key::Enter)]);
+        expect_that!(screen.connections.asks_password(), eq(false));
+        expect_that!(screen.connections.is_asking(), eq(true));
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        screen.type_in("open sesame");
+        screen.frame(vec![key(Key::Enter)]);
+        let both = |connections: &Connections| {
+            let jetkvm = connections.status(Way::JetKvm);
+            connections.in_use == Some(Way::Direct) && matches!(jetkvm, Status::Connected { .. })
+        };
+        screen.until(both).await?;
+        screen.app.leave().await?;
+
+        // The JetKVM asks while the user enters the password of the computer.
+        let address = StandIn::jetkvm().await?.stop();
+        let mut screen = Screen::new(App::connect(address, Some(direct.address))?);
+        screen.until(direct_asks).await?;
+        screen.type_in("open ");
+        let _jetkvm = locked_jetkvm(address).await?;
+        let jetkvm_asks = |connections: &Connections| {
+            matches!(
+                connections.status(Way::JetKvm),
+                Status::PasswordRequired { .. }
+            )
+        };
+        screen.until(jetkvm_asks).await?;
+        screen.type_in("sesame");
+        screen.frame(vec![key(Key::Enter)]);
+        screen
+            .until(|connections| connections.in_use == Some(Way::Direct))
+            .await
     }
 
     /// A viewer that finds the computer locked as it connects by itself asks nothing and does not try again,
@@ -2900,11 +3141,12 @@ mod tests {
     async fn a_locked_computer_waits_for_the_user() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
         let direct = StandIn::os_services(any_port(), true, true).await?;
-        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+        let relay = Relay::start(direct.address, None).await?;
+        let mut app = App::connect(jetkvm.address, Some(relay.address))?;
         unasked(&mut app, Way::Direct).await?;
         let address = direct.stop();
         unasked(&mut app, Way::JetKvm).await?;
-        let _direct = StandIn::locked(address).await?;
+        let _direct = StandIn::locked(address, "open sesame").await?;
         let stopped = |event| match event {
             UserEvent::Status(
                 Way::Direct,
@@ -2914,18 +3156,15 @@ mod tests {
         };
         let locked = || {
             matches_pattern!(Status::Stopped {
-                why: eq(&Why::Password),
+                why: eq(&Why::Password { was_wrong: false }),
                 ..
             })
         };
         let status = app.next(stopped).await?;
         expect_that!(status, locked());
-        let again = app.next(|event| match event {
-            UserEvent::Status(Way::Direct, status) => Some(status),
-            _ => None,
-        });
-        let again = tokio::time::timeout(3 * ASKS_AGAIN, again).await;
-        expect_that!(again.is_err(), eq(true), "it tried again");
+        let seen = relay.seen();
+        tokio::time::sleep(3 * ASKS_AGAIN).await;
+        expect_that!(relay.seen(), eq(seen), "it tried again");
 
         let Status::Stopped { reconnect, .. } = status else {
             return fail!("expected it to stop");
@@ -2948,7 +3187,8 @@ mod tests {
     #[tokio::test]
     async fn the_question_to_take_over_follows_the_password() -> googletest::Result<()> {
         let names = ["laptop", "tablet"];
-        let (device, viewers) = strict_version(names, locked_computer()?, "1.1.0").await?;
+        let (device, viewers) =
+            strict_version(names, locked_computer("open sesame")?, "1.1.0").await?;
         let connect = |viewer| -> googletest::Result<_> {
             Ok(App::with(
                 Endpoint::from(device.address()),
@@ -2980,7 +3220,8 @@ mod tests {
     #[tokio::test]
     async fn too_many_wrong_passwords_take_time() -> googletest::Result<()> {
         let names = ["laptop", "tablet"];
-        let (mut device, [laptop, _]) = strict_version(names, locked_computer()?, "1.1.0").await?;
+        let (mut device, [laptop, _]) =
+            strict_version(names, locked_computer("open sesame")?, "1.1.0").await?;
         let address = Endpoint::from(device.address());
         let mut app = App::with(address.clone(), None, files_with(&laptop)?);
         for _ in 0..5 {
@@ -3027,7 +3268,7 @@ mod tests {
                 key,
                 viewers: Some(HashMap::new()),
                 code: Some(code.clone()),
-                ..locked_computer()?
+                ..locked_computer("open sesame")?
             };
             let options = DeviceOptions {
                 address,
@@ -3242,7 +3483,7 @@ mod tests {
     }
 
     /// Reads the device's question for the password out of what the window is told.
-    fn question(event: UserEvent) -> Option<(Option<String>, Answer<String>)> {
+    fn question(event: UserEvent) -> Option<(Option<String>, Answer<Zeroizing<String>>)> {
         match event {
             UserEvent::Status(_, Status::PasswordRequired { reason, password }) => {
                 Some((reason, password))
@@ -3343,7 +3584,9 @@ mod tests {
         let expected = "the password file did not work: wrong password.";
         expect_that!(reason.as_deref(), some(eq(expected)));
         expect_that!(
-            password.or_fail()?.send("open sesame".into()),
+            password
+                .or_fail()?
+                .send(Zeroizing::new("open sesame".into())),
             ok(anything())
         );
         app.session(Way::JetKvm).await?;
@@ -3373,7 +3616,9 @@ mod tests {
         device.stop().await;
         let mut computer = StandIn::os_services(other, true, true).await?;
         expect_that!(
-            password.or_fail()?.send("open sesame".into()),
+            password
+                .or_fail()?
+                .send(Zeroizing::new("open sesame".into())),
             ok(anything())
         );
         let connected = app.next(|event| match event {

@@ -84,38 +84,44 @@ A paired viewer connects without a password, so whoever sits at your unlocked la
 You can set a password on the other computer, which every viewer then needs besides the pairing.
 There is none until you set it, and both computers need a version newer than 1.1.0.
 
-On the other computer, also over SSH:
+1. [Update OS Services]({{< ref "/docs/run/update.md#for-a-direct-connection" >}}) on the other computer, and start it again.
+   An older copy that still runs knows nothing of the password, and goes on to let viewers in without it.
+   That also counts for the copy that shows the sign-in screen, [on Linux]({{< ref "/docs/direct/sign-in-screen.md" >}}) and [on a Mac]({{< ref "/docs/direct/mac.md#before-you-sign-in" >}}).
 
-{{< tabs group="other-computer" >}}
-{{< tab name="linux" label="Linux" >}}
+2. Set the password there.
+   On Linux and a Mac, this also works over SSH.
+   On Windows, run it on the desktop, as it opens a window of its own:
 
-```sh
-# With Homebrew
-ipkvm-os-services --set-password
+   {{< tabs group="other-computer" >}}
+   {{< tab name="linux" label="Linux" >}}
 
-# With the AppImage
-~/.local/share/ipkvm-os-services/app/AppRun --set-password
-```
+   ```sh
+   # With Homebrew
+   ipkvm-os-services --set-password
 
-{{< /tab >}}
-{{< tab name="windows" label="Windows" >}}
+   # With the AppImage
+   ~/.local/share/ipkvm-os-services/app/AppRun --set-password
+   ```
 
-```powershell
-& "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --set-password
-```
+   {{< /tab >}}
+   {{< tab name="windows" label="Windows" >}}
 
-{{< /tab >}}
-{{< tab name="mac" label="Mac" >}}
+   ```powershell
+   & "$env:LOCALAPPDATA\IP-KVM OS Services\ipkvm-os-services.exe" --set-password
+   ```
 
-```sh
-ipkvm-os-services --set-password
-```
+   {{< /tab >}}
+   {{< tab name="mac" label="Mac" >}}
 
-{{< /tab >}}
-{{< /tabs >}}
+   ```sh
+   ipkvm-os-services --set-password
+   ```
 
-It asks for the password twice and shows nothing of what you type.
-Whoever is connected at that moment is disconnected about a second later.
+   {{< /tab >}}
+   {{< /tabs >}}
+
+   It asks for the password twice and shows nothing of what you type.
+   Whoever is connected at that moment is disconnected about a second later.
 
 - **To change it,** run the same command again.
 - **To need none any more,** run it with `--remove-password` in place of `--set-password`.
@@ -131,7 +137,7 @@ It asks each time that you connect, and keeps the password only in memory:
 - **After a break in the network or a restart of OS Services,** it connects again without asking.
 - **It asks again** after you closed the viewer, went to another computer or chose the JetKVM.
 - **When it connects by itself** and has no password, it does not ask.
-  It says that the computer requires a password, and asks when you press <kbd>Enter Password</kbd>.
+  It says that the computer requires a password, or that the one it remembers did not work, and asks when you press <kbd>Enter Password</kbd>.
 - **After five wrong passwords,** the next one has to wait: 5 seconds at first, then twice as long each time, up to 5 minutes.
   The viewer says how long, and goes on by itself.
 
@@ -143,8 +149,9 @@ It protects everything over a direct connection: the picture, your input, the cl
 
 It does not protect:
 
-- **A viewer that is connected.**
-  Whoever sits down at it can go on, so lock your screen when you leave.
+- **A laptop that you leave with the viewer open.**
+  The viewer remembers the password until you close it, and connects again with it by itself.
+  So close the viewer or lock your screen when you leave.
 - **A JetKVM at that computer,** which is another way in.
   [Give it a password of its own]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
 - **The account on the other computer.**
@@ -184,8 +191,9 @@ A laptop that was stolen is one, or a computer where somebody else used a paired
 
 2. Give each of those computers a new key.
    Whoever could type there, or had a shell, can have copied the old one, and could pretend to be that computer.
-   Delete the key and start the service again.
-   [The password for viewers](#ask-for-a-password-too) goes with it, so set it again in between:
+   Delete the key and start the service again, which makes a new one.
+   [The password for viewers](#ask-for-a-password-too) is deleted with it.
+   If you had one, run `--set-password` in between, which then makes the key and the password together:
 
    {{< tabs group="other-computer" >}}
    {{< tab name="linux" label="Linux" >}}

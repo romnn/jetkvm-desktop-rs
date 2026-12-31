@@ -147,9 +147,9 @@ It is not the one for signing in there, unless they chose the same.
   The viewer says how long, and then tries the password that you typed last.
   To type another one instead, press **Cancel** and then <kbd>Enter Password</kbd>.
 
-### "The computer requires a password"
+### "The computer requires a password" and "The password did not work"
 
-The viewer connected by itself, as after a restart of the other computer, and does not have [the password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}).
+The viewer connected by itself, as after a restart of the other computer, and does not have [the password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}), or somebody has changed it since you entered it.
 Press <kbd>Enter Password</kbd>.
 With a JetKVM, that button is in the side window, in **Settings**, beside **Direct**.
 

@@ -1,10 +1,12 @@
 //! What the user is asked about one computer, and for the password of its JetKVM: in place of the list,
 //! or in the viewer.
 
+mod connections;
 mod dialog;
 mod password;
 
-pub use dialog::{Dialog, Outcome, Work};
+pub use connections::{Connections, Reply};
+pub use dialog::{Dialog, Outcome, Task, Work};
 pub use password::{Gate, Password};
 
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ use egui::{
 
 use jetkvm_desktop_client::pairing::{self, Code, PublicKey};
 
+use self::password::{Entry, Form};
 use crate::connection::Request;
 use crate::pairing::{KnownBy, PairFailure, PairOptions, Partner, Reason};
 use crate::side::snapshot::sentence;
@@ -287,14 +290,17 @@ fn ask_for_password(
     gate: &mut Gate,
     palette: &Palette,
 ) -> Option<Answer> {
-    let hint = "Not the one for signing in there.";
-    let entered = entry.fill(ui, id, gate, hint, palette);
-    let [left, right] = buttons(ui);
-    let typed = entry.send(ui, id, left, "Connect", entered, palette);
-    if push(ui, right, id.with("cancel"), "Cancel", palette) || escaped(ui) {
-        return Some(Answer::Cancel);
-    }
-    match pairing::Password::new(&typed?) {
+    let form = Form {
+        gate,
+        hint: "Not the one for signing in there.",
+        verb: "Connect",
+        can_cancel: true,
+    };
+    let typed = match entry.ask(ui, id, &form, palette)? {
+        Entry::Cancelled => return Some(Answer::Cancel),
+        Entry::Sent(typed) => typed,
+    };
+    match pairing::Password::new(&typed) {
         Ok(password) => Some(Answer::Password(password)),
         // No computer has such a long one.
         Err(err) => {

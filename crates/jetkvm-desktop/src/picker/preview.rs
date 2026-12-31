@@ -492,6 +492,7 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
         for (name, gate, typed) in [
             ("password", open(None), ""),
             ("password-typing", open(None), "open sesame"),
+            ("password-before", open(None), "open sesame"),
             ("password-checking", open(None), "open sesame"),
             ("password-wrong", open(Some("wrong password")), ""),
             ("password-shut", shut, ""),
@@ -514,7 +515,9 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 }
                 let gate = if sent { &Gate::Checking } else { &gate };
                 let palette = Palette::of(Theme::Dark);
-                sent |= password.show(ui.ctx(), gate, &palette).is_some();
+                sent |= password
+                    .show(ui.ctx(), gate, name == "password-before", &palette)
+                    .is_some();
             })?;
         }
         // The viewer is dark in either theme, as all that it says besides the picture.

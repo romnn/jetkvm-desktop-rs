@@ -653,6 +653,7 @@ fn draw_ways(
             "The computer requires a password.",
             "Enter Password",
         ),
+        ("-changed", "The password did not work.", "Enter Password"),
         ("-no-input", no_input.unwrap_or_default(), "Reconnect"),
     ] {
         let snapshot = without_direct(normal, reason, remedy);
