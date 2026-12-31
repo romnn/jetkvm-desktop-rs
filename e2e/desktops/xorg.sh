@@ -30,12 +30,22 @@ desktop() {
     exec xinit /usr/bin/xfwm4 --compositor=off -- /usr/bin/Xorg :0 vt1 -keeptty -s 0 -dpms -r
 }
 
-# Has the X server arrange its monitors by these options of xrandr.
+# Has the X server arrange its monitors, of which there are `$1`, the second one by these options of xrandr.
 arrange() {
+    count=$1
+    shift
     xrandr --output Virtual-1 --primary --mode 1280x720 --output Virtual-2 "$@" >&2 || {
         echo "xrandr refuses: $*"
         return 3
     }
+    monitors=$(xrandr --listactivemonitors)
+    case $monitors in
+    "Monitors: $count"*) ;;
+    *)
+        echo "Xorg has not $count monitors but $(echo "$monitors" | tr "\n" " ")"
+        return 3
+        ;;
+    esac
 }
 
 session() {
@@ -48,10 +58,10 @@ session() {
 }
 
 check() {
-    arrange --off || return
+    arrange 1 --off || return
     session || return
     # OS Services shows the primary monitor, also beside a second one.
     # That one is on the right, as the scene's window stays where it is when its monitor moves.
-    arrange --mode 1024x768 --right-of Virtual-1 || return
+    arrange 2 --mode 1024x768 --right-of Virtual-1 || return
     session
 }

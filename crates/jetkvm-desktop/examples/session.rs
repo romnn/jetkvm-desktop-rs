@@ -57,16 +57,9 @@ const QUEUE: usize = 30;
 /// The pitch that a program on the desktop plays, and the one that the viewer speaks.
 const PLAYED: f32 = 1_000.0;
 const SPOKEN: f32 = 1_500.0;
-/// The rate of the sound both ways, and how many samples tell a pitch.
+/// The rate of the sound both ways, and how many samples tell a pitch, which is a tenth of a second.
 const SAMPLE_RATE: u16 = 48_000;
 const PIECE: usize = 4_800;
-/// How the desktop's programs play and record.
-const SAMPLES: [&str; 4] = [
-    "--raw",
-    "--format=float32le",
-    "--rate=48000",
-    "--channels=1",
-];
 /// Where OS Services saves files for the user at the screen.
 const DOWNLOADS: &str = "/home/test/Downloads";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -262,11 +255,10 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     })
 }
 
-/// Hears what a program on the desktop plays.
+/// Hears what a program on the desktop plays, on the output that programs use by themselves.
 fn hear(viewer: &Viewer) -> Result<(), Verdict> {
-    let mut player = Command::new("paplay");
-    let mut player = Tool::start(player.args(SAMPLES).stdin(Stdio::piped()))?;
-    let speakers = player.0.stdin.take();
+    let mut player = Tool::start("paplay", Stdio::piped(), Stdio::null())?;
+    let speakers = player.child.stdin.take();
     // It ends with the program, which takes the sound as fast as it plays it.
     std::thread::spawn(move || {
         let second = tone(PLAYED).take(SAMPLE_RATE.into());
@@ -277,27 +269,36 @@ fn hear(viewer: &Viewer) -> Result<(), Verdict> {
     });
     let mut decoder = OpusDecoder::new(SAMPLE_RATE.into(), 2)
         .map_err(|err| Inconclusive(format!("no decoder for the sound: {err}")))?;
-    let deadline = Instant::now() + LIMIT;
+    // A packet of Opus has 120 ms at most.
+    let most = usize::from(SAMPLE_RATE) * 120 / 1_000;
+    let mut samples = vec![0.0; 2 * most];
     let mut heard = Vec::new();
     let mut packets = 0;
-    while !has_tone(&mut heard, PLAYED) {
+    let deadline = Instant::now() + LIMIT;
+    while Instant::now() < deadline {
         let left = deadline.saturating_duration_since(Instant::now());
         let Ok(packet) = viewer.sound.recv_timeout(left) else {
-            return Err(Expired(format!(
-                "the viewer does not hear what the desktop plays, in {packets} packets of sound"
-            )));
+            break;
         };
         packets += 1;
-        let mut samples = vec![0.0; 2 * PIECE];
         let frames = decoder
-            .decode(&packet.data, PIECE, &mut samples)
+            .decode(&packet.data, most, &mut samples)
             .map_err(|err| Failed(format!("the sound cannot be decoded: {err}")))?;
         heard.extend(samples.iter().step_by(2).take(frames));
+        if heard.len() >= PIECE {
+            if is_tone(&heard, PLAYED) {
+                return Ok(());
+            }
+            heard.clear();
+        }
     }
-    Ok(())
+    Err(player.expired(format!(
+        "the viewer does not hear what the desktop plays, in {packets} packets of sound"
+    )))
 }
 
-/// Has a program on the desktop record what the viewer speaks.
+/// Has a program on the desktop record what the viewer speaks, from the input that programs use by
+/// themselves.
 fn speak(viewer: &Viewer) -> Result<(), Verdict> {
     let session = &viewer.session;
     let offer = viewer.call("asking for the microphone", microphone::offer(session))?;
@@ -306,95 +307,110 @@ fn speak(viewer: &Viewer) -> Result<(), Verdict> {
     };
     let switch = |on| microphone::switch(session, on);
     viewer.call("adding the microphone", switch(true))?;
-    viewer.runtime.spawn(say(voice, tone(SPOKEN)));
+    viewer.runtime.spawn(say(voice.clone(), tone(SPOKEN)));
+    let outcome = record();
+    voice.end();
+    outcome?;
+    viewer.call("removing the microphone", switch(false))
+}
 
-    let mut recorder = Command::new("parec");
-    let mut recorder = Tool::start(recorder.args(SAMPLES).stdout(Stdio::piped()))?;
-    let recording = recorder.0.stdout.take();
-    let (send, samples) = std::sync::mpsc::channel();
+/// Records on the desktop until there is what the viewer speaks.
+fn record() -> Result<(), Verdict> {
+    let mut recorder = Tool::start("parec", Stdio::null(), Stdio::piped())?;
+    let recording = recorder.child.stdout.take();
+    let (send, pieces) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut recording = recording?;
-        let mut sample = [0; 4];
-        while recording.read_exact(&mut sample).is_ok() {
-            send.send(f32::from_le_bytes(sample)).ok()?;
+        let mut piece = vec![0; 4 * PIECE];
+        while recording.read_exact(&mut piece).is_ok() {
+            let (samples, _) = piece.as_chunks();
+            let samples: Vec<_> = samples.iter().copied().map(f32::from_le_bytes).collect();
+            send.send(samples).ok()?;
         }
         Some(())
     });
     let deadline = Instant::now() + LIMIT;
-    let mut heard = Vec::new();
-    while !has_tone(&mut heard, SPOKEN) {
+    while Instant::now() < deadline {
         let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(sample) = samples.recv_timeout(left) else {
-            return Err(Expired(
-                "the desktop does not record what the viewer speaks".into(),
-            ));
-        };
-        heard.push(sample);
+        match pieces.recv_timeout(left) {
+            Ok(piece) if is_tone(&piece, SPOKEN) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => break,
+        }
     }
-    viewer.call("removing the microphone", switch(false))
+    let reason = "the desktop does not record what the viewer speaks";
+    Err(recorder.expired(reason.into()))
 }
 
 /// Sends `sound` until the `voice` ends, each packet once its last sample would have been recorded.
 async fn say(voice: Voice, mut sound: impl Iterator<Item = f32>) {
     let codec = voice.codec();
-    let packet = usize::try_from(codec.samples(codec.packet_time())).unwrap_or_default();
     let mut recorded = tokio::time::interval(codec.packet_time());
     while voice.is_open() {
         let recorded = recorded.tick().await.into_std();
-        let samples = sound.by_ref().take(packet).collect();
+        let samples = (0..codec.samples(codec.packet_time())).zip(sound.by_ref());
+        let samples = samples.map(|(_, sample)| sample).collect();
         voice.send(VoicePacket { samples, recorded });
     }
 }
 
-/// A program of the desktop, which ends with this.
-struct Tool(Child);
+/// A program of the desktop that plays or records, which ends with this.
+struct Tool {
+    name: &'static str,
+    child: Child,
+}
 
 impl Tool {
-    fn start(command: &mut Command) -> Result<Self, Verdict> {
-        match command.spawn() {
-            Ok(child) => Ok(Self(child)),
-            Err(err) => Err(Inconclusive(format!("{command:?} does not start: {err}"))),
+    fn start(name: &'static str, input: Stdio, output: Stdio) -> Result<Self, Verdict> {
+        let mut command = Command::new(name);
+        command.args(["--raw", "--format=float32le", "--channels=1"]);
+        command.arg(format!("--rate={SAMPLE_RATE}"));
+        let child = command.stdin(input).stdout(output).spawn();
+        let child = child.map_err(|err| Inconclusive(format!("{name} does not start: {err}")))?;
+        Ok(Self { name, child })
+    }
+
+    /// Returns the verdict on a wait that ran out for this `reason`, which is not the programs' fault
+    /// if this one is gone.
+    fn expired(&mut self, reason: String) -> Verdict {
+        match self.child.try_wait() {
+            Ok(None) => Expired(reason),
+            ended => Inconclusive(format!("{} ended with {ended:?}: {reason}", self.name)),
         }
     }
 }
 
 impl Drop for Tool {
     fn drop(&mut self) {
-        let Self(child) = self;
-        child.kill().and_then(|()| child.wait()).ok();
+        self.child.kill().and_then(|()| self.child.wait()).ok();
     }
 }
 
 fn tone(pitch: f32) -> impl Iterator<Item = f32> {
-    let place = |sample| f32::from(sample) / f32::from(SAMPLE_RATE);
-    // Each has whole waves in a second, so one second goes over into the next.
+    // It has whole waves in a second, so one second goes over into the next.
     (0..SAMPLE_RATE)
         .cycle()
-        .map(move |sample| 0.5 * (TAU * (pitch * place(sample)).fract()).sin())
+        .map(move |sample| 0.5 * (pitch * angle(sample)).sin())
 }
 
-/// Takes the whole pieces out of `heard`, and returns whether one is a tone of this `pitch`.
-fn has_tone(heard: &mut Vec<f32>, pitch: f32) -> bool {
-    let whole = heard.len() / PIECE * PIECE;
-    let heard: Vec<_> = heard.drain(..whole).collect();
-    heard.chunks(PIECE).any(|piece| {
-        let place = |sample| TAU * pitch * f32::from(sample) / f32::from(SAMPLE_RATE);
-        let waves = (0_u16..).zip(piece);
-        let (sine, cosine, power) = waves.fold((0.0, 0.0, 0.0), |sums, (sample, value)| {
-            let (sine, cosine, power) = sums;
-            let (at_sine, at_cosine) = place(sample).sin_cos();
-            let power = value.mul_add(*value, power);
-            (
-                value.mul_add(at_sine, sine),
-                value.mul_add(at_cosine, cosine),
-                power,
-            )
-        });
-        // Of a pure tone, all the power is at its pitch.
-        let pieces = f32::from(u16::try_from(PIECE).unwrap_or(u16::MAX));
-        let at_pitch = 2.0 * sine.hypot(cosine).powi(2) / pieces;
-        power / pieces > 1e-4 && at_pitch > 0.8 * power
-    })
+/// How far a wave of 1 Hz is at this `sample` of a second.
+fn angle(sample: u16) -> f32 {
+    TAU * f32::from(sample) / f32::from(SAMPLE_RATE)
+}
+
+/// Whether nearly all that `samples` have is a tone of this `pitch`.
+fn is_tone(samples: &[f32], pitch: f32) -> bool {
+    let (mut sine, mut cosine, mut power, mut count) = (0.0, 0.0, 0.0, 0.0);
+    for (place, sample) in (0..).zip(samples) {
+        let (at_sine, at_cosine) = (pitch * angle(place)).sin_cos();
+        sine += sample * at_sine;
+        cosine += sample * at_cosine;
+        power += sample * sample;
+        count += 1.0;
+    }
+    // Of a pure tone, all the power is at its pitch.
+    let at_pitch = 2.0 * (sine * sine + cosine * cosine) / count;
+    power / count > 1e-4 && at_pitch > 0.8 * power
 }
 
 /// What the scene reports, as `e2e/scene.py` describes it.
@@ -611,7 +627,7 @@ impl Viewer {
         let deadline = Instant::now() + LIMIT;
         let (session, mut events, video, sound) = loop {
             let (sender, video) = std::sync::mpsc::sync_channel(QUEUE);
-            // More than comes until it is heard is left out.
+            // Sound that nobody takes from it in time is dropped.
             let (speakers, sound) = std::sync::mpsc::sync_channel(QUEUE);
             let (mut options, audio) = (options.clone(), Some(Audio::Both(speakers)));
             match runtime.block_on(Session::connect(&mut options, sender, audio)) {
