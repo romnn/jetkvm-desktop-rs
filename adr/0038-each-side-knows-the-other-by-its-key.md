@@ -450,12 +450,13 @@ It cannot make the service store anything but lines in its log, or show a dialog
 - **Somebody in between can end or prevent any connection,** and forge the closing codes and message 1.
   That can show a wrong reason to the user, and gives no access.
   Who only claims the key of a computer at an address of their own does not keep the viewer from it.
-- **A stolen or copied key file is that device** until its key is removed.
-  A password of the viewer encrypts the file ([ADR 91](0091-a-password-for-the-viewer.md)), and one of the computer
-  has to be known besides the key ([ADR 90](0090-a-password-besides-the-key.md)).
+- **Whoever has a private key that is not encrypted is that device** until the key is removed.
+  A password of the viewer encrypts its key file ([ADR 91](0091-a-password-for-the-viewer.md)), and one of the
+  computer has to be proved besides the key of the viewer ([ADR 90](0090-a-password-besides-the-key.md)).
   A viewer that had the input or a terminal can have copied the service's own key.
-  Whoever removes it for that reason deletes the service's key file as well, and pairs the others anew.
-  That file holds the password of the computer too, which they then set again.
+  Whoever removes it for that reason replaces the service's key as well, and pairs the others anew.
+  That file also holds what checks the password of the computer, so they set the password anew before they let viewers
+  in again.
 - **Whoever controls the user's account** on either computer has its keys, its lists and the code.
 - **A known viewer has all that the service offers.**
   There are no lesser rights.

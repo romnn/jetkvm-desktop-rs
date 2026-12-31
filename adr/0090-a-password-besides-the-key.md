@@ -129,13 +129,13 @@ Another offer needs a new KE1 and the password again, which the viewer has in me
 **The viewer** checks the signature of 5a before it gives KE2 to OPAQUE, and sends 5b only when both fit.
 
 - When the signature does not fit, the computer has not proved its key, and the next address has its turn.
-- When the signature fits and OPAQUE refuses KE2, the password is wrong.
-  The viewer sends nothing more, forgets it and says so, and tries it at no other address.
+- When the signature fits and OPAQUE refuses KE2, the viewer sends nothing more, forgets the password, says that it
+  did not work, and tries it at no other address.
 - `passwordRequired` and `retryAfter` end the search for the computer, as `occupied` does.
   After `retryAfter`, the viewer keeps the password, says how long to wait, and tries again no earlier.
   A command says it and ends.
-- After an offer with `{}`, it takes `passwordRequired` or an answer as before, and after one with KE1 also
-  `retryAfter` and 5a.
+- After an offer with `{}`, it takes `passwordRequired`, `sdp` or `occupied`.
+  After one with KE1, it takes 5a, `retryAfter`, `sdp` or `occupied`, and after 5b only `sdp` or `occupied`.
 - A closing code alone never says that the password was wrong.
 
 **The service** checks KE3 against the exchange that made 5a.

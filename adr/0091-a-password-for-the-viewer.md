@@ -7,7 +7,8 @@ Extends [ADR 38](0038-each-side-knows-the-other-by-its-key.md).
 ## Context
 
 Whoever gets at an unlocked laptop can start its viewer, and use all the access that it has.
-Whoever copies its key file can connect from elsewhere as that viewer, to each computer that knows it.
+Whoever copies its key file can prove from elsewhere that they are that viewer.
+A computer that asks for a password still asks for it.
 
 A window that asks for a password and compares it would stop the first alone, and leave the key readable on the disk.
 
