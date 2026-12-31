@@ -3,7 +3,6 @@
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, WrapErr as _};
@@ -202,33 +201,48 @@ impl Folder {
     ///
     /// # Errors
     ///
-    /// Fails when it is damaged, others can get at it, or it cannot be read.
+    /// Fails when it is damaged, others can get at it, it is a link to nothing, or it cannot be read.
     pub fn key_file(&self) -> eyre::Result<Option<KeyFile>> {
         let path = self.key_path();
         let read = || match File::open(&path) {
             Ok(file) => KeyFile::parse(&read_private(file)?, &path).map(Some),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                eyre::ensure!(
+                    !path.is_symlink(),
+                    "it is a link to a file that is not there"
+                );
+                Ok(None)
+            }
             Err(err) => Err(err.into()),
         };
         read().wrap_err_with(|| does_not_work(&path))
     }
 
-    /// Makes a key pair for this viewer without a password, unless another program has just made one.
+    /// Reads the file with the key of this viewer, if there is one, to put another in its place.
     ///
     /// # Errors
     ///
-    /// Fails when it cannot be saved.
-    pub(super) fn make_key(&self) -> eyre::Result<KeyFile> {
-        let make = || -> eyre::Result<KeyFile> {
-            let _lock = self.lock()?;
-            if let Some(file) = self.key_file()? {
-                return Ok(file);
-            }
-            let pair = KeyPair::generate();
-            self.replace(KEY, &line_of(&pair))?;
-            Ok(KeyFile::Plain(Arc::new(pair)))
-        };
-        make().wrap_err_with(|| does_not_work(&self.key_path()))
+    /// Fails as [`Self::key_file`] does, and where that is a link, as the file that it leads to would stay
+    /// what it is.
+    pub fn key_to_change(&self) -> eyre::Result<Option<KeyFile>> {
+        let path = self.key_path();
+        eyre::ensure!(
+            !path.is_symlink(),
+            "{path} is a link, and a password would change nothing where it leads. Put the file itself at \
+             {path} first",
+            path = path.display()
+        );
+        self.key_file()
+    }
+
+    /// Writes this key pair without a password where there was no file; returns whether there still was none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be written.
+    pub(super) fn create_key(&self, pair: &KeyPair) -> eyre::Result<bool> {
+        let created = self.create(KEY, &line_of(pair));
+        created.wrap_err_with(|| does_not_work(&self.key_path()))
     }
 
     /// Writes this key pair in the place of the file that was `before`, encrypted if there is a `password`.
@@ -247,25 +261,30 @@ impl Folder {
             Some(password) => Zeroizing::new(EncryptedKey::text_of(pair, password)?),
             None => line_of(pair),
         };
-        let save = || -> eyre::Result<()> {
-            let _lock = self.lock()?;
-            let is_same = match (before, &self.key_file()?) {
-                (Some(before), Some(now)) => before.is_same(now),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
+        let save = || -> eyre::Result<bool> {
+            let Some(before) = before else {
+                return self.create(KEY, &text);
             };
-            eyre::ensure!(is_same, "another program has changed it meanwhile");
-            self.replace(KEY, &text)
+            let _lock = self.lock()?;
+            let is_same = self.key_to_change()?.is_some_and(|now| now.is_same(before));
+            if is_same {
+                self.replace(KEY, &text)?;
+            }
+            Ok(is_same)
         };
+        let saved = save().and_then(|is_saved| {
+            eyre::ensure!(is_saved, "another program has changed it meanwhile");
+            Ok(())
+        });
         let path = self.key_path();
-        save()
+        saved
             .wrap_err_with(|| format!("saving the key of this viewer in {} failed", path.display()))
     }
 
     /// Makes `pair` the key pair of this viewer.
     #[cfg(test)]
     pub fn set_key(&self, pair: &KeyPair) -> eyre::Result<()> {
-        self.save_key(self.key_file()?.as_ref(), pair, None)
+        self.save_key(self.key_to_change()?.as_ref(), pair, None)
     }
 
     /// Puts something that is no list in the place of the paired computers.
@@ -405,14 +424,35 @@ impl Folder {
     }
 
     /// Puts a file with this `text` in the place of the one called `name`, as a whole.
-    ///
-    /// Only its user can read a temporary file.
     fn replace(&self, name: &str, text: &str) -> eyre::Result<()> {
+        self.fresh_file(text)?.persist(self.path(name))?;
+        private::keep_new_names(&self.path);
+        Ok(())
+    }
+
+    /// Puts a file with this `text` where none is called `name`, as a whole; returns whether none was there.
+    ///
+    /// That needs no lock, which an older version does not take for its key.
+    fn create(&self, name: &str, text: &str) -> eyre::Result<bool> {
+        self.open()?;
+        match self.fresh_file(text)?.persist_noclobber(self.path(name)) {
+            Ok(_) => {
+                private::keep_new_names(&self.path);
+                Ok(true)
+            }
+            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(err) => Err(err.error.into()),
+        }
+    }
+
+    /// Returns a file with this `text` that only its user can read, and that goes unless it gets a name.
+    fn fresh_file(&self, text: &str) -> eyre::Result<NamedTempFile> {
         let mut file = NamedTempFile::new_in(&self.path)?;
         file.write_all(text.as_bytes())?;
+        // The name can reach the disk before the content, and a power failure between the two would leave an
+        // empty file.
         file.as_file().sync_all()?;
-        file.persist(self.path(name))?;
-        Ok(())
+        Ok(file)
     }
 
     fn path(&self, file: &str) -> PathBuf {
@@ -471,6 +511,15 @@ cfg_select! {
                 File::options().write(true).create(true).truncate(true).mode(0o600).open(path)
             }
 
+            /// Has the disk keep the new names in the `folder` through a power failure.
+            ///
+            /// They count already, and some file systems cannot do this for a folder.
+            pub fn keep_new_names(folder: &Path) {
+                if let Err(err) = File::open(folder).and_then(|folder| folder.sync_all()) {
+                    tracing::debug!(%err, "a power failure may bring an earlier file back");
+                }
+            }
+
             /// Refuses a file that others can get at.
             pub fn check(file: &File) -> eyre::Result<()> {
                 let mode = file.metadata()?.permissions().mode();
@@ -497,6 +546,9 @@ cfg_select! {
             pub fn create_file(path: &Path) -> std::io::Result<File> {
                 File::create(path)
             }
+
+            /// NTFS writes a new name to its own log.
+            pub fn keep_new_names(_: &Path) {}
 
             #[expect(clippy::unnecessary_wraps, reason = "it can fail on other systems")]
             pub fn check(_: &File) -> eyre::Result<()> {

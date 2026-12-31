@@ -206,16 +206,22 @@ fn asked_in_the_viewer() -> [(&'static str, Question, &'static str); 9] {
 
 /// Why the last password of this viewer did not open its key, with the text typed after that and whether it
 /// was sent.
-fn asked_before_the_start() -> [(&'static str, Option<StaysLocked>, &'static str, bool); 5] {
+fn asked_before_the_start() -> [(&'static str, Option<StaysLocked>, &'static str, bool); 6] {
     let broken = "the key of this viewer in /home/you/.local/share/jetkvm-desktop/key does not work: it is \
                   damaged";
-    let broken = StaysLocked::Broken(broken.into());
+    let broken = StaysLocked::Damaged(broken.into());
     [
         ("unlock", None, "", false),
         ("unlock-typing", None, "open sesame", false),
         ("unlock-checking", None, "open sesame", true),
-        ("unlock-wrong", Some(StaysLocked::WrongPassword), "", false),
+        ("unlock-wrong", Some(StaysLocked::NotOpened), "", false),
         ("unlock-damaged", Some(broken), "", false),
+        (
+            "unlock-too-much",
+            Some(StaysLocked::TooMuchMemory),
+            "",
+            false,
+        ),
     ]
 }
 

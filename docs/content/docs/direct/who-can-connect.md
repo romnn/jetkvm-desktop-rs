@@ -180,13 +180,19 @@ Nobody has to pair again.
 
 From then on, the viewer asks each time that it starts, before it looks for computers or connects to one.
 It stays unlocked until you close it.
-[The commands in the terminal]({{< ref "/docs/settings/reference.md#on-the-command-line" >}}), `jetkvm-desktop machine` and `--print-key`, ask there each time, and do not work in a script any more.
+[The commands in the terminal]({{< ref "/docs/settings/reference.md#on-the-command-line" >}}), `jetkvm-desktop machine` and `--print-key`, ask there each time, so they no longer run unattended.
 
 - **To change it,** run the same command again.
 - **To need none any more,** run `jetkvm-desktop --remove-password`.
   Both ask for the present password first.
 - **If you forgot it,** nobody can recover it.
-  Start over: [remove this viewer](#see-and-remove-viewers) from every computer that knows it, delete [the file `key`](#keys-and-files) on this computer, and pair again.
+  To start over:
+
+  1. [Remove this viewer](#see-and-remove-viewers) from every computer that a code paired it with.
+  2. Delete [the file `key`](#keys-and-files) on this computer.
+     The viewer makes a new one at its next start.
+  3. Pair again.
+     Where a computer has the old public key [in its settings]({{< ref "/docs/direct/without-codes.md" >}}), put the new one in its place, which `jetkvm-desktop --print-key` prints, or delete the old one and pair by a code.
 
 The password encrypts the private key of the viewer, so a copy of the file is of no use without it.
 It does not protect:

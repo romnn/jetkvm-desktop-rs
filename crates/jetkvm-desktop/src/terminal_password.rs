@@ -43,7 +43,7 @@ fn ask_for_own(prompt: Option<Prompt<'_>>) -> eyre::Result<Zeroizing<String>> {
 ///
 /// # Errors
 ///
-/// Fails when the password is wrong, or there is one and no terminal to ask on.
+/// Fails when the password does not open it, or there is one and no terminal to ask on.
 pub fn open(key: Key, prompt: Option<Prompt<'_>>) -> eyre::Result<Unlocked> {
     match key {
         Key::Open(unlocked) => Ok(unlocked),
@@ -55,10 +55,10 @@ pub fn open(key: Key, prompt: Option<Prompt<'_>>) -> eyre::Result<Unlocked> {
 ///
 /// # Errors
 ///
-/// Fails when there is no terminal, the present password is wrong, the new one is not typed alike twice, or
-/// the key cannot be saved, after each of which everything is as before.
+/// Fails when there is no terminal, the present password does not open the key, the new one is not typed alike
+/// twice, or the key is a link or cannot be saved, after each of which everything is as before.
 pub fn set(folder: &Folder, prompt: Option<Prompt<'_>>) -> eyre::Result<String> {
-    let before = folder.key_file()?;
+    let before = folder.key_to_change()?;
     let new = prompt.ok_or_eyre("there is no terminal to type the password on")?;
     let pair = match &before {
         Some(KeyFile::Encrypted(key)) => key.open(&ask_for_own(prompt)?)?,
@@ -77,7 +77,7 @@ pub fn set(folder: &Folder, prompt: Option<Prompt<'_>>) -> eyre::Result<String> 
     folder.save_key(before.as_ref(), &pair, Some(&password))?;
     Ok(formatdoc! {"
         The password is set. The viewer on this computer asks for it each time that it starts.
-        Nobody can recover it if you forget it. To start over, remove this viewer from every computer that knows it, delete {}, and pair again.",
+        Nobody can recover it if you forget it. To start over, remove this viewer from every computer that knows it, delete {}, and pair again, or put the new public key in the settings of those computers.",
         folder.key_path().display()
     })
 }
@@ -86,9 +86,10 @@ pub fn set(folder: &Folder, prompt: Option<Prompt<'_>>) -> eyre::Result<String> 
 ///
 /// # Errors
 ///
-/// Fails when the password is wrong, there is no terminal to ask for it, or the key cannot be saved.
+/// Fails when the password does not open the key, there is no terminal to ask for it, or the key is a link or
+/// cannot be saved.
 pub fn remove(folder: &Folder, prompt: Option<Prompt<'_>>) -> eyre::Result<&'static str> {
-    let before = folder.key_file()?;
+    let before = folder.key_to_change()?;
     let Some(KeyFile::Encrypted(key)) = &before else {
         return Ok("The viewer on this computer has no password.");
     };
@@ -166,7 +167,7 @@ mod tests {
         // Another password
         let before = text()?;
         let remove = |prompt: Option<Prompt<'_>>| super::remove(&folder, prompt);
-        let refused = "the password of the viewer did not work";
+        let refused = "the password did not open the key";
         expect_that!(typing(&["open says me"], set), err(eq(refused)));
         expect_that!(typing(&["open says me"], remove), err(eq(refused)));
         expect_that!(text()?, eq(&before));
@@ -176,7 +177,7 @@ mod tests {
         );
         expect_that!(
             opened(&folder, "open sesame"),
-            err(eq(&StaysLocked::WrongPassword))
+            err(eq(&StaysLocked::NotOpened))
         );
         expect_that!(opened(&folder, "tulip"), ok(eq(&key)));
 

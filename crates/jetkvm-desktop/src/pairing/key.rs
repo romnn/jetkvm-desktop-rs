@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use age::armor::ArmoredReader;
 use age::{Decryptor, scrypt};
-use color_eyre::eyre::{self, WrapErr as _};
+use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use jetkvm_desktop_client::pairing::KeyPair;
 use zeroize::Zeroizing;
 
@@ -20,11 +20,10 @@ const ARMOR: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 
 /// The work of scrypt for each password, as a power of two: 256 MiB, and about a second.
 ///
+/// It is also the most that a file may ask for.
 /// It is fixed because `age` would measure what the computer does in a second, and get too little while
 /// that is busy.
 const WORK: u8 = 18;
-/// The most work that a file may ask for, up to which `age` calls it safe.
-const MOST_WORK: u8 = 22;
 
 /// Room for the line with the key, so that reading it leaves no copies of a part.
 const LINE: usize = 128;
@@ -69,11 +68,15 @@ const DAMAGED: &str = "it is damaged";
 /// Why the key does not open.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StaysLocked {
-    #[error("the password of the viewer did not work")]
-    WrongPassword,
-    /// No password opens it, for this reason.
+    /// The password is wrong, or the part of the file that it opens is damaged, which looks the same.
+    #[error("the password did not open the key")]
+    NotOpened,
+    /// The file is as somebody made it with another program, which no password changes.
+    #[error("this key asks for more memory than the viewer allows. The file has not been changed")]
+    TooMuchMemory,
+    /// The file is damaged where that shows, as this says.
     #[error("{0}")]
-    Broken(String),
+    Damaged(String),
 }
 
 /// The key pair of this viewer in an age file, which takes the password.
@@ -99,26 +102,29 @@ impl EncryptedKey {
     ///
     /// # Errors
     ///
-    /// Fails when the password is wrong or the file is damaged.
+    /// Fails when the password does not open it, it asks for too much memory, or it is damaged.
     pub fn open(&self, password: &str) -> Result<Arc<KeyPair>, StaysLocked> {
-        let broken = |err: eyre::Report| {
+        let damaged = |err: eyre::Report| {
             let reason = format!("{}: {DAMAGED}", does_not_work(&self.path));
             tracing::error!("{reason}: {err:#}");
-            StaysLocked::Broken(reason)
+            StaysLocked::Damaged(reason)
         };
         let mut identity = scrypt::Identity::new(password.into());
-        identity.set_max_work_factor(MOST_WORK);
-        let decryptor = self.decryptor().map_err(broken)?;
+        identity.set_max_work_factor(WORK);
+        let decryptor = self.decryptor().map_err(damaged)?;
         let identities = std::iter::once(&identity as &dyn age::Identity);
         let mut reader = decryptor.decrypt(identities).map_err(|err| match err {
-            age::DecryptError::DecryptionFailed => StaysLocked::WrongPassword,
-            err => broken(err.into()),
+            age::DecryptError::DecryptionFailed => StaysLocked::NotOpened,
+            age::DecryptError::ExcessiveWork { .. } => StaysLocked::TooMuchMemory,
+            err => damaged(err.into()),
         })?;
         let mut line = Zeroizing::new(String::with_capacity(LINE));
         reader
             .read_to_string(&mut line)
-            .map_err(|err| broken(err.into()))?;
-        let pair = line.parse().map_err(|err| broken(eyre::Report::new(err)))?;
+            .map_err(|err| damaged(err.into()))?;
+        let pair = line
+            .parse()
+            .map_err(|err| damaged(eyre::Report::new(err)))?;
         Ok(Arc::new(pair))
     }
 
@@ -163,16 +169,37 @@ impl Key {
     ///
     /// Fails when there is one that does not work, as it may have had a password.
     pub fn find(folder: Folder) -> eyre::Result<Self> {
-        let file = match folder.key_file()? {
-            Some(file) => Ok(file),
-            None => folder.make_key(),
-        };
-        let pair = match file {
-            Ok(KeyFile::Encrypted(key)) => return Ok(Self::Locked(Locked { folder, key })),
-            Ok(KeyFile::Plain(pair)) => Ok(pair),
-            Err(err) => Err(format!("{err:#}").into()),
-        };
-        Ok(Self::Open(Unlocked { folder, pair }))
+        match folder.key_file()? {
+            Some(file) => Ok(Self::of(folder, file)),
+            None => Self::make(folder),
+        }
+    }
+
+    /// Makes a key where there was none, or takes that of another program that was first.
+    fn make(folder: Folder) -> eyre::Result<Self> {
+        let pair = KeyPair::generate();
+        match folder.create_key(&pair) {
+            Ok(true) => Ok(Self::of(folder, KeyFile::Plain(Arc::new(pair)))),
+            Ok(false) => {
+                let file = folder.key_file()?;
+                let file = file.ok_or_eyre("the key of this viewer came and went")?;
+                Ok(Self::of(folder, file))
+            }
+            Err(err) => Ok(Self::Open(Unlocked {
+                folder,
+                pair: Err(format!("{err:#}").into()),
+            })),
+        }
+    }
+
+    fn of(folder: Folder, file: KeyFile) -> Self {
+        match file {
+            KeyFile::Plain(pair) => Self::Open(Unlocked {
+                folder,
+                pair: Ok(pair),
+            }),
+            KeyFile::Encrypted(key) => Self::Locked(Locked { folder, key }),
+        }
     }
 }
 
@@ -181,7 +208,7 @@ impl Locked {
     ///
     /// # Errors
     ///
-    /// Fails when the password is wrong or the file is damaged.
+    /// Fails when the password does not open it, it asks for too much memory, or it is damaged.
     pub fn open(&self, password: &str) -> Result<Unlocked, StaysLocked> {
         Ok(Unlocked {
             pair: Ok(self.key.open(password)?),
@@ -217,10 +244,11 @@ impl Unlocked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use color_eyre::eyre::OptionExt as _;
+    use age::armor::{ArmoredWriter, Format};
     use googletest::prelude::*;
     use jetkvm_desktop_client::pairing::PublicKey;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::io::Write as _;
+    use std::sync::mpsc;
 
     /// Returns the public key that a viewer with this folder starts with.
     fn started(folder: &Folder) -> eyre::Result<PublicKey> {
@@ -296,82 +324,144 @@ mod tests {
         Ok(())
     }
 
-    /// An encrypted file that is damaged is one that no password opens, wherever the damage is.
+    /// Another program can make a key after this one has looked for it: the first one counts, whatever it is, and
+    /// one that does not work is no reason to start without a key.
     #[gtest]
-    fn a_damaged_file_is_no_wrong_password() -> eyre::Result<()> {
-        let path = Path::new("viewer/key");
-        let text = EncryptedKey::text_of(&KeyPair::generate(), "open sesame")?;
-        let lines: Vec<&str> = text.lines().collect();
-        // The first line has the version of age, and the last the end of the encrypted key.
-        let damaged = |line: usize| {
-            let mut lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
-            let first = if lines[line].starts_with('A') {
-                "B"
-            } else {
-                "A"
-            };
-            lines[line].replace_range(..1, first);
-            lines.join("\n")
+    fn a_key_that_comes_first_counts() -> eyre::Result<()> {
+        let made_elsewhere = |text: &str| -> eyre::Result<(tempfile::TempDir, Folder)> {
+            let data = tempfile::tempdir()?;
+            let folder = Folder::for_test(data.path());
+            // As an older version does it, without the lock.
+            let mut file = tempfile::NamedTempFile::new_in(data.path())?;
+            file.write_all(text.as_bytes())?;
+            file.persist_noclobber(folder.key_path())?;
+            Ok((data, folder))
         };
-        let header = KeyFile::parse(&damaged(1), path).err();
-        expect_that!(
-            header.map(|err| format!("{err:#}")),
-            some(starts_with("it is damaged"))
-        );
-        let Ok(KeyFile::Encrypted(key)) = KeyFile::parse(&damaged(lines.len() - 2), path) else {
-            return Err(eyre::eyre!("only the password shows that it is damaged"));
+        let first = KeyPair::generate();
+        let (_data, folder) = made_elsewhere(&first.to_text())?;
+        let Key::Open(unlocked) = Key::make(folder.clone())? else {
+            return Err(eyre::eyre!("the key takes a password"));
         };
-        let broken = key.open("open sesame").map(|pair| pair.public());
+        expect_that!(unlocked.pair()?.public(), eq(first.public()));
+        let late = folder.save_key(None, &KeyPair::generate(), Some("tulip"));
         expect_that!(
-            broken,
-            err(matches_pattern!(StaysLocked::Broken(eq(
-                "the key of this viewer in viewer/key does not work: it is damaged"
-            ))))
+            late.map_err(|err| format!("{err:#}")),
+            err(contains_substring(
+                "another program has changed it meanwhile"
+            ))
         );
+        expect_that!(started(&folder)?, eq(first.public()));
+
+        let (_data, folder) = made_elsewhere("private_pair_AAAA")?;
+        let broken = Key::make(folder).err().map(|err| format!("{err:#}"));
+        expect_that!(broken, some(contains_substring("does not work")));
         Ok(())
     }
 
-    /// Whoever reads the file while its password is set and removed finds the one key in either form, and a
-    /// change of what is no longer there changes nothing.
+    /// A link to nothing is no missing key, and the key behind a link is used and never replaced at the link.
+    #[cfg(unix)]
+    #[gtest]
+    fn a_link_is_not_changed() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(&data.path().join("viewer"));
+        let elsewhere = data.path().join("elsewhere");
+        folder.open()?;
+        std::os::unix::fs::symlink(&elsewhere, folder.key_path())?;
+        let started_with = started(&folder).map_err(|err| format!("{err:#}"));
+        expect_that!(
+            started_with,
+            err(contains_substring("a link to a file that is not there"))
+        );
+
+        let pair = KeyPair::generate();
+        let mut file = tempfile::NamedTempFile::new_in(data.path())?;
+        file.write_all(pair.to_text().as_bytes())?;
+        file.persist(&elsewhere)?;
+        expect_that!(started(&folder)?, eq(pair.public()));
+        let refused = folder.key_to_change().err().map(|err| err.to_string());
+        expect_that!(refused, some(contains_substring("Put the file itself at")));
+        Ok(())
+    }
+
+    /// Each kind of an encrypted file that does not open is told apart as far as `age` can.
+    #[gtest]
+    fn a_file_that_does_not_open_says_why() -> eyre::Result<()> {
+        let text = EncryptedKey::text_of(&KeyPair::generate(), "tulip")?;
+        let mut file = Vec::new();
+        ArmoredReader::new(text.as_bytes()).read_to_end(&mut file)?;
+        let position = |part: &[u8]| file.windows(part.len()).position(|window| window == part);
+        let work = position(b" 18\n").ok_or_eyre("no work")?;
+        let read = |at: usize, byte: u8| -> eyre::Result<KeyFile> {
+            let mut file = file.clone();
+            file[at] = if file[at] == byte { byte + 1 } else { byte };
+            let mut armored = ArmoredWriter::wrap_output(Vec::new(), Format::AsciiArmor)?;
+            armored.write_all(&file)?;
+            KeyFile::parse(str::from_utf8(&armored.finish()?)?, "viewer/key".as_ref())
+        };
+        let open = |at, byte| match read(at, byte)? {
+            KeyFile::Encrypted(key) => Ok(key.open("tulip").map(|pair| pair.public())),
+            KeyFile::Plain(_) => Err(eyre::eyre!("it is not encrypted")),
+        };
+
+        // The version of age, which shows without a password
+        let refused = read(0, b'x').err().map(|err| format!("{err:#}"));
+        expect_that!(refused, some(starts_with("it is damaged")));
+        // Twice the work
+        expect_that!(open(work + 2, b'9')?, err(eq(&StaysLocked::TooMuchMemory)));
+        // What the password opens: with the right one, it looks as with a wrong one
+        expect_that!(open(work + 6, b'A')?, err(eq(&StaysLocked::NotOpened)));
+        // The key itself, behind that
+        let reason = "the key of this viewer in viewer/key does not work: it is damaged";
+        let damaged = StaysLocked::Damaged(reason.into());
+        expect_that!(open(file.len() - 1, 0)?, err(eq(&damaged)));
+        Ok(())
+    }
+
+    /// Whoever reads the file while its password is set and removed always finds the one key, in either form,
+    /// and a change of what is no longer there changes nothing.
     #[gtest]
     fn a_change_of_the_password_is_one_step() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
         let folder = Folder::for_test(data.path());
-        let key = started(&folder)?;
         let pair = Unlocked::for_test(data.path()).pair()?;
         let plain = folder.key_file()?;
-        let changed = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let reader = scope.spawn(|| -> eyre::Result<Vec<PublicKey>> {
-                let mut keys = Vec::new();
-                while !changed.load(Ordering::Relaxed) {
-                    let file = folder.key_file()?.ok_or_eyre("there was no file")?;
-                    if let KeyFile::Plain(pair) = file {
-                        keys.push(pair.public());
-                        keys.dedup();
+            // It ends once nobody listens, and what it says ends with the first reading that fails.
+            let (tell, readings) = mpsc::channel();
+            scope.spawn(|| {
+                let tell = tell;
+                while let Ok(Some(file)) = folder.key_file() {
+                    if tell.send(file).is_err() {
+                        break;
                     }
                 }
-                Ok(keys)
             });
-            let change = || -> eyre::Result<()> {
-                folder.save_key(plain.as_ref(), &pair, Some("open sesame"))?;
-                let encrypted = folder.key_file()?;
-                let stale = folder.save_key(plain.as_ref(), &pair, None);
-                expect_that!(
-                    stale.map_err(|err| format!("{err:#}")),
-                    err(contains_substring("another program has changed it"))
-                );
-                folder.save_key(encrypted.as_ref(), &pair, None)
+            let wait_for = |encrypted: bool| -> eyre::Result<KeyFile> {
+                for file in &readings {
+                    if let KeyFile::Plain(read) = &file {
+                        expect_that!(read.public(), eq(pair.public()));
+                    }
+                    if matches!(file, KeyFile::Encrypted(_)) == encrypted {
+                        return Ok(file);
+                    }
+                }
+                Err(eyre::eyre!("the file could not be read meanwhile"))
             };
-            let change = change();
-            changed.store(true, Ordering::Relaxed);
-            change?;
-            let read = reader.join();
-            let read = read.map_err(|_| eyre::eyre!("the reader broke off"))??;
-            expect_that!(read, each(eq(&key)));
-            eyre::Ok(())
-        })?;
-        expect_that!(started(&folder)?, eq(key));
-        Ok(())
+            wait_for(false)?;
+            folder.save_key(plain.as_ref(), &pair, Some("tulip"))?;
+            let encrypted = wait_for(true)?;
+            let stale = folder.save_key(plain.as_ref(), &pair, None);
+            expect_that!(
+                stale.map_err(|err| format!("{err:#}")),
+                err(contains_substring("another program has changed it"))
+            );
+            folder.save_key(Some(&encrypted), &pair, None)?;
+            wait_for(false)?;
+            let KeyFile::Encrypted(key) = encrypted else {
+                return Err(eyre::eyre!("it is not encrypted"));
+            };
+            expect_that!(key.open("tulip")?.public(), eq(pair.public()));
+            Ok(())
+        })
     }
 }

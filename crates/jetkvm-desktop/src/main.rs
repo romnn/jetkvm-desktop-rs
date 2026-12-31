@@ -53,13 +53,15 @@ mod verdict;
 mod wayland_drops;
 mod ways;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use clap::Parser as _;
+use clap::parser::ValueSource;
+use clap::{CommandFactory as _, FromArgMatches as _};
 use color_eyre::eyre;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::session::{Cipher, Session};
@@ -67,6 +69,9 @@ use jetkvm_desktop_client::state::DeviceState;
 use jetkvm_desktop_client::system_state::{Broker, Feed, Login};
 use jetkvm_desktop_video::{Acceleration, Scaling};
 use tokio::sync::watch;
+use tracing_subscriber::filter::{EnvFilter, filter_fn};
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use winit::event_loop::{DeviceEvents, EventLoop};
 
 use crate::audio::SessionAudio;
@@ -78,6 +83,7 @@ use crate::machine::command::MachineOptions;
 use crate::pairing::{Folder, Key, StaysLocked, Unlocked};
 use crate::pipeline::DecoderOutput;
 use crate::stages::Envelope;
+use crate::terminal_password::Prompt;
 use crate::ways::Way;
 
 /// The name of the app in the windows, the menu bar and the list of a TV.
@@ -88,6 +94,18 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How long quitting waits for work that has not ended.
 const QUIT_PATIENCE: Duration = Duration::from_millis(200);
+
+/// The parts of other crates that log what the user types, or a login, and so never log at all.
+const SECRETIVE: [&str; 5] = [
+    // The request for signaling, with the login cookie
+    "tungstenite::handshake::client",
+    // Each key, and what an input method has composed so far
+    "egui_winit",
+    // Key events that come before or after their time, and the bytes of a key that are no text
+    "winit::platform_impl::linux::common::xkb",
+    "winit::platform_impl::linux::wayland::seat::keyboard",
+    "winit::platform_impl::macos::app_state",
+];
 
 /// Shows and controls another computer, directly over Tailscale or through a JetKVM.
 #[derive(Debug, clap::Parser)]
@@ -106,14 +124,14 @@ struct Options {
     #[arg(env = "JETKVM_ADDRESS")]
     address: Option<String>,
     /// Prints the public key of this viewer and ends, for the settings of a computer that is to know it.
-    #[arg(long)]
+    #[arg(long, group = "one thing")]
     print_key: bool,
     /// Sets a password that this viewer asks for each time that it starts, or another one, and ends.
     /// It encrypts the private key of this viewer, and is not the one that a computer asks for.
-    #[arg(long, conflicts_with = "remove_password")]
+    #[arg(long, group = "one thing")]
     set_password: bool,
     /// Removes the password of this viewer and ends.
-    #[arg(long)]
+    #[arg(long, group = "one thing")]
     remove_password: bool,
     /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
     /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
@@ -304,7 +322,7 @@ fn main() -> eyre::Result<()> {
         .display_location_section(false)
         .display_env_section(false)
         .install()?;
-    let options = Options::parse();
+    let options = Options::read(std::env::args_os()).unwrap_or_else(|err| err.exit());
     // A command of a script has nobody to close a window.
     #[cfg(windows)]
     let shows_errors = options.command.is_none();
@@ -319,14 +337,20 @@ fn main() -> eyre::Result<()> {
 }
 
 fn run(options: &Options) -> eyre::Result<()> {
-    // tungstenite logs the signaling upgrade request at trace level, and with it the login
-    // cookie, so its handshake never logs.
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info".into())
-        .add_directive("tungstenite::handshake::client=off".parse()?);
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-    let folder = Folder::of_user()?;
-    let prompt = terminal_password::prompt();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let log = tracing_subscriber::fmt().with_env_filter(filter).finish();
+    log.with(filter_fn(is_loggable)).init();
+    dispatch(options, Folder::of_user()?, terminal_password::prompt())
+}
+
+/// Whether this comes from none of the [`SECRETIVE`], whatever `RUST_LOG` says.
+fn is_loggable(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    !SECRETIVE.iter().any(|part| target.starts_with(part))
+}
+
+/// Does what the `options` say as the viewer with this `folder`, whose `prompt` is there on a terminal.
+fn dispatch(options: &Options, folder: Folder, prompt: Option<Prompt<'_>>) -> eyre::Result<()> {
     if options.set_password {
         println!("{}", terminal_password::set(&folder, prompt)?);
         return Ok(());
@@ -358,6 +382,30 @@ fn run(options: &Options) -> eyre::Result<()> {
 }
 
 impl Options {
+    /// Reads the arguments of the command line.
+    ///
+    /// # Errors
+    ///
+    /// Fails when they make no sense, also where one of them would do its own thing and leave out the rest.
+    fn read<T: Into<OsString> + Clone>(
+        arguments: impl IntoIterator<Item = T>,
+    ) -> Result<Self, clap::Error> {
+        let mut command = Self::command();
+        let matches = command.try_get_matches_from_mut(arguments)?;
+        let options = Self::from_arg_matches(&matches)?;
+        // One in the environment is there for the window.
+        let has_address = matches.value_source("address") == Some(ValueSource::CommandLine);
+        let does_one_thing = options.print_key || options.set_password || options.remove_password;
+        if does_one_thing && (has_address || options.command.is_some()) {
+            return Err(command.error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--print-key, --set-password and --remove-password are about this viewer, and take no \
+                 address and no command",
+            ));
+        }
+        Ok(options)
+    }
+
     /// Reads the settings, now that the key of this viewer is open.
     fn config(&self, unlocked: Unlocked) -> eyre::Result<Config> {
         Config::read(self.config.clone(), unlocked, self.settings())
@@ -568,6 +616,8 @@ mod tests {
     use color_eyre::eyre::OptionExt as _;
     use googletest::prelude::*;
     use indoc::indoc;
+    use jetkvm_desktop_client::pairing::KeyPair;
+    use zeroize::Zeroizing;
 
     /// The settings file can be named before a subcommand as well as after it.
     #[gtest]
@@ -578,7 +628,7 @@ mod tests {
             &["-c", "file.toml", "machine", "terminal", "office"],
             &["machine", "terminal", "office", "-c", "file.toml"],
         ] {
-            let options = Options::try_parse_from([&["jetkvm-desktop"], arguments].concat())?;
+            let options = Options::read([&["jetkvm-desktop"], arguments].concat())?;
             expect_that!(options.config, some(eq("file.toml")), "{arguments:?}");
         }
         Ok(())
@@ -614,7 +664,7 @@ mod tests {
                 ([command, strongest].concat(), Cipher::Aes256Gcm),
             ] {
                 let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
-                let options = Options::try_parse_from(options)?;
+                let options = Options::read(options)?;
                 let data = Unlocked::for_test(folder.path());
                 let config = Config::read(Some(path.clone()), data, options.settings())?;
                 let target = match &options.command {
@@ -651,7 +701,7 @@ mod tests {
             (file, &["--no-audio", "calls"], false, false, true),
         ] {
             std::fs::write(&path, text)?;
-            let options = Options::try_parse_from([&["jetkvm-desktop"], args].concat())?;
+            let options = Options::read([&["jetkvm-desktop"], args].concat())?;
             let config = Config::read(
                 Some(path.clone()),
                 Unlocked::for_test(folder.path()),
@@ -681,7 +731,7 @@ mod tests {
             ("share-clipboard-passwords = true", true, false),
         ] {
             std::fs::write(&path, text)?;
-            let options = Options::try_parse_from(["jetkvm-desktop"])?;
+            let options = Options::read(["jetkvm-desktop"])?;
             let data = Unlocked::for_test(folder.path());
             let mut config = Config::read(Some(path.clone()), data, options.settings())?;
             config.found_locally = found_locally;
@@ -693,6 +743,105 @@ mod tests {
                 "{text} {found_locally}"
             );
         }
+        Ok(())
+    }
+
+    /// An option that does one thing and ends goes with no other one, no command and no address, but an address
+    /// in the environment is no reason to refuse it.
+    #[gtest]
+    fn no_option_swallows_another() {
+        let one_thing = ["--print-key", "--set-password", "--remove-password"];
+        let reset = ["machine", "reset", "--yes", "office"];
+        for (index, option) in one_thing.into_iter().enumerate() {
+            let next = [one_thing[(index + 1) % one_thing.len()]];
+            for others in [&next[..], &reset, &["office"]] {
+                let refused = Options::read([&["jetkvm-desktop", option], others].concat());
+                let kind = refused.err().map(|err| err.kind());
+                let conflict = clap::error::ErrorKind::ArgumentConflict;
+                expect_that!(kind, some(eq(conflict)), "{option} {others:?}");
+            }
+            expect_that!(Options::read(["jetkvm-desktop", option]), ok(anything()));
+        }
+        // Each test runs in a process of its own.
+        #[expect(unsafe_code, reason = "no other thread reads the environment")]
+        unsafe {
+            std::env::set_var("JETKVM_ADDRESS", "office");
+        }
+        for option in one_thing {
+            let options = Options::read(["jetkvm-desktop", option]);
+            expect_that!(
+                options.map(|options| options.address),
+                ok(some(eq("office")))
+            );
+        }
+    }
+
+    /// With a password of this viewer, a command reads no settings and so knows no computer before the key is
+    /// open, also with `--yes`, which answers for the power alone.
+    #[gtest]
+    fn a_command_does_nothing_before_the_key_is_open() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let folder = Folder::for_test(data.path());
+        folder.save_key(None, &KeyPair::generate(), Some("tulip"))?;
+        let settings = data.path().join("config.toml");
+        std::fs::write(&settings, "never = to be read")?;
+        let settings = settings.to_str().ok_or_eyre("no text")?;
+
+        let power = ["machine", "reset", "--yes", "office", "-c", settings];
+        let typed = |text: &'static str| {
+            move |question: &str| {
+                expect_that!(question, eq("Password of the viewer on this computer: "));
+                Ok(Zeroizing::new(text.to_owned()))
+            }
+        };
+        let (right, wrong) = (typed("tulip"), typed("rose"));
+        for (arguments, prompt, refusal) in [
+            (
+                &["--print-key"][..],
+                None,
+                "which this command asks for on a terminal",
+            ),
+            (&power, None, "which this command asks for on a terminal"),
+            (
+                &power,
+                Some(&wrong as Prompt<'_>),
+                "the password did not open the key",
+            ),
+            (&power, Some(&right as Prompt<'_>), "config.toml"),
+        ] {
+            let options = Options::read([&["jetkvm-desktop"], arguments].concat())?;
+            let done = dispatch(&options, folder.clone(), prompt);
+            expect_that!(
+                done.map_err(|err| format!("{err:#}")),
+                err(contains_substring(refusal)),
+                "{arguments:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// What the crates below log of the keys never reaches the log, however much `RUST_LOG` asks for, and
+    /// neither does what comes through the `log` crate, as from egui.
+    #[gtest]
+    fn no_key_is_logged() -> eyre::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let filter = "trace,egui_winit=trace,egui_winit[{message}]=trace";
+        let log = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(filter))
+            .with_writer(Arc::new(file.reopen()?))
+            .finish();
+        let logging = log.with(filter_fn(is_loggable)).set_default();
+        for part in SECRETIVE {
+            log::trace!(target: part, "tulip");
+            log::warn!(target: part, "tulip");
+        }
+        tracing::debug!(target: "winit::platform_impl::macos::app_state", "tulip");
+        log::trace!(target: "egui", "rose");
+        tracing::trace!(target: "winit::window", "rose");
+        drop(logging);
+        let text = std::fs::read_to_string(file.path())?;
+        expect_that!(text, not(contains_substring("tulip")));
+        expect_that!(text.matches("rose").count(), eq(2));
         Ok(())
     }
 }

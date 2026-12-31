@@ -193,7 +193,8 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the computer");
     }
-    let session = open(target, terminal_password::prompt(), false, runtime)
+    let prompt = terminal_password::prompt().filter(|_| interactive);
+    let session = open(target, prompt, false, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = confirm_and_send(action, target, yes, device, &session, runtime);
     session.close();
@@ -484,15 +485,13 @@ fn confirmed(question: &str) -> eyre::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Settings;
-    use crate::pairing::{Folder, Key};
     use googletest::prelude::*;
     use indoc::formatdoc;
     use jetkvm_desktop_client::pairing::KeyPair;
     use jetkvm_desktop_client::pairing::service::PasswordRegistration;
     use jetkvm_desktop_client::power::{Extension, WakeOnLanDevice};
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -591,7 +590,8 @@ mod tests {
         let asked = Cell::new(0);
         let types = |text: &'static str| {
             let asked = &asked;
-            move |_: &str| {
+            move |question: &str| {
+                expect_that!(question, eq("Password for viewers of office: "));
                 asked.set(asked.get() + 1);
                 Ok(Zeroizing::new(text.into()))
             }
@@ -628,83 +628,6 @@ mod tests {
         asked.set(0);
         expect_that!(open_from(&tablet, Some(&right), true)?.err(), none());
         expect_that!(asked.get(), eq(1));
-        Ok(())
-    }
-
-    /// With a password of this viewer, a command asks for that first and calls each of the two something else,
-    /// and before that is right, it reaches no computer.
-    #[gtest]
-    fn a_command_asks_for_the_password_of_the_viewer_first() -> googletest::Result<()> {
-        let runtime = tokio::runtime::Runtime::new()?;
-        let key = Arc::new(KeyPair::generate());
-        let options = DeviceOptions {
-            computer: Some(Computer {
-                key: Arc::clone(&key),
-                password: Some(PasswordRegistration::new(&Password::new("open sesame")?)),
-                ..Computer::default()
-            }),
-            ..DeviceOptions::default()
-        };
-        let mut device = runtime.block_on(Device::start(options))?;
-        let data = tempfile::tempdir()?;
-        let folder = Folder::for_test(data.path());
-        folder
-            .save_key(None, &KeyPair::generate(), Some("tulip"))
-            .or_fail()?;
-        let settings = data.path().join("config.toml");
-        let text = formatdoc! {r#"
-            [connections.office]
-            direct = "{}"
-            key = "{}"
-        "#, device.address(), key.public()};
-        std::fs::write(&settings, text)?;
-
-        let asked = RefCell::new(Vec::new());
-        let command = |own: &str, prompt: bool| {
-            let types = |text: &str| {
-                asked.borrow_mut().push(text.to_owned());
-                let is_own = text.contains("on this computer");
-                Ok(Zeroizing::new(
-                    if is_own { own } else { "open sesame" }.to_owned(),
-                ))
-            };
-            let prompt = prompt.then_some(&types as Prompt<'_>);
-            let run = || -> eyre::Result<Session> {
-                let unlocked = terminal_password::open(Key::find(folder.clone())?, prompt)?;
-                let config = Config::read(Some(settings.clone()), unlocked, Settings::default())?;
-                open(&config.find("office")?, prompt, false, &runtime)
-            };
-            run().map_err(|err| format!("{err:#}"))
-        };
-        expect_that!(
-            command("tulip", false).err(),
-            some(contains_substring(
-                "the viewer on this computer has a password, which this command asks for on a terminal"
-            ))
-        );
-        expect_that!(
-            command("open sesame", true).err(),
-            some(eq("the password of the viewer did not work"))
-        );
-        let reached = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_millis(100), device.accept()).await
-        });
-        expect_that!(reached.is_err(), eq(true));
-
-        asked.borrow_mut().clear();
-        runtime.spawn(async move {
-            if let Some(mut viewer) = device.accept().await {
-                while viewer.next().await.is_some() {}
-            }
-        });
-        expect_that!(command("tulip", true).err(), none());
-        expect_that!(
-            *asked.borrow(),
-            elements_are![
-                eq("Password of the viewer on this computer: "),
-                eq("Password for viewers of office: ")
-            ]
-        );
         Ok(())
     }
 

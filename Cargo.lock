@@ -3104,6 +3104,7 @@ dependencies = [
  "jetkvm-desktop-offscreen",
  "jetkvm-desktop-video",
  "libc",
+ "log",
  "muda",
  "nanoaudio-g722",
  "nusb",

@@ -41,10 +41,19 @@ fails, the earlier file stays.
   in it is the one line of ADR 38.
   The crate `age` reads and writes it, and slows down guessing with scrypt, at a cost of 2^18 on every machine.
   Left to itself, it would measure the machine, and a busy moment would give a weaker file.
-  A file that does not open stays as it is, and the viewer stays locked: the password is wrong, or the file is damaged.
+  The viewer opens no file of a higher cost, as the memory for it doubles with each step, and says so.
+  A file that does not open stays as it is, and the viewer stays locked: the password is wrong, or the file is damaged,
+  which age cannot always tell apart.
+- **A key file that is there and cannot be used keeps the viewer from starting,** also for a JetKVM, whether it is
+  damaged, open to other users or a link to nothing.
+  Nobody can tell whether such a file had a password, and a broken file must not take it away.
+  Where there is none and it cannot be made, the viewer starts and reaches a JetKVM.
+- **A `key` that is a link gets no password,** as the file that it leads to would stay as it is.
 - **A viewer from before this cannot read that file** and does not replace it.
   It still connects to a JetKVM, which needs no key.
-- **The password itself is stored nowhere,** and forgotten as soon as the key is open.
+- **The viewer never saves the password,** and drops the one that opened the key at once.
+  A text that was copied for the question stays local
+  ([ADR 49](0049-one-clipboard-in-which-the-last-copy-counts.md)).
 - **A forgotten password is lost.**
   To start over, the user removes the viewer from every computer that knows it, from the settings and from the paired
   ones, deletes the file `key`, and pairs or declares the new key.

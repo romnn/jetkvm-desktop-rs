@@ -274,13 +274,12 @@ impl Unlocking {
     /// Asks once more, unless no password can open the key.
     pub fn refuse(&mut self, why: &StaysLocked) {
         self.password.checked();
+        let reason = sentence(&why.to_string());
         self.gate = match why {
-            StaysLocked::WrongPassword => Gate::Open {
-                reason: Some("wrong password".into()),
+            StaysLocked::NotOpened => Gate::Open {
+                reason: Some(reason),
             },
-            StaysLocked::Broken(reason) => Gate::Shut {
-                reason: sentence(reason),
-            },
+            StaysLocked::TooMuchMemory | StaysLocked::Damaged(_) => Gate::Shut { reason },
         };
     }
 }
@@ -386,7 +385,7 @@ mod tests {
     }
 
     /// The question for the password of this viewer is there until the key is open: it takes another one
-    /// after a wrong one, and none while it checks one or once nobody can open the key.
+    /// after one that did not open it, and none while it checks one or once nobody can open the key.
     #[gtest]
     fn the_viewer_asks_until_its_key_is_open() {
         let pages = Pages::new();
@@ -407,10 +406,10 @@ mod tests {
         expect_that!(enter(&mut question, "tulip"), some(eq("tulip")));
         expect_that!(enter(&mut question, "rose"), none());
 
-        question.refuse(&StaysLocked::WrongPassword);
+        question.refuse(&StaysLocked::NotOpened);
         expect_that!(enter(&mut question, "rose"), some(eq("rose")));
 
-        question.refuse(&StaysLocked::Broken("it is damaged".into()));
+        question.refuse(&StaysLocked::TooMuchMemory);
         expect_that!(enter(&mut question, "tulip"), none());
     }
 }

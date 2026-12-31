@@ -141,22 +141,31 @@ Write the address of the computer as `direct` instead.
 Somebody set [a password for the viewer]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}) on this computer.
 It is not the one that another computer asks for.
 
-- **"Wrong password":** type it once more.
-  A damaged key file can look the same.
+- **"The password did not open the key":** type it once more.
+  If it is certainly right, the key file is damaged, and only a backup of it helps.
   Nobody can recover a password that you forgot, but you can [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
-- **"The viewer on this computer has a password, which this command asks for on a terminal":** a script cannot run this command while there is one.
+- **"This key asks for more memory than the viewer allows":** another program encrypted the file, or a newer version of the viewer.
+  Do not delete it, as it is not damaged.
+  Use the newer version, or decrypt the file with [age](https://age-encryption.org) and set the password with `jetkvm-desktop --set-password`.
+- **"The viewer on this computer has a password, which this command asks for on a terminal":** the command cannot run unattended while there is one.
 
 ### "The key of this viewer in … does not work"
 
-The viewer does not start with such a file, and never replaces it.
+The viewer does not start with such a file, not even for a JetKVM, and never replaces it.
 
 - **"Other users can get at it":** as the message says, `chmod 600` ends that.
   Whoever read the key meanwhile can act as this viewer, so consider a new one.
+- **"It is a link to a file that is not there":** put that file back, or delete the link for a new key.
 - **"It is damaged" or "not a private key":** put the file back from a backup.
-  Without one, delete it, and the viewer makes a new key at its next start.
-  Then [remove the old one]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) from the other computers, and pair again.
+  Without one, [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}) as with a forgotten password.
 - **Another reason,** such as that there was no key yet and the disk is full, comes from the system.
-  The viewer then starts all the same, and connects only to a JetKVM.
+  Where no key could be made, the viewer starts all the same, and connects only to a JetKVM.
+
+### "… is a link, and a password would change nothing where it leads"
+
+`--set-password` and `--remove-password` change only a file that is itself in [the viewer's folder]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}).
+Otherwise the key would stay unencrypted at the other place.
+Move the file there in place of the link, and run the command again.
 
 ### "Enter the password of office"
 
