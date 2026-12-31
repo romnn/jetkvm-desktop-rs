@@ -202,14 +202,14 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     };
     scene.copy(&formatted)?;
     // The answer has a short text, and says that there is more to it.
-    let held = viewer.wait_for_clipboard(|held| {
+    let count = viewer.wait_for_clipboard(|held| {
         held.text == formatted.text && !held.truncated && held.formatted
     })?;
-    viewer.fetch(&held, &formatted)?;
+    viewer.fetch(count, &formatted)?;
     let long = Copy::long("on the desktop");
     scene.copy(&long)?;
-    let held = viewer.wait_for_clipboard(|held| held.truncated)?;
-    let count = viewer.fetch(&held, &long)?;
+    let count = viewer.wait_for_clipboard(|held| held.truncated)?;
+    viewer.fetch(count, &long)?;
     let long = Copy::long("in the viewer");
     viewer.send(count, &long)?;
     scene.wait_for_copy(&long)?;
@@ -799,23 +799,25 @@ impl Viewer {
         self.runtime.block_on(limited).unwrap_or_else(late)
     }
 
-    /// Waits until the viewer reads what `is_there` takes from the desktop's clipboard.
+    /// Waits until the viewer reads what `is_there` takes from the desktop's clipboard, and returns
+    /// its count, which an answer lacks while the clipboard changes.
     ///
     /// Its change can come after the scene has it.
     fn wait_for_clipboard(
         &self,
         is_there: impl Fn(&ClipboardContent) -> bool,
-    ) -> Result<ClipboardContent, Verdict> {
+    ) -> Result<u64, Verdict> {
         let deadline = Instant::now() + LIMIT;
         loop {
             let held = self.call("reading the clipboard", guest::clipboard_get(&self.session))?;
-            match held.status {
-                ClipboardStatus::Ok if is_there(&held) => return Ok(held),
+            let count = held.count.filter(|_| is_there(&held));
+            match (held.status, count) {
+                (ClipboardStatus::Ok, Some(count)) => return Ok(count),
                 // What was there before, while the new copy is on its way.
-                ClipboardStatus::Ok | ClipboardStatus::Empty if Instant::now() < deadline => {
+                (ClipboardStatus::Ok | ClipboardStatus::Empty, _) if Instant::now() < deadline => {
                     std::thread::sleep(PAUSE);
                 }
-                ClipboardStatus::Ok | ClipboardStatus::Empty => {
+                (ClipboardStatus::Ok | ClipboardStatus::Empty, _) => {
                     return Err(Expired(format!("the viewer still reads {held:?}")));
                 }
                 _ => return Err(Failed(format!("the viewer reads {held:?}"))),
@@ -823,12 +825,9 @@ impl Viewer {
         }
     }
 
-    /// Fetches what the desktop's clipboard `held`, which has to be `copy`, and returns its count.
-    fn fetch(&self, held: &ClipboardContent, copy: &Copy) -> Result<u64, Verdict> {
+    /// Fetches what the desktop's clipboard has at this `count`, which has to be `copy`.
+    fn fetch(&self, count: u64, copy: &Copy) -> Result<(), Verdict> {
         let what = "fetching the clipboard";
-        let Some(count) = held.count else {
-            return Err(Failed(format!("the clipboard has no count: {held:?}")));
-        };
         self.wait_for(what, async {
             let read = download::read_copy(&self.session, Copied::Text, count).await;
             let read = read.map_err(|err| not_copied(what, &err))?;
@@ -836,8 +835,7 @@ impl Viewer {
                 return Err(Failed(format!("{what} brings another text or formatting")));
             }
             Ok(())
-        })?;
-        Ok(count)
+        })
     }
 
     /// Sends `copy` to the desktop, whose clipboard is at this `count`.

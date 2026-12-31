@@ -142,8 +142,8 @@ def write_settings(guest, text):
 def last_number(folder):
     """What the scene showed last."""
     lines = (folder / "scene.log").read_text().splitlines()
-    reports = [json.loads(line) for line in lines if line.startswith("{")]
-    return [report["shown"]["number"] for report in reports if "shown" in report][-1]
+    shown = [line for line in lines if line.startswith('{"shown"')]
+    return json.loads(shown[-1])["shown"]["number"]
 
 
 def main():

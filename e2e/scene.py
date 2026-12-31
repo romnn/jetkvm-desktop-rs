@@ -193,7 +193,9 @@ class Scene(Gtk.ApplicationWindow):
                         for kind, content in [("text/html", html), ("text/plain;charset=utf-8", text)]
                         if content is not None
                     ]
-                    self.get_clipboard().set_content(Gdk.ContentProvider.new_union(offers))
+                    if not self.get_clipboard().set_content(Gdk.ContentProvider.new_union(offers)):
+                        print("the desktop takes no clipboard from the scene", flush=True)
+                        self.get_application().quit()
             self.read(requests)
 
 
