@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use jetkvm_desktop_client::audio::EncodedAudio;
+use jetkvm_desktop_client::download::{self, Copied};
 use jetkvm_desktop_client::guest::{
     self, ClipboardStatus, FileDropError, FileOutcome, Terminal, TerminalOutput,
 };
@@ -32,12 +33,13 @@ use jetkvm_desktop_client::session::{
     Acquaintance, Audio, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
     KEYFRAME_RETRY, Session, SessionEvent, SessionOptions, VideoCodec, VideoCodecs,
 };
+use jetkvm_desktop_clipboard::CopiedText;
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{
     AccessUnit, Codec, Decoder, FrameSize, Scaling, VideoContext, VideoRenderer, Viewport,
 };
 use opus_rs::OpusDecoder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
 /// Where the scene listens.
@@ -60,6 +62,8 @@ const SPOKEN: f32 = 1_500.0;
 /// The rate of the sound both ways, and how many samples tell a pitch, which is a tenth of a second.
 const SAMPLE_RATE: u16 = 48_000;
 const PIECE: usize = 4_800;
+/// The longest text that the answer to a look at the clipboard has, in bytes.
+const SHORT: usize = 64 << 10;
 /// Where OS Services saves files for the user at the screen.
 const DOWNLOADS: &str = "/home/test/Downloads";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -180,7 +184,7 @@ fn use_input(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     Ok(())
 }
 
-/// Copies a text each way, sends a file and asks a shell.
+/// Copies a short text and a long one with formatting each way, sends a file and asks a shell.
 ///
 /// The texts and the file are of this session alone, so nothing that an earlier one left passes for
 /// them.
@@ -192,7 +196,7 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     // that got no key or click since.
     let desktop_text = format!("copied on the desktop for {own}");
     let viewer_text = format!("copied in the viewer for {own}");
-    scene.copy(&desktop_text)?;
+    scene.copy(&Copy::plain(&desktop_text))?;
     let deadline = Instant::now() + LIMIT;
     loop {
         let held = viewer.call("reading the clipboard", guest::clipboard_get(session))?;
@@ -208,6 +212,12 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
             _ => return Err(Failed(format!("the viewer reads {held:?}"))),
         }
     }
+    let formatted = Copy {
+        text: format!("formatted on the desktop for {own}"),
+        html: Some(format!("<i>formatted for {own}</i>")),
+    };
+    fetch_whole(scene, viewer, &formatted)?;
+    fetch_whole(scene, viewer, &Copy::long("on the desktop"))?;
     let status = viewer.call(
         "setting the clipboard",
         guest::clipboard_set(session, &viewer_text),
@@ -215,7 +225,8 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
     if status != ClipboardStatus::Ok {
         return Err(Failed(format!("the clipboard takes no text: {status:?}")));
     }
-    scene.wait_for_copy(&viewer_text)?;
+    scene.wait_for_copy(&Copy::plain(&viewer_text))?;
+    send_long_text(scene, viewer)?;
 
     // It takes many messages, and one that comes twice or late shows.
     let lines = (0..100_000).map(|line| format!("line {line} of {own}"));
@@ -417,6 +428,58 @@ fn is_tone(samples: &[f32], pitch: f32) -> bool {
     power / count > 1e-4 && at_pitch > 0.8 * power
 }
 
+/// Makes a `copy` on the desktop that does not fit the usual answer, and fetches it whole.
+fn fetch_whole(scene: &mut Scene, viewer: &Viewer, copy: &Copy) -> Result<(), Verdict> {
+    let session = &viewer.session;
+    scene.copy(copy)?;
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        // Its change can come after the scene has it.
+        let held = viewer.call("reading the clipboard", guest::clipboard_get(session))?;
+        // Only a short one is in the answer too.
+        let is_there = if copy.text.len() <= SHORT {
+            held.formatted && !held.truncated && held.text == copy.text
+        } else {
+            held.truncated
+        };
+        let Some(count) = held.count.filter(|_| is_there) else {
+            if Instant::now() < deadline {
+                std::thread::sleep(PAUSE);
+                continue;
+            }
+            return Err(Expired(format!("the viewer still reads {held:?}")));
+        };
+        let read = download::read_copy(session, Copied::Text, count);
+        let read = viewer.runtime.block_on(read);
+        let read = read.map_err(|err| Failed(format!("reading a long text: {err}")))?;
+        if read == copy.bytes() {
+            return Ok(());
+        }
+        return Err(Failed(
+            "the long text or its formatting is another one".into(),
+        ));
+    }
+}
+
+/// Sends a long text with its formatting to the desktop.
+fn send_long_text(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
+    let session = &viewer.session;
+    let copy = Copy::long("in the viewer");
+    let held = viewer.call("reading the clipboard", guest::clipboard_get(session))?;
+    let Some(count) = held.count else {
+        return Err(Failed(format!("the clipboard has no count: {held:?}")));
+    };
+    let bytes = copy.bytes();
+    let write = download::write_copy(session, Copied::Text, count, &bytes);
+    let written = viewer.runtime.block_on(write);
+    if !matches!(written, Ok(Some(_))) {
+        return Err(Failed(format!(
+            "the clipboard takes no long text: {written:?}"
+        )));
+    }
+    scene.wait_for_copy(&copy)
+}
+
 /// What the scene reports, as `e2e/scene.py` describes it.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -425,7 +488,38 @@ enum Report {
     Shown { number: u8, paused: f64 },
     Key { name: String, pressed: bool },
     Button { pressed: bool, x: u32, y: u32 },
-    Copied(String),
+    Copied(Copy),
+}
+
+/// A text on the clipboard, and its formatting if it has one.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Copy {
+    text: String,
+    html: Option<String>,
+}
+
+impl Copy {
+    fn plain(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            html: None,
+        }
+    }
+
+    /// Returns one that needs many messages, and is of this session alone.
+    fn long(place: &str) -> Self {
+        let own = std::process::id();
+        Self {
+            text: format!("a line {place} for {own}\n").repeat(20_000),
+            html: Some(format!("<b>formatted {place} for {own}</b>")),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let Self { text, html } = self;
+        let (text, html) = (text.clone(), html.clone());
+        CopiedText { text, html }.into_bytes()
+    }
 }
 
 /// Where the scene's window is and what it gets.
@@ -528,23 +622,26 @@ impl Scene {
         Ok(())
     }
 
-    /// Has the scene put `text` on the desktop's clipboard.
-    fn copy(&mut self, text: &str) -> Result<(), Verdict> {
+    /// Has the scene put `copy` on the desktop's clipboard.
+    fn copy(&mut self, copy: &Copy) -> Result<(), Verdict> {
         writeln!(
             self.reports.get_mut(),
             "{}",
-            serde_json::json!({ "copy": text })
+            serde_json::json!({ "copy": copy })
         )?;
-        self.wait_for_copy(text)
+        self.wait_for_copy(copy)
     }
 
-    /// Waits until the desktop's clipboard has `text`.
-    fn wait_for_copy(&mut self, text: &str) -> Result<(), Verdict> {
+    /// Waits until the desktop's clipboard has `copy`.
+    fn wait_for_copy(&mut self, copy: &Copy) -> Result<(), Verdict> {
         loop {
             match self.next()? {
-                Some(Report::Copied(copied)) if copied == text => return Ok(()),
+                Some(Report::Copied(copied)) if copied == *copy => return Ok(()),
                 Some(_) => {}
-                None => return Err(Expired(format!("the scene did not see {text:?} copied"))),
+                None => {
+                    let start = copy.text.lines().next();
+                    return Err(Expired(format!("the scene did not see {start:?} copied")));
+                }
             }
         }
     }
@@ -683,9 +780,9 @@ impl Viewer {
                 video
                     .guest_input
                     .is_some_and(|input| input.keyboard && input.mouse)
-                    && video
-                        .guest_clipboard
-                        .is_some_and(|clipboard| clipboard.read && clipboard.write)
+                    && video.guest_clipboard.is_some_and(|clipboard| {
+                        clipboard.read && clipboard.write && clipboard.long_text
+                    })
                     && video.guest_file.is_some_and(|file| file.receive)
                     && video.offers_terminal()
             });
