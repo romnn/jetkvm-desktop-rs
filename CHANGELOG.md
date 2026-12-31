@@ -12,6 +12,7 @@
 - **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM. ([#334](https://github.com/romnn/jetkvm-desktop-rs/pull/334))
 - **Paste a picture from one computer on the next one** when you switch computers in the viewer. Pasting there brought what that computer had copied before. ([#350](https://github.com/romnn/jetkvm-desktop-rs/pull/350))
 - **A picture that could not come over when you left the viewer,** as while files were copied, comes the next time you leave it. ([#350](https://github.com/romnn/jetkvm-desktop-rs/pull/350))
+- **With a keyboard layout that has other letters, such as Cyrillic or Greek,** Ctrl+V waits for the text or picture that you just copied, as it does with Latin letters. ([#353](https://github.com/romnn/jetkvm-desktop-rs/pull/353))
 
 ## v1.1.0
 

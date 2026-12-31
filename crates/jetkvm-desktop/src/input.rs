@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey, Modifiers, MouseButtons};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 
 use crate::keymap::{self, Usage};
 use crate::shortcut::{self, MODIFIERS, Shortcut};
@@ -48,7 +47,13 @@ impl PasteKey {
             (KeyCode::Insert, _) | (KeyCode::Numpad0, Key::Named(NamedKey::Insert)) => {
                 Some(Self::Insert)
             }
-            (_, Key::Character(_)) if shortcut::meant(code, typed) == KeyCode::KeyV => {
+            (_, Key::Character("v" | "V")) => Some(Self::V),
+            // With an alphabet that has no V, programs go by the place of the key.
+            // The Latin ones, which end before Greek, can have their V elsewhere.
+            (KeyCode::KeyV, Key::Character(typed))
+                if typed
+                    .starts_with(|letter: char| letter >= '\u{370}' && letter.is_alphabetic()) =>
+            {
                 Some(Self::V)
             }
             _ => None,
@@ -87,7 +92,7 @@ impl Stroke {
         Some(Self {
             code,
             key,
-            meant: code.map(|code| shortcut::meant(code, &event.key_without_modifiers())),
+            meant: code.map(|code| shortcut::meant(code, event)),
             paste: code.and_then(|code| PasteKey::of(code, &event.logical_key)),
             state: event.state,
             source: Source::Window(counting),
@@ -1519,7 +1524,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Extra modifiers, another Latin letter at the V position and a keypad digit grant no permission.
+    /// Extra modifiers, what a Latin layout has at the V position and a keypad digit grant no permission.
     #[gtest]
     fn the_shortcuts_that_paste_are_known() {
         use ElementState::Pressed;
@@ -1542,7 +1547,12 @@ pub(crate) mod tests {
             (ShiftLeft, Numpad0, insert, Some(ShiftInsert)),
             (ControlLeft, Period, text("v"), Some(control)),
             (ControlLeft, KeyV, text("м"), Some(control)),
+            (ControlLeft, KeyV, text("ω"), Some(control)),
+            // Dvorak, Bépo and Bone.
             (ControlLeft, KeyV, text("k"), None),
+            (ControlLeft, KeyV, text("."), None),
+            (ControlLeft, KeyV, text("ä"), None),
+            (ControlLeft, KeyV, text(""), None),
             (ShiftRight, Numpad0, text("0"), None),
             (ShiftLeft, KeyV, text("V"), None),
             (ControlLeft, KeyC, text("c"), None),
