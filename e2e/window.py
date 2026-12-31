@@ -310,6 +310,12 @@ def copy_and_paste(laptop, computer):
     laptop.press("ctrl+v")
     computer.expect_pasted(text)
 
+    # A clipboard manager gives the focus back and pastes in the same moment.
+    laptop.focus(laptop.beside)
+    text = beside.copy(plain("pasted by a clipboard manager"))
+    laptop.xdotool("windowraise", laptop.viewer, "windowfocus", laptop.viewer, "key", "ctrl+v")
+    computer.expect_pasted(text)
+
     # A second copy wins while a long one is on its way.
     sent = laptop.sent()
     long = beside.copy(plain("a long text\n" * 300_000))
@@ -369,10 +375,7 @@ def a_key_arrives(laptop, computer):
 
 
 def go_to_viewer(laptop, computer, *copies):
-    """Gives the viewer the focus, and waits until it shows what the computer shows since then.
-
-    The viewer draws that only after it learned of the focus, and takes no key for the computer before.
-    """
+    """Gives the viewer the focus, and waits until it shows what the computer shows since then."""
     laptop.focus(laptop.viewer)
     # Every cell changes.
     number = 0xFF ^ computer.number

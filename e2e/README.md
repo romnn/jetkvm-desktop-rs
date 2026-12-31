@@ -34,7 +34,7 @@ The viewer is on a computer of its own in the same machine, with a network and a
 it has a clipboard of its own too.
 Another scene stands beside it for the program in which people copy.
 It checks that the window shows the picture and takes the mouse and the keys, and that Ctrl+V pastes what was copied
-last here, also right after the copy and while a long text is still on its way.
+last here, also right after the copy, together with the focus, and while a long text is still on its way.
 It checks that a text and a picture from the computer are here once the viewer loses the focus, and that no copy
 goes back to where it came from.
 The viewer and the computer each have a password, which the window has to ask for, also after a wrong one.
@@ -153,5 +153,3 @@ The TV generates a fresh key and certificate each time and announces itself thro
    button that bounces.
    Only a modifier shows that the release of a key arrives.
 1. Take texts and files that no session before used, so that what one left passes for nothing.
-1. Give the window of the viewer the focus, and wait until it shows a new number before you press a key.
-   A key that comes sooner than the viewer learns of the focus is lost.
