@@ -459,6 +459,19 @@ pub enum ConnectError {
     /// [`Acquaintance::take_over`] takes it.
     #[error("{} is connected", .0.name())]
     Occupied(Occupied),
+    /// The computer has a password, and the viewer named none in [`Acquaintance::password`].
+    #[error("the computer asks for a password")]
+    ComputerPasswordRequired,
+    /// The computer has another password than [`Acquaintance::password`], which is gone by then.
+    #[error("the password of the computer did not work")]
+    WrongComputerPassword,
+    /// The computer does not look at the password before this `wait` is over, as this viewer has sent too many
+    /// wrong ones.
+    #[error("this viewer tried the password too often, and can try again in {} s", .wait.as_secs())]
+    PasswordTooEarly {
+        /// How long it is from now on.
+        wait: Duration,
+    },
     /// OS Services 1.0.0 cannot be asked for a free place only, so it is left alone.
     #[error("OS Services 1.0.0 cannot be asked for a free place only")]
     CannotAskIfFree,
@@ -598,40 +611,42 @@ impl std::fmt::Debug for Command {
     }
 }
 
-/// The deadline of the setup step underway; each finished step gives the next a fresh one.
+/// The deadline of the setup.
+///
+/// A JetKVM has the whole time for each step, and a computer once for all of them up to its answer.
+#[derive(Clone, Copy)]
 struct Setup {
     deadline: Instant,
 }
 
 impl Setup {
-    fn start() -> Self {
+    fn since(start: Instant) -> Self {
         Self {
-            deadline: Instant::now() + SETUP_STEP_TIMEOUT,
+            deadline: start + SETUP_STEP_TIMEOUT,
         }
     }
 
+    /// Gives the next step the whole time.
     fn advance(&mut self) {
-        self.deadline = Instant::now() + SETUP_STEP_TIMEOUT;
+        *self = Self::since(Instant::now());
     }
 
-    /// Runs one step of the setup within its deadline.
+    /// Runs one step of the setup within the deadline, which stays as it is.
     async fn step<T>(
-        &mut self,
+        &self,
         step: impl Future<Output = Result<T, ConnectError>>,
     ) -> Result<T, ConnectError> {
-        let output = tokio::time::timeout_at(self.deadline.into(), step)
+        tokio::time::timeout_at(self.deadline.into(), step)
             .await
-            .map_err(|_| ConnectError::Timeout)??;
-        self.advance();
-        Ok(output)
+            .map_err(|_| ConnectError::Timeout)?
     }
 }
 
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
-    /// Each step of the setup, from finding the device to the HID handshake, must
-    /// finish within 10 seconds of the previous one.
+    /// Each step of the setup, from finding the device to the HID handshake, must finish within 10 seconds of
+    /// the previous one, and a computer has to answer the offer within 10 seconds of the connection.
     /// The steps after the answer run in the session's task, which ends with
     /// [`CloseReason::Disconnected`] when one stalls.
     ///
@@ -643,7 +658,7 @@ impl Session {
     ///
     /// What the attempt learns and uses up stays in the `options`, also after a failure: where any known
     /// computer would do, they expect the one that it was about from then on, they say where that has proved
-    /// its key, and the consent to replace somebody is gone.
+    /// its key, and the consent to replace somebody is gone, as is a password that did not work.
     ///
     /// # Errors
     ///
@@ -667,6 +682,9 @@ impl Session {
         };
         options.destination.expected = expected;
         options.acquaintance.proved_at = proved_at;
+        if matches!(joined, Err(ConnectError::WrongComputerPassword)) {
+            options.acquaintance.password = None;
+        }
         let Joined {
             socket,
             setup,
@@ -2018,10 +2036,10 @@ fn peer_connection(
     Ok(rtc)
 }
 
-/// Opens the signaling WebSocket at whichever of the `resolved` addresses answers, with the login's
-/// cookie for a device with a password.
+/// Opens the signaling WebSocket over the connection to the `device`, with the login's cookie for one with a
+/// password.
 async fn open_signaling(
-    resolved: Vec<SocketAddr>,
+    stream: TcpStream,
     device: &Endpoint,
     login: Option<&Login>,
 ) -> Result<WebSocket, ConnectError> {
@@ -2029,8 +2047,6 @@ async fn open_signaling(
     if let Some(login) = login {
         request.headers_mut().insert(COOKIE, login.cookie.clone());
     }
-    let stream = http::connect(resolved, SETUP_STEP_TIMEOUT).await;
-    let stream = stream.map_err(ConnectError::Connect)?;
     match tokio_tungstenite::client_async(request, stream).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) if response.status() == 401 => {
@@ -2101,7 +2117,7 @@ impl<'a> Candidates<'a> {
         let attempts = addresses.iter().zip(0..).map(|(address, turn)| {
             let attempt = async move {
                 tokio::time::sleep(HEAD_START * turn).await;
-                (address.clone(), open_at(address, login).await)
+                (address.clone(), open_at(address, *expected, login).await)
             };
             attempt.boxed()
         });
@@ -2178,6 +2194,7 @@ impl<'a> Candidates<'a> {
                     known.map(Some)
                 }
             };
+            let mut has_proved = false;
             let joined = match known {
                 Ok(known) => {
                     if let Some(known) = &known
@@ -2187,16 +2204,18 @@ impl<'a> Candidates<'a> {
                         // It was about somebody else.
                         self.failure = None;
                     }
-                    join(opened, known, options, &mut consent, audio.cloned()).await
+                    let audio = audio.cloned();
+                    join(opened, known, options, &mut consent, audio, &mut has_proved).await
                 }
                 Err(err) => Err(err),
             };
+            // The right computer is found, and another address of it could cost another try of the password.
+            if has_proved {
+                self.proved_at = Some(device.into());
+                return joined;
+            }
             match joined {
-                // Only the right computer signs an answer, and nothing else ends the search for it.
-                Ok(_) | Err(ConnectError::Occupied(_)) => {
-                    self.proved_at = Some(device.into());
-                    return joined;
-                }
+                Ok(joined) => return Ok(joined),
                 Err(err) => self.pass_over(address, err),
             }
         }
@@ -2230,12 +2249,15 @@ struct Joined {
 
 /// Makes an offer to a device that has introduced itself, a computer that is `known`, and applies the
 /// answer.
+///
+/// `has_proved` is set once a computer has proved its key.
 async fn join(
     opened: Opened,
     known: Option<Known<'_>>,
     options: &SessionOptions,
     consent: &mut Option<Occupied>,
     audio: Option<Audio>,
+    has_proved: &mut bool,
 ) -> Result<Joined, ConnectError> {
     let Opened {
         mut socket,
@@ -2270,15 +2292,18 @@ async fn join(
     };
     let sdp = sdp.to_sdp_string();
     if let Some(known) = known {
-        let answer = known.answer(&mut setup, &mut socket, &sdp, consent).await?;
-        rtc.sdp_api().accept_answer(pending, answer)?;
+        // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
+        let answer = Box::pin(known.answer(&setup, &mut socket, &sdp, consent, has_proved));
+        rtc.sdp_api().accept_answer(pending, answer.await?)?;
     } else {
         let offer = Message::text(signaling::encode_offer(&sdp));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
+        setup.advance();
         setup
             .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
     }
+    setup.advance();
     Ok(Joined {
         socket,
         setup,
@@ -2294,22 +2319,46 @@ async fn join(
     })
 }
 
-async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opened, ConnectError> {
+/// Opens signaling at a device, which introduces itself there.
+async fn open_at(
+    address: &DeviceAddress,
+    expected: Expected,
+    login: Option<&Login>,
+) -> Result<Opened, ConnectError> {
     let device = locate(address, SETUP_STEP_TIMEOUT).await?;
     // A login is only for the device that gave it, and another one may answer now.
     let login = login.filter(|login| login.device == device);
 
-    let mut setup = Setup::start();
+    let mut setup = Setup::since(Instant::now());
     let resolved = async { Ok(http::resolve(&device).await?) };
     let addresses = setup.step(resolved).await?;
+    setup.advance();
 
     // Signaling: the device speaks first.
+    let stream = async {
+        let stream = http::connect(addresses, SETUP_STEP_TIMEOUT).await;
+        stream.map_err(ConnectError::Connect)
+    };
+    let stream = setup.step(stream).await?;
+    // OS Services counts from here too.
+    let for_computer = Setup::since(Instant::now());
+    let is_computer = matches!(expected, Expected::Computer(_));
+    if is_computer {
+        setup = for_computer;
+    }
     // The WebSocket handshake's future is large and runs once, so it lives on the heap
     // instead of in every caller's future.
     let mut socket = setup
-        .step(Box::pin(open_signaling(addresses, &device, login)))
+        .step(Box::pin(open_signaling(stream, &device, login)))
         .await?;
+    if !is_computer {
+        setup.advance();
+    }
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
+    match kind {
+        Kind::JetKvm => setup.advance(),
+        Kind::Computer => setup = for_computer,
+    }
     Ok(Opened {
         address: address.clone(),
         device,
@@ -2411,7 +2460,7 @@ mod tests {
     use futures_util::future::join_all;
     use googletest::prelude::*;
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
-    use jetkvm_desktop_pairing::service::{Connection, Message as First};
+    use jetkvm_desktop_pairing::service::{Checked, Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
     use std::convert::Infallible;
@@ -2689,6 +2738,106 @@ mod tests {
         outcomes.into_iter().collect()
     }
 
+    /// A step that is done leaves the next one only the time that is left.
+    #[gtest]
+    #[tokio::test]
+    async fn the_steps_up_to_the_answer_share_their_time() -> googletest::Result<()> {
+        let setup = Setup {
+            deadline: Instant::now() + Duration::from_millis(50),
+        };
+        setup.step(async { Ok(()) }).await?;
+        let stalls = setup.step(std::future::pending::<Result<(), _>>());
+        let late = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, stalls).await?;
+        expect_that!(late, err(matches_pattern!(ConnectError::Timeout)));
+        Ok(())
+    }
+
+    /// Opens signaling at a device that takes its connection and sends this `introduction` only after a while.
+    ///
+    /// Returns the deadline of the step that follows, and when the device was ready to take the connection, was
+    /// asked for signaling, and was about to introduce itself.
+    #[cfg(target_os = "linux")]
+    async fn slow_steps(introduction: String) -> googletest::Result<(Instant, [Instant; 3])> {
+        const WHILE: Duration = Duration::from_millis(100);
+
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        // Linux lets one connection wait, and no other gets through until that is accepted.
+        let listener = socket.listen(0)?;
+        let address = listener.local_addr()?;
+        let _first = TcpStream::connect(address).await?;
+        let device = async {
+            tokio::time::sleep(WHILE).await;
+            let ready = Instant::now();
+            listener.accept().await?;
+            let (stream, _) = listener.accept().await?;
+            let mut socket = tokio_tungstenite::accept_async(stream).await?;
+            let asked = Instant::now();
+            tokio::time::sleep(WHILE).await;
+            let introduces = Instant::now();
+            socket.send(Message::text(introduction)).await?;
+            Ok(([ready, asked, introduces], socket))
+        };
+        let address = DeviceAddress::from(Endpoint::from(address));
+        let (opened, device): (_, googletest::Result<_>) =
+            tokio::join!(open_at(&address, Expected::Any, None), device);
+        let (times, _socket) = device?;
+        Ok((opened?.setup.deadline, times))
+    }
+
+    /// The time for a computer begins with the connection, as on its side, and a JetKVM has all of it for each
+    /// step.
+    #[cfg(target_os = "linux")]
+    #[gtest]
+    #[tokio::test]
+    async fn the_time_for_the_answer_begins_with_the_connection() -> googletest::Result<()> {
+        let key = Arc::new(KeyPair::generate());
+        let version = env!("CARGO_PKG_VERSION");
+        let computer = Connection::new(key, Name::new("office")?, version, None);
+        let (deadline, [ready, asked, _]) = slow_steps(computer.message().to_owned()).await?;
+        expect_that!(deadline, ge(ready + SETUP_STEP_TIMEOUT));
+        expect_that!(deadline, le(asked + SETUP_STEP_TIMEOUT));
+
+        let jetkvm = json!({"type": "device-metadata", "data": {"deviceVersion": "0.5.12"}});
+        let (deadline, [_, _, introduces]) = slow_steps(jetkvm.to_string()).await?;
+        expect_that!(deadline, ge(introduces + SETUP_STEP_TIMEOUT));
+        Ok(())
+    }
+
+    /// Where a computer has to be, its time covers the introduction too, however long the handshake took.
+    #[gtest]
+    #[tokio::test]
+    async fn a_silent_computer_has_no_more_time_than_a_quick_one() -> googletest::Result<()> {
+        const HANDSHAKE: Duration = Duration::from_secs(2);
+
+        let given_up_after = async |expected| -> googletest::Result<Duration> {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let address = DeviceAddress::from(Endpoint::from(listener.local_addr()?));
+            let begun = Instant::now();
+            let device = async {
+                let (stream, _) = listener.accept().await?;
+                tokio::time::sleep(HANDSHAKE).await;
+                Ok(tokio_tungstenite::accept_async(stream).await?)
+            };
+            let opens = async {
+                let opened = open_at(&address, expected, None).await;
+                (opened.err(), begun.elapsed())
+            };
+            let ((refused, after), socket): (_, googletest::Result<_>) =
+                tokio::join!(opens, device);
+            let _socket = socket?;
+            expect_that!(refused, some(matches_pattern!(ConnectError::Timeout)));
+            Ok(after)
+        };
+        let (computer, any) = tokio::join!(
+            given_up_after(Expected::Computer(None)),
+            given_up_after(Expected::Any)
+        );
+        expect_that!(computer?, lt(SETUP_STEP_TIMEOUT + HANDSHAKE / 2));
+        expect_that!(any?, ge(SETUP_STEP_TIMEOUT + HANDSHAKE));
+        Ok(())
+    }
+
     /// What a client offered a device.
     struct Offered {
         sdp: String,
@@ -2708,7 +2857,8 @@ mod tests {
             known: vec![key.public()],
             ..Acquaintance::default()
         };
-        let computer = Connection::new(key, Name::new("office")?, env!("CARGO_PKG_VERSION"));
+        let version = env!("CARGO_PKG_VERSION");
+        let computer = Connection::new(key, Name::new("office")?, version, None);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = format!("localhost:{}", listener.local_addr()?.port());
         let device = async move {
@@ -2733,7 +2883,11 @@ mod tests {
                     Read::Next(First::Offer(offer)) => Some(offer),
                     _ => None,
                 };
-                offer.or_fail()?.check(|_| true)?.sdp().into()
+                let offer = match offer.or_fail()?.check(|_| true)? {
+                    Checked::Offer(offer) => Some(offer),
+                    _ => None,
+                };
+                offer.or_fail()?.sdp().into()
             };
             Ok(Offered {
                 sdp,
@@ -2827,7 +2981,7 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_name_says_so() -> googletest::Result<()> {
         for address in ["attic.invalid", "attic.invalid:8080"] {
-            let missing = open_at(&address.parse()?, None).await.err();
+            let missing = open_at(&address.parse()?, Expected::Any, None).await.err();
             let missing = missing.map(|err| err.to_string());
             assert_that!(
                 missing,
@@ -2879,8 +3033,8 @@ mod tests {
             device: device.clone(),
             cookie: HeaderValue::from_static("authToken=7d2e"),
         };
-        let resolved = http::resolve(&device).await?;
-        let signal = match open_signaling(resolved, &device, Some(&login)).await {
+        let stream = TcpStream::connect(device.host_and_port()).await?;
+        let signal = match open_signaling(stream, &device, Some(&login)).await {
             Ok(mut socket) => next_signal(&mut socket).await,
             Err(err) => Err(err),
         };
@@ -2914,7 +3068,7 @@ mod tests {
                 device: listener.local_addr()?.into(),
                 cookie: HeaderValue::from_static("authToken=7d2e"),
             };
-            let resolved = http::resolve(&login.device).await?;
+            let stream = TcpStream::connect(login.device.host_and_port()).await?;
             let refuse = async {
                 for status in ["401 Unauthorized", status] {
                     let (mut stream, _) = listener.accept().await?;
@@ -2936,7 +3090,7 @@ mod tests {
                 std::future::pending::<googletest::Result<Infallible>>().await
             };
             tokio::select! {
-                signaling = open_signaling(resolved, &login.device, Some(&login)) => {
+                signaling = open_signaling(stream, &login.device, Some(&login)) => {
                     signaling.err().or_fail()
                 }
                 Err(err) = refuse => Err(err),

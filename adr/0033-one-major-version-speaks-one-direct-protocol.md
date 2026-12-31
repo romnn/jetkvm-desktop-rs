@@ -26,6 +26,8 @@ The three numbers of the viewer's version each say one thing:
   The viewer and OS Services have the same major version, and any two releases with the same one work
   together.
   It moves only for a change that an older release of either cannot take part in, and then in both.
+  What an owner turns on can still keep older releases out, such as a password
+  ([ADR 90](0090-a-password-besides-the-key.md)), if they are told to update.
 - **Minor: a change that breaks something for users.**
   That is the command line, the environment variables, the settings file, or a behaviour or default
   that they rely on.
@@ -52,7 +54,8 @@ whichever of the two is the older one.
 
 ## Consequences
 
-- A change to the protocol that an older release cannot take part in costs a release of both programs.
+- A change that keeps an older release out without anybody having turned something on costs a new major version of both
+  programs.
   Whatever can be added so that an older one ignores it should be.
 - The first message, with the version and the source in it, has to stay readable in every major version.
 - After an update of OS Services, the direct way comes back by itself beside a JetKVM.

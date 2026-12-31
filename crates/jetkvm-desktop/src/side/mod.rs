@@ -131,6 +131,11 @@ impl SideWindow {
         self.is_on_metrics && self.facts.drawable_size().is_some()
     }
 
+    /// Whether it has the keyboard, as far as the system tells.
+    pub fn is_focused(&self) -> bool {
+        self.facts.is_focused
+    }
+
     pub fn id(&self) -> WindowId {
         self.drawing.id()
     }

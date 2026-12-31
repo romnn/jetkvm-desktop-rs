@@ -1,10 +1,14 @@
 //! Whole sessions with a stand-in for the device.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_util::{SinkExt as _, StreamExt as _};
 use googletest::prelude::*;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::audio::UsbIdentity;
@@ -18,23 +22,49 @@ use jetkvm_desktop_client::guest::{
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::numbers;
-use jetkvm_desktop_client::pairing::KeyPair;
+use jetkvm_desktop_client::pairing::service::PasswordRegistration;
+use jetkvm_desktop_client::pairing::{Code, KeyPair, MessageError, Name, Password};
 use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     Acquaintance, Audio, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame,
-    Session, SessionEvent, SessionOptions, VideoCodecs,
+    PairOptions, Session, SessionEvent, SessionOptions, VideoCodecs, pair,
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
     Call, Computer, Device, DeviceOptions, Event, FILE_CHANNEL, HidInput, VideoFrame, Viewer,
 };
 use nanoaudio_g722::G722Encoder;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 /// How long a step of a test may take before it counts as failed.
 const STEP_LIMIT: Duration = Duration::from_secs(5);
+
+fn session_options(
+    acquaintance: Acquaintance,
+    address: &DeviceAddress,
+    login: Option<Login>,
+) -> SessionOptions {
+    SessionOptions {
+        destination: Destination::any(address.clone()),
+        acquaintance,
+        codecs: VideoCodecs {
+            h265: true,
+            h264: true,
+        },
+        video_from_computer: true,
+        cipher: Cipher::default(),
+        login,
+        statistics: false,
+        tap: None,
+    }
+}
 
 /// The client's side of a session.
 struct Client {
@@ -56,24 +86,14 @@ impl Client {
         address: &DeviceAddress,
         login: Option<Login>,
     ) -> std::result::Result<Self, ConnectError> {
-        let mut options = SessionOptions {
-            destination: Destination::any(address.clone()),
-            acquaintance,
-            codecs: VideoCodecs {
-                h265: true,
-                h264: true,
-            },
-            video_from_computer: true,
-            cipher: Cipher::default(),
-            login,
-            statistics: false,
-            tap: None,
-        };
+        Self::connect_with(&mut session_options(acquaintance, address, login)).await
+    }
+
+    async fn connect_with(options: &mut SessionOptions) -> std::result::Result<Self, ConnectError> {
         let (frames, video) = std::sync::mpsc::sync_channel(8);
         // The stand-in sends no sound, but takes the user's voice on the same line.
         let (sound, _) = std::sync::mpsc::sync_channel(1);
-        let (session, events) =
-            Session::connect(&mut options, frames, Some(Audio::Both(sound))).await?;
+        let (session, events) = Session::connect(options, frames, Some(Audio::Both(sound))).await?;
         Ok(Self {
             session,
             events,
@@ -311,6 +331,276 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
         refused.err(),
         some(matches_pattern!(ConnectError::PasswordRequired { .. }))
     );
+    Ok(())
+}
+
+/// Registers a password away from the test's own thread, as this takes a while.
+async fn registered(password: &Password) -> googletest::Result<PasswordRegistration> {
+    let password = password.clone();
+    let registers = move || PasswordRegistration::new(&password);
+    Ok(tokio::task::spawn_blocking(registers).await?)
+}
+
+async fn start(computer: Computer) -> googletest::Result<Device> {
+    let options = DeviceOptions {
+        computer: Some(computer),
+        ..DeviceOptions::default()
+    };
+    Ok(Device::start(options).await?)
+}
+
+/// Starts a computer with a password, which knows every viewer.
+async fn locked(password: &Password) -> googletest::Result<Device> {
+    let password = Some(registered(password).await?);
+    start(Computer {
+        password,
+        ..Computer::default()
+    })
+    .await
+}
+
+/// What a new viewer that knows the computer connects with.
+fn options_for(device: &Device, password: Option<&Password>) -> googletest::Result<SessionOptions> {
+    let acquaintance = Acquaintance {
+        own: Some(Arc::new(KeyPair::generate())),
+        known: device.key().into_iter().collect(),
+        password: password.cloned(),
+        ..Acquaintance::default()
+    };
+    let address = device.address().to_string().parse()?;
+    Ok(session_options(acquaintance, &address, None))
+}
+
+/// Connects within the limit of a step.
+async fn connect_with(
+    options: &mut SessionOptions,
+) -> googletest::Result<std::result::Result<Client, ConnectError>> {
+    within(Box::pin(Client::connect_with(options))).await
+}
+
+/// A computer lets nobody in without its password, and says who is connected only to a viewer that has it.
+#[gtest]
+#[tokio::test]
+async fn a_computer_asks_for_its_password() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let mut device = locked(&password).await?;
+    let mut client = connect_with(&mut options_for(&device, Some(&password))?).await??;
+    within(device.accept()).await?.or_fail()?;
+    client.ready().await?;
+
+    let mut tablet = options_for(&device, None)?;
+    let refused = connect_with(&mut tablet).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::ComputerPasswordRequired))
+    );
+    tablet.acquaintance.password = Some(password);
+    let refused = connect_with(&mut tablet).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::Occupied(_)))
+    );
+    expect_that!(tablet.acquaintance.password, some(anything()));
+    Ok(())
+}
+
+/// A password that did not work is forgotten, and after five of them the viewer has to wait, which says
+/// nothing against the next one.
+#[gtest]
+#[tokio::test]
+async fn wrong_passwords_slow_down_their_viewer() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let device = locked(&password).await?;
+    let mut laptop = options_for(&device, None)?;
+    for _ in 0..5 {
+        laptop.acquaintance.password = Some(Password::new("open says me")?);
+        let refused = connect_with(&mut laptop).await?;
+        expect_that!(
+            refused.err(),
+            some(matches_pattern!(ConnectError::WrongComputerPassword))
+        );
+        expect_that!(laptop.acquaintance.password, none());
+        expect_that!(laptop.acquaintance.proved_at, some(anything()));
+    }
+    laptop.acquaintance.password = Some(password.clone());
+    let refused = connect_with(&mut laptop).await?;
+    let Some(ConnectError::PasswordTooEarly { wait }) = refused.err() else {
+        return fail!("expected to have to wait");
+    };
+    expect_that!(wait, le(Duration::from_secs(5)));
+    expect_that!(laptop.acquaintance.password, some(anything()));
+
+    // Another viewer does not have to wait.
+    connect_with(&mut options_for(&device, Some(&password))?).await??;
+    Ok(())
+}
+
+/// What somebody between the viewer and the computer does with their messages about the password.
+#[derive(Clone, Copy)]
+enum Between {
+    /// They put another signature on the first one of the computer.
+    SignsChallenge,
+    /// They put another signature on its answer to the viewer's proof.
+    SignsAnswer,
+    /// They close the connection after that proof.
+    Closes,
+}
+
+/// Starts somebody between one viewer and `device`, who passes on all that comes before, and is done once the
+/// viewer has left.
+async fn start_between(
+    device: &Device,
+    between: Between,
+) -> googletest::Result<(DeviceAddress, JoinHandle<googletest::Result<()>>)> {
+    let url = format!("ws://{}/webrtc/signaling/client", device.address());
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string().parse()?;
+    Ok((address, tokio::spawn(relay(listener, url, between))))
+}
+
+async fn relay(listener: TcpListener, url: String, between: Between) -> googletest::Result<()> {
+    let (stream, _) = listener.accept().await?;
+    let mut viewer = tokio_tungstenite::accept_async(stream).await?;
+    let (mut computer, _) = tokio_tungstenite::connect_async(url).await?;
+    let introduction = computer.next().await.or_fail()??;
+    viewer.send(introduction).await?;
+    let offer = viewer.next().await.or_fail()??;
+    computer.send(offer).await?;
+    let challenge = computer.next().await.or_fail()??;
+    match between {
+        Between::SignsChallenge => viewer.send(signed_by_another(&challenge)?).await?,
+        Between::SignsAnswer => {
+            viewer.send(challenge).await?;
+            let proof = viewer.next().await.or_fail()??;
+            computer.send(proof).await?;
+            let answer = computer.next().await.or_fail()??;
+            viewer.send(signed_by_another(&answer)?).await?;
+        }
+        Between::Closes => {
+            viewer.send(challenge).await?;
+            viewer.next().await.or_fail()??;
+            let frame = CloseFrame {
+                code: CloseCode::Error,
+                reason: "the computer goes to sleep".into(),
+            };
+            viewer.close(Some(frame)).await?;
+        }
+    }
+    // The viewer closes its side.
+    while viewer.next().await.is_some() {}
+    Ok(())
+}
+
+/// Returns the `message` of a computer with a signature that does not fit.
+fn signed_by_another(message: &Message) -> googletest::Result<Message> {
+    let mut message: Value = serde_json::from_str(message.to_text()?)?;
+    *message.pointer_mut("/data/signature").or_fail()? = BASE64.encode([1; 64]).into();
+    Ok(Message::text(message.to_string()))
+}
+
+/// Only who cannot prove the key of the computer is passed over: once that is proved, a failure is that of
+/// the computer, and its address is known.
+#[gtest]
+#[tokio::test]
+async fn a_computer_that_proved_its_key_is_the_one() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let device = locked(&password).await?;
+    let mut options = options_for(&device, Some(&password))?;
+    let at_device = options.destination.addresses.clone();
+    let mut through = async |first: Between| -> googletest::Result<_> {
+        let (first, relay) = start_between(&device, first).await?;
+        options.destination.addresses = vec![first.clone()];
+        options.destination.addresses.extend(at_device.clone());
+        let connected = connect_with(&mut options).await?;
+        // They have passed on all that they were to.
+        within(relay).await???;
+        let Acquaintance {
+            proved_at,
+            password,
+            ..
+        } = &options.acquaintance;
+        expect_that!(password, some(anything()));
+        Ok((first, connected, proved_at.clone()))
+    };
+
+    let (_, connected, proved_at) = through(Between::SignsChallenge).await?;
+    connected?;
+    expect_that!(proved_at.as_ref(), eq(at_device.first()));
+
+    let (first, connected, proved_at) = through(Between::SignsAnswer).await?;
+    expect_that!(
+        connected.err(),
+        some(matches_pattern!(ConnectError::Pairing(matches_pattern!(
+            MessageError::Signature
+        ))))
+    );
+    expect_that!(proved_at, some(eq(&first)));
+
+    let (first, connected, proved_at) = through(Between::Closes).await?;
+    let reason = CloseReason::Disconnected("the computer goes to sleep".into());
+    expect_that!(
+        connected.err(),
+        some(matches_pattern!(ConnectError::Ended(eq(&reason))))
+    );
+    expect_that!(proved_at, some(eq(&first)));
+    Ok(())
+}
+
+/// A viewer that still has a password gets in without one where the computer has none any more.
+#[gtest]
+#[tokio::test]
+async fn a_removed_password_is_not_asked_for() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let locked = Computer {
+        password: Some(registered(&password).await?),
+        ..Computer::default()
+    };
+    // OS Services starts anew in between, with the same key.
+    let open = Computer {
+        password: None,
+        ..locked.clone()
+    };
+    for computer in [locked, open] {
+        let device = start(computer).await?;
+        connect_with(&mut options_for(&device, Some(&password))?).await??;
+    }
+    Ok(())
+}
+
+/// A code pairs with a computer that has a password as with any other, and leaves the password to be asked
+/// for.
+#[gtest]
+#[tokio::test]
+async fn a_code_pairs_despite_a_password() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let code = Code::random();
+    let device = start(Computer {
+        viewers: Some(HashMap::new()),
+        code: Some(code.clone()),
+        password: Some(registered(&password).await?),
+        ..Computer::default()
+    })
+    .await?;
+    let mut options = options_for(&device, None)?;
+    let own = options.acquaintance.own.clone().or_fail()?;
+    let name = Name::new("laptop")?;
+    let paired = pair(PairOptions {
+        addresses: &options.destination.addresses,
+        known: None,
+        code: &code,
+        own: &own,
+        name: &name,
+    });
+    let paired = within(Box::pin(paired)).await??;
+    expect_that!(Some(paired.computer.key()), eq(device.key()));
+
+    let refused = connect_with(&mut options).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::ComputerPasswordRequired))
+    );
+    options.acquaintance.password = Some(password);
+    connect_with(&mut options).await??;
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! The JSON of the messages, in the form ADR 38 gives them.
+//! The JSON of the messages, in the form ADR 38 and ADR 90 give them.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -23,6 +23,7 @@ pub(crate) const SOURCE: &str = "guest";
 pub(crate) const PAIR: &str = "os-services-direct/1 pair";
 pub(crate) const OFFER: &str = "os-services-direct/1 offer";
 pub(crate) const ANSWER: &str = "os-services-direct/1 answer";
+pub(crate) const PASSWORD: &str = "os-services-direct/1 password";
 
 /// A message that does not follow the protocol, which ends the connection.
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +40,7 @@ pub enum MessageError {
     /// The other side did not sign it, or signed something else.
     #[error("the signature does not fit")]
     Signature,
-    /// The answer does not have exactly one of a session description and who has the place.
+    /// The answer does not say exactly one of the things that can follow this offer.
     #[error("the answer is not clear")]
     Unclear,
     /// What is in it for OPAQUE is no message of OPAQUE.
@@ -61,6 +62,7 @@ pub(crate) enum Kind {
     DeviceMetadata,
     Pair,
     Offer,
+    Password,
     Answer,
     /// One that this version does not know, and ignores.
     #[serde(other)]
@@ -94,7 +96,7 @@ pub(crate) struct Pair {
     pub message: Bytes<{ opaque::KE1 }>,
 }
 
-/// The other two of a pairing, one from each side.
+/// The other two of a pairing, one from each side, and the viewer's proof that it knows the password.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Exchanged<const N: usize> {
     pub message: Bytes<N>,
@@ -117,6 +119,23 @@ pub(crate) struct Offered {
     pub take_over: Option<PublicKey>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub if_free: bool,
+    /// Missing from a viewer that cannot send a password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<OfferedPassword>,
+}
+
+/// The begin of the proof that the viewer knows the password, or nothing when it has none.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct OfferedPassword {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Bytes<{ opaque::KE1 }>>,
+}
+
+/// The answer to that, from the service.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Challenge {
+    pub message: Bytes<{ opaque::KE2 }>,
+    pub signature: Bytes<{ Signature::BYTE_SIZE }>,
 }
 
 /// The answer, from the service.
@@ -126,15 +145,21 @@ pub(crate) struct Answer {
     pub signature: Bytes<{ Signature::BYTE_SIZE }>,
 }
 
-/// What the service signs in its answer: one of the two.
+/// What the service signs in its answer: exactly one of these.
 ///
 /// An enum would refuse a field that a later version adds.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Answered {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdp: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occupied: Option<Occupied>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_required: Option<bool>,
+    /// In seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
 }
 
 /// The viewer that has the place.

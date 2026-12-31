@@ -42,7 +42,7 @@ use crate::bars;
 use crate::clipboard::{Asked, Fields, LocalClipboard};
 use crate::computers::{Computers, Go};
 use crate::config::{Config, Edits, Identity, Reader, Saving, Target, VideoChoices, Writer};
-use crate::connection::{self, Answer, Decision, Pending, Status, Why};
+use crate::connection::{self, Status, Why};
 use crate::cursor::Cursor;
 use crate::displays::Displays;
 use crate::drawing::Ended;
@@ -61,7 +61,7 @@ use crate::passes::Passes;
 use crate::pipeline::{DecoderOutput, Fate, PictureReport, ReadyFrame};
 use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
-use crate::question::{Dialog, Gate, Outcome, Password, Question, Work};
+use crate::question::{Connections, Reply, Work};
 use crate::reach::Drag;
 use crate::resolution;
 use crate::route::Whom;
@@ -74,12 +74,11 @@ use crate::side::snapshot::{
     self, Absence, Action, Picture, Setting, Snapshot, Stream, WayState, Ways, device_problem,
     may_wake,
 };
-use crate::side::theme::Palette;
 use crate::tasks::Tasks;
 use crate::touch::{self, Touches};
 use crate::tv::Tv;
 use crate::unfinished::Unfinished;
-use crate::ways::{ByWay, Preference, Way};
+use crate::ways::{Preference, Way};
 use crate::{
     Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, placement, prompts,
 };
@@ -117,9 +116,7 @@ pub struct App {
     /// The video settings requested on either way.
     video: watch::Sender<VideoChoices>,
     /// How the connection on each way is doing.
-    statuses: ByWay<Status>,
-    /// The way in use.
-    way: Option<Way>,
+    connections: Connections,
     /// Its session.
     session: Option<Session>,
     input_ready: bool,
@@ -135,9 +132,6 @@ pub struct App {
     round: Instant,
     /// When the window has to be drawn again without anything happening before, if ever.
     redraw_at: Option<Instant>,
-    /// What the connection on this way asks the user.
-    dialog: Option<(Way, Dialog)>,
-    password: Password,
     /// What the current session's device reports, until its session ends.
     device_state: Option<watch::Receiver<DeviceState>>,
     /// How its pointer looks, as the current session tells.
@@ -623,11 +617,7 @@ impl App {
             menu_bar_icon: target.settings.show_menu_bar_icon(),
             target,
             preference: watch::Sender::default(),
-            statuses: ByWay {
-                direct: Status::Connecting { failure: None },
-                jetkvm: Status::Connecting { failure: None },
-            },
-            way: None,
+            connections: Connections::new(),
             session: None,
             input_ready: false,
             keyboard: KeyboardId::default(),
@@ -636,8 +626,6 @@ impl App {
             view: None,
             round: Instant::now(),
             redraw_at: None,
-            dialog: None,
-            password: Password::default(),
             device_state: None,
             pointer_look: None,
             cursor: Cursor::default(),
@@ -683,7 +671,7 @@ impl App {
         self.session = None;
         self.pointer_look = None;
         self.cursor.take(&pointer::Look::Unknown);
-        self.way = None;
+        self.connections.in_use = None;
         self.set_input_ready(false);
         self.keys.end_session();
         self.drag = Drag::default();
@@ -934,7 +922,7 @@ impl App {
 
     /// Returns the picture that the viewer shows, or why it shows none.
     fn presented(&self) -> Result<PictureReport, Absence> {
-        let status = self.statuses.of(self.shown_way());
+        let status = self.connections.shown();
         snapshot::presented(status, &self.video_state, self.picture.as_ref())
     }
 
@@ -945,17 +933,6 @@ impl App {
             .unwrap_or(Reach::ALL)
     }
 
-    /// Returns the way whose state the viewer shows and whose questions it asks: the one in use, or else
-    /// the JetKVM's, which always leads to the target.
-    ///
-    /// While somebody else is connected directly, the JetKVM's leads nowhere before the user has decided.
-    fn shown_way(&self) -> Way {
-        self.way.unwrap_or(match self.statuses.direct {
-            Status::Asking(_) => Way::Direct,
-            _ => Way::JetKvm,
-        })
-    }
-
     /// Returns how the two ways to the target are doing, where there are two.
     fn ways(&self) -> Option<Ways> {
         self.target.route.direct.as_ref()?;
@@ -963,10 +940,10 @@ impl App {
         let state = |way| {
             WayState::of(
                 way,
-                self.statuses.of(way),
-                self.way == Some(way),
+                self.connections.status(way),
+                self.connections.in_use == Some(way),
                 preference,
-                self.asks_password().is_some(),
+                self.connections.asks_password(),
             )
         };
         Some(Ways {
@@ -978,15 +955,15 @@ impl App {
 
     /// Returns the way the picture takes, over the session in use.
     fn path(&self) -> Path {
-        let Some(way) = self.way else {
+        let Some(way) = self.connections.in_use else {
             let direct = self.target.route.direct.as_ref().map(|_| Way::Direct);
             let ways = direct.into_iter().chain([Way::JetKvm]);
             let wanted = ways.filter(|way| way.is_wanted(*self.preference.borrow()));
-            let statuses = wanted.map(|way| self.statuses.of(way));
+            let statuses = wanted.map(|way| self.connections.status(way));
             return Path::without_session(self.has_jetkvm, statuses);
         };
         let jetkvm = self.has_jetkvm.then(|| match way {
-            Way::Direct => Jetkvm::Beside(Standby::of(&self.statuses.jetkvm)),
+            Way::Direct => Jetkvm::Beside(Standby::of(self.connections.status(Way::JetKvm))),
             Way::JetKvm => Jetkvm::OnTheWay(Cable::of(&self.video_state)),
         });
         let link = Link::Connected {
@@ -1150,7 +1127,7 @@ impl App {
         };
         let latest = self.history.latest()?;
         let numbers = if matches!(
-            self.statuses.of(self.shown_way()),
+            self.connections.shown(),
             Status::Connected { failure: Some(_) }
         ) {
             Err(bars::Stopped::Reconnecting)
@@ -1445,37 +1422,9 @@ impl App {
         Some(reading)
     }
 
-    /// Whether the user has begun to type the JetKVM's password in the viewer.
-    ///
-    /// Where the direct way comes up meanwhile, the prompt stays until that is done, and the target
-    /// gets no input, which would be the rest of the password.
-    fn types_password(&self) -> bool {
-        self.password.is_typed() && matches!(self.statuses.jetkvm, Status::PasswordRequired { .. })
-    }
-
-    /// Returns what the JetKVM says to a password, where the viewer asks for that.
-    fn asks_password(&self) -> Option<Gate> {
-        let is_shown = self.shown_way() == Way::JetKvm;
-        match &self.statuses.jetkvm {
-            Status::PasswordRequired { reason, password } if is_shown || self.types_password() => {
-                let reason = reason.clone();
-                Some(match password {
-                    Some(_) => Gate::Open { reason },
-                    None => Gate::Shut {
-                        reason: reason.unwrap_or_default(),
-                    },
-                })
-            }
-            Status::Connecting { failure: None } if is_shown && self.password.is_checking() => {
-                Some(Gate::Checking)
-            }
-            _ => None,
-        }
-    }
-
     /// Whether the viewer asks the user something, which has the whole window and all that they enter.
     fn is_asking(&self) -> bool {
-        self.dialog.is_some() || self.asks_password().is_some()
+        self.connections.is_asking()
     }
 
     fn set_input_ready(&mut self, ready: bool) {
@@ -2146,9 +2095,7 @@ impl App {
             self.release_buttons();
         }
         self.say_input_problem();
-        if let Status::Connected { failure } = self.statuses.of_mut(self.shown_way()) {
-            *failure = None;
-        }
+        self.connections.works();
         // Building the side window must not hold up this picture.
         self.proxy.tell(UserEvent::SideOutdated);
     }
@@ -2362,13 +2309,15 @@ impl App {
     /// Carries out what the user chose in the viewer, and returns where they want to go.
     fn act(&mut self, event_loop: &ActiveEventLoop, choice: Choice) -> Option<Go> {
         match choice {
-            Choice::Reconnect | Choice::Pair | Choice::TakeBack => self.reconnect(self.shown_way()),
-            Choice::LogIn(entered) => {
-                if let Status::PasswordRequired { password, .. } = &mut self.statuses.jetkvm {
-                    answer(password, entered);
+            Choice::Reconnect | Choice::Pair | Choice::Unlock | Choice::TakeBack => {
+                self.connections.reconnect(self.connections.shown_way());
+            }
+            Choice::Reply(reply) => {
+                if let Some(computer) = self.connections.answer(reply) {
+                    self.say_paired();
+                    self.recognize(computer.key);
                 }
             }
-            Choice::Decide(outcome) => self.decide(outcome),
             Choice::Power(offer) => self.ask(event_loop, offer),
             Choice::AtTop(AtTop::Controls) => self.show_side(event_loop),
             Choice::AtTop(AtTop::FillScreen(fills)) => {
@@ -2483,17 +2432,19 @@ impl App {
 
     /// Takes the `status` of the connection on `way`, and asks what that asks.
     fn on_status(&mut self, way: Way, status: Status) {
-        if way == Way::JetKvm && !matches!(status, Status::Connecting { failure: None }) {
-            self.password.checked();
-        }
-        self.dialog.take_if(|(asked, _)| *asked == way);
-        if let Status::Asking(Pending { request, .. }) = &status {
-            // The dialog has the keyboard and the mouse from now on.
+        let asks = matches!(status, Status::Asking(_));
+        if asks {
+            // The question has the keyboard and the mouse from now on.
             self.release_all();
-            let dialog = Dialog::new(self.computers.title().to_owned(), Question::of(request));
-            self.dialog = Some((way, dialog));
         }
-        *self.statuses.of_mut(way) = status;
+        self.connections.take(way, status, self.computers.title());
+        // The user asked for it there, and answers with the keyboard of the viewer.
+        if asks
+            && self.side.as_ref().is_some_and(|side| side.is_focused())
+            && let Some(view) = &self.view
+        {
+            view.window.focus_window();
+        }
         self.say_not_paired();
     }
 
@@ -2501,13 +2452,13 @@ impl App {
     /// through the JetKVM.
     fn say_not_paired(&mut self) {
         let is_missing = matches!(
-            self.statuses.direct,
+            self.connections.status(Way::Direct),
             Status::Stopped {
                 why: Why::NotPaired,
                 ..
             }
         );
-        if is_missing && self.way == Some(Way::JetKvm) {
+        if is_missing && self.connections.in_use == Some(Way::JetKvm) {
             self.notices
                 .not_paired(self.computers.title(), Instant::now());
         }
@@ -2516,32 +2467,6 @@ impl App {
     /// Says that the computer was paired for this viewer.
     pub fn say_paired(&mut self) {
         self.notices.say(Message::PAIRED, Instant::now());
-    }
-
-    /// Hands the connection that asked what came of the dialog.
-    fn decide(&mut self, outcome: Outcome) {
-        let Some((way, _)) = self.dialog.take() else {
-            return;
-        };
-        let decision = match outcome {
-            Outcome::Closed => Decision::Cancelled,
-            Outcome::Paired(computer) => {
-                self.say_paired();
-                self.recognize(computer.key);
-                Decision::Paired(computer.key)
-            }
-            Outcome::TakeOver => Decision::TakeOver,
-        };
-        if let Status::Asking(Pending { answer: to, .. }) = self.statuses.of_mut(way) {
-            answer(to, decision);
-        }
-    }
-
-    /// Has the connection on `way` try again after it stopped.
-    fn reconnect(&mut self, way: Way) {
-        if let Status::Stopped { reconnect, .. } = self.statuses.of_mut(way) {
-            answer(reconnect, ());
-        }
     }
 
     /// Carries out what the user did in the side window, and returns where they want to go.
@@ -2594,11 +2519,7 @@ impl App {
                 self.preference.send_replace(preference);
             }
             Action::Reconnect(way) => {
-                self.reconnect(way);
-                // The viewer asks what there is to ask, and its keyboard is to answer.
-                if let (Some(_), Some(view)) = (&self.dialog, &self.view) {
-                    view.window.focus_window();
-                }
+                self.connections.reconnect(way);
             }
             Action::Ask(offer) => self.ask(event_loop, offer),
             Action::Answer { question, send } => {
@@ -2677,24 +2598,18 @@ impl App {
     fn panels(&mut self, context: &egui::Context, now: Instant) -> Option<Choice> {
         let mut choice = None;
         let mut middle_is_free = false;
-        if let Some((_, dialog)) = &mut self.dialog {
+        if self.is_asking() {
             let begin = |task| {
                 let keyring = self.target.route.keyring.clone();
                 Work::begin(task, keyring, &mut self.tasks, self.proxy.clone())
             };
-            let palette = Palette::of(egui::Theme::Dark);
-            choice = dialog.show(context, &palette, begin).map(Choice::Decide);
-        } else if let Some(gate) = self.asks_password() {
-            let palette = Palette::of(egui::Theme::Dark);
-            choice = self
-                .password
-                .show(context, &gate, &palette)
-                .map(Choice::LogIn);
+            choice = self.connections.show(context, begin).map(Choice::Reply);
         } else if let Err(absence) = self.presented() {
             let offers = self.remedy().into_iter().chain(self.another_computer());
             choice = prompts::absence(context, &absence, offers, |offer| match offer {
                 Choice::Power(_) => "Press Power Button…",
                 Choice::Pair => "Pair",
+                Choice::Unlock => "Enter Password",
                 Choice::TakeBack => "Take Back",
                 Choice::AnotherComputer => "Choose Another Computer",
                 _ => "Reconnect",
@@ -2736,12 +2651,13 @@ impl App {
     /// What may bring the picture back: a reconnect after another client took over, or the
     /// power button of a target that sends no signal.
     fn remedy(&self) -> Option<Choice> {
-        match self.statuses.of(self.shown_way()) {
+        match self.connections.shown() {
             Status::Stopped {
                 why,
                 reconnect: Some(_),
             } => Some(match why {
                 Why::NotPaired => Choice::Pair,
+                Why::Password { .. } => Choice::Unlock,
                 Why::TakenOver { .. } => Choice::TakeBack,
                 Why::Failed(_) | Why::AnotherKey | Why::Occupied { .. } => Choice::Reconnect,
             }),
@@ -2761,7 +2677,7 @@ impl App {
     /// Leads to the list while no connection comes about, as the user may have meant another computer.
     fn another_computer(&self) -> Option<Choice> {
         let failed = matches!(
-            self.statuses.of(self.shown_way()),
+            self.connections.shown(),
             Status::Connecting { failure: Some(_) } | Status::Stopped { .. }
         );
         failed.then_some(Choice::AnotherComputer)
@@ -2786,11 +2702,12 @@ enum Choice {
     Reconnect,
     /// Asks for the code of the computer.
     Pair,
+    /// Asks for the password of the computer.
+    Unlock,
     /// Reconnects in the place of the one who took over.
     TakeBack,
-    /// Answers the dialog.
-    Decide(Outcome),
-    LogIn(String),
+    /// Answers a question.
+    Reply(Reply),
     Power(Offer),
     AtTop(AtTop),
     /// Leaves this computer for the list.
@@ -3165,15 +3082,6 @@ fn is_for_egui(event: &WindowEvent, over_panel: bool) -> bool {
     }
 }
 
-/// Gives the connection the user's answer to what the status asks, once.
-fn answer<T>(answer: &mut Answer<T>, value: T) {
-    if let Some(sender) = answer.take()
-        && sender.send(value).is_err()
-    {
-        tracing::debug!("the connection no longer waits for the answer");
-    }
-}
-
 /// Returns when `delay` has passed, or `None` for one too long to reach, such as egui's
 /// `Duration::MAX` for no redraw.
 pub fn after(delay: Duration) -> Option<Instant> {
@@ -3395,7 +3303,7 @@ impl App {
                 audio,
                 displays,
             } => {
-                self.way = Some(way);
+                self.connections.in_use = Some(way);
                 self.hold.reset();
                 self.keys.end_session();
                 self.notices.use_way(way, Instant::now());

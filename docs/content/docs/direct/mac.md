@@ -115,6 +115,7 @@ This needs OS Services newer than 1.1.0.
 
 > [!WARNING]
 > **Every viewer that your account knows can then see the login window and try passwords there.**
+> [A password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}) also counts there.
 
 1. [Set it up](#set-it-up) first, and connect from this computer once.
 

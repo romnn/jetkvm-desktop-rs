@@ -2,7 +2,7 @@
 //! computer to connect to.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Theme, Ui, pos2, vec2};
@@ -10,6 +10,7 @@ use jetkvm_desktop_client::pairing::KeyPair;
 use jetkvm_desktop_offscreen::Gpu;
 
 use super::list::{Access, Computer, Computers, NOT_REACHABLE, RowId, View};
+use crate::connection::Request;
 use crate::notices::{Message, Notices};
 use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason};
 use crate::prompts;
@@ -175,22 +176,30 @@ fn asked_at_the_start() -> [(&'static str, Question, &'static str); 9] {
     ]
 }
 
-/// What the viewer asks where there is no picture yet.
-fn asked_in_the_viewer() -> [(&'static str, Question); 5] {
+/// What the viewer asks where there is no picture yet, and what the user has typed.
+fn asked_in_the_viewer() -> [(&'static str, Question, &'static str); 9] {
     let by = "laptop".to_owned();
+    let password = |was_wrong| Question::of(&Request::Password { was_wrong });
+    let until = Instant::now() + Duration::from_secs(40);
     [
-        ("code", Question::pair(partner(), None)),
+        ("code", Question::pair(partner(), None), ""),
         (
             "code-forgotten",
             Question::pair(partner(), Some(Reason::Forgotten)),
+            "",
         ),
-        ("take-over", Question::TakeOver { by }),
-        ("another-key", another_key(KnownBy::Code)),
+        ("take-over", Question::TakeOver { by }, ""),
+        ("computer-password", password(false), ""),
+        ("computer-password-typing", password(false), "open sesame"),
+        ("computer-password-wrong", password(true), ""),
+        ("computer-password-wait", Question::Wait { until }, ""),
+        ("another-key", another_key(KnownBy::Code), ""),
         (
             "another-key-declared",
             another_key(KnownBy::Settings {
                 file: settings_file(),
             }),
+            "",
         ),
     ]
 }
@@ -241,20 +250,23 @@ fn draw_the_guides() -> eyre::Result<()> {
             ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
             code.show(ui.ctx(), Id::unique("question"), "office", &palette);
         })?;
-        let mut take_over = Question::TakeOver {
+        let take_over = Question::TakeOver {
             by: "laptop".into(),
         };
-        let file = directory.join(format!("take-over{suffix}.png"));
-        preview::draw(&gpu, &file, SMALL_VIEWER, theme, &[], |ui, _| {
-            ui.painter()
-                .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
-            take_over.show(
-                ui.ctx(),
-                Id::unique("question"),
-                "office",
-                &Palette::of(Theme::Dark),
-            );
-        })?;
+        let password = Question::of(&Request::Password { was_wrong: false });
+        for (name, mut question) in [("take-over", take_over), ("password", password)] {
+            let file = directory.join(format!("{name}{suffix}.png"));
+            preview::draw(&gpu, &file, SMALL_VIEWER, theme, &[], |ui, _| {
+                ui.painter()
+                    .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+                question.show(
+                    ui.ctx(),
+                    Id::unique("question"),
+                    "office",
+                    &Palette::of(Theme::Dark),
+                );
+            })?;
+        }
     }
     Ok(())
 }
@@ -417,6 +429,12 @@ fn draw_absences(album: &Album, theme: Theme) -> eyre::Result<()> {
             "laptop is connected.",
             &["Reconnect", another],
         ),
+        (
+            "viewer-locked",
+            "Locked",
+            "The computer requires a password.",
+            &["Enter Password", another],
+        ),
         ("viewer-unknown-name", NOT_REACHABLE, unknown, &[another]),
     ] {
         let absence = Absence {
@@ -474,6 +492,7 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
         for (name, gate, typed) in [
             ("password", open(None), ""),
             ("password-typing", open(None), "open sesame"),
+            ("password-before", open(None), "open sesame"),
             ("password-checking", open(None), "open sesame"),
             ("password-wrong", open(Some("wrong password")), ""),
             ("password-shut", shut, ""),
@@ -496,12 +515,20 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 }
                 let gate = if sent { &Gate::Checking } else { &gate };
                 let palette = Palette::of(Theme::Dark);
-                sent |= password.show(ui.ctx(), gate, &palette).is_some();
+                sent |= password
+                    .show(ui.ctx(), gate, name == "password-before", &palette)
+                    .is_some();
             })?;
         }
         // The viewer is dark in either theme, as all that it says besides the picture.
-        for (name, mut question) in asked_in_the_viewer() {
+        for (name, mut question, typed) in asked_in_the_viewer() {
+            let mut frame = 0;
             album.draw(&format!("viewer-{name}"), theme, FIRST_VIEWER, &[], |ui| {
+                frame += 1;
+                if frame == 5 {
+                    let typed = Event::Text(typed.to_owned());
+                    ui.input_mut(|input| input.events.push(typed));
+                }
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
                 question.show(

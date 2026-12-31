@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::Id;
-use jetkvm_desktop_client::pairing::PublicKey;
+use jetkvm_desktop_client::pairing::{Password, PublicKey};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::task::AbortHandle;
@@ -29,7 +29,7 @@ pub struct Dialog {
 }
 
 /// What came of a [`Dialog`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Outcome {
     /// There is no more to ask, as the user cancelled or the computer is forgotten.
     Closed,
@@ -37,6 +37,8 @@ pub enum Outcome {
     Paired(PairedComputer),
     /// The user wants the place of the viewer that is connected.
     TakeOver,
+    /// The computer asks for this password.
+    Password(Password),
 }
 
 /// What an answer has to be done for.
@@ -149,6 +151,7 @@ impl Dialog {
         match self.question.show(context, self.id, &self.name, palette)? {
             Answer::Cancel => return Some(Outcome::Closed),
             Answer::TakeOver => return Some(Outcome::TakeOver),
+            Answer::Password(password) => return Some(Outcome::Password(password)),
             Answer::PairAgain(partner) => self.ask(Question::pair(partner, None)),
             Answer::Pair(options) => self.work = Some(begin(Task::Pair(options))),
             Answer::Forget(key) => self.work = Some(begin(Task::Forget(key))),
@@ -279,7 +282,10 @@ mod tests {
             addresses.collect::<Vec<_>>(),
             elements_are![eq("office"), eq("192.0.2.50:8080")]
         );
-        expect_that!(window.show(vec![]), some(eq(&Outcome::Paired(computer))));
+        expect_that!(
+            window.show(vec![]),
+            some(matches_pattern!(Outcome::Paired(eq(&computer))))
+        );
         Ok(())
     }
 
@@ -291,13 +297,13 @@ mod tests {
         let take_over = |by: &str| Question::TakeOver { by: by.into() };
         let mut window = Window::new(take_over("laptop"));
         window.show(vec![Event::PointerMoved(GO_ON)]);
-        expect_that!(window.go_on(), some(eq(&Outcome::TakeOver)));
+        expect_that!(window.go_on(), some(matches_pattern!(Outcome::TakeOver)));
 
         window.dialog = Dialog::new("office".into(), take_over("studio"));
         expect_that!(window.go_on(), none());
         // It is placed by its size, which takes a frame.
         window.show(vec![]);
-        expect_that!(window.go_on(), some(eq(&Outcome::TakeOver)));
+        expect_that!(window.go_on(), some(matches_pattern!(Outcome::TakeOver)));
     }
 
     fn forget() -> Question {
@@ -336,7 +342,7 @@ mod tests {
         window.show(vec![Event::PointerMoved(GO_ON)]);
         window.go_on();
         window.end(Ok(Done::Forgotten(Forgotten::Removed)));
-        expect_that!(window.show(vec![]), some(eq(&Outcome::Closed)));
+        expect_that!(window.show(vec![]), some(matches_pattern!(Outcome::Closed)));
     }
 
     /// What comes of forgetting one computer is nothing to a question about another one.
@@ -348,7 +354,7 @@ mod tests {
         window.go_on();
         expect_that!(
             window.show(vec![press(Key::Escape)]),
-            some(eq(&Outcome::Closed))
+            some(matches_pattern!(Outcome::Closed))
         );
         window.dialog = Dialog::new("studio".into(), Question::pair(partner(), None));
         let file = "config.toml".into();

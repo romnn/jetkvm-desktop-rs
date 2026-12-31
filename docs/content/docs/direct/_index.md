@@ -37,6 +37,7 @@ These two do it in another way:
 
 - **You pair the two computers once,** with a code that the other one shows.
   Nobody else [can connect]({{< ref "/docs/direct/who-can-connect.md" >}}).
+  If you like, the other one also [asks for a password]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}) each time.
 - **The keyboard and the mouse** need one more step on a Wayland desktop, and a permission on a Mac.
   Until then, the settings in [the side window]({{< ref "/docs/use/keyboard-and-mouse.md#the-side-window" >}}) say how to allow them.
 - **Windows keeps some things to itself,** such as its lock screen.

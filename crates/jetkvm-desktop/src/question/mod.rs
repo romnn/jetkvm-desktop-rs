@@ -1,14 +1,17 @@
 //! What the user is asked about one computer, and for the password of its JetKVM: in place of the list,
 //! or in the viewer.
 
+mod connections;
 mod dialog;
 mod password;
 
-pub use dialog::{Dialog, Outcome, Work};
+pub use connections::{Connections, Reply};
+pub use dialog::{Dialog, Outcome, Task, Work};
 pub use password::{Gate, Password};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::text::LayoutJob;
 use egui::text_selection::visuals::paint_text_cursor;
@@ -17,8 +20,9 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
-use jetkvm_desktop_client::pairing::{Code, PublicKey};
+use jetkvm_desktop_client::pairing::{self, Code, PublicKey};
 
+use self::password::{Entry, Form};
 use crate::connection::Request;
 use crate::pairing::{KnownBy, PairFailure, PairOptions, Partner, Reason};
 use crate::side::snapshot::sentence;
@@ -50,6 +54,10 @@ pub enum Question {
     Pair(Pairing),
     /// The viewer named `by` is connected to the computer.
     TakeOver { by: String },
+    /// The computer asks for its password, and the `gate` says why the last one did not do.
+    Password { entry: Password, gate: Gate },
+    /// The viewer goes on by itself then, as the computer looks at no other password before.
+    Wait { until: Instant },
     /// What answers does not prove that it is the computer that this viewer knows by its key.
     AnotherKey { by: KnownBy, partner: Partner },
     /// The user wants the computer with this key forgotten, which a code made known.
@@ -75,6 +83,8 @@ pub enum Answer {
     Cancel,
     Pair(PairOptions),
     TakeOver,
+    /// Connects with this password of the computer.
+    Password(pairing::Password),
     /// Asks for the code of what answers now, which only the user's own computer shows.
     PairAgain(Partner),
     /// Forgets the computer with this key.
@@ -128,6 +138,13 @@ impl Question {
                 partner: partner.clone(),
             },
             Request::Place { by } => Self::TakeOver { by: by.to_string() },
+            Request::Password { was_wrong } => Self::Password {
+                entry: Password::default(),
+                gate: Gate::Open {
+                    reason: was_wrong.then(|| "wrong password".into()),
+                },
+            },
+            Request::Wait { until } => Self::Wait { until: *until },
         }
     }
 
@@ -138,7 +155,11 @@ impl Question {
             Self::Forget { state, .. } => {
                 *state = Forgetting::Failed(sentence(&failure.to_string()));
             }
-            Self::TakeOver { .. } | Self::AnotherKey { .. } | Self::Declared { .. } => {}
+            Self::TakeOver { .. }
+            | Self::Password { .. }
+            | Self::Wait { .. }
+            | Self::AnotherKey { .. }
+            | Self::Declared { .. } => {}
         }
     }
 
@@ -167,6 +188,18 @@ impl Question {
                 looks: [accented, palette],
             }
             .show(ui, id),
+            Self::Password { entry, gate } => ask_for_password(ui, id, entry, gate, &palette),
+            Self::Wait { until } => {
+                let left = until.saturating_duration_since(Instant::now());
+                let seconds = left.as_secs() + 1;
+                ui.ctx()
+                    .request_repaint_after(Duration::from_nanos(left.subsec_nanos().into()));
+                ui.add_space(8.0);
+                let text = format!("The viewer tries again in {seconds} s.");
+                paragraph(ui, [(&text, Face::Regular.format(TEXT, palette.quiet))]);
+                ui.add_space(18.0);
+                back(ui, id, "Cancel", &palette)
+            }
             Self::AnotherKey {
                 by: KnownBy::Code,
                 partner,
@@ -219,6 +252,8 @@ impl Question {
         match self {
             Self::Pair(_) => format!("Enter the code from {name}"),
             Self::TakeOver { by } => format!("{by} is connected to {name}"),
+            Self::Password { .. } => format!("Enter the password of {name}"),
+            Self::Wait { .. } => "Too many wrong passwords".into(),
             Self::AnotherKey { .. } => format!("This may not be {name}"),
             Self::Forget { .. } => format!("Forget {name}?"),
             Self::Declared { .. } => format!("{name} is in your settings"),
@@ -245,6 +280,37 @@ fn frame<T>(
             show(ui)
         })
         .inner
+}
+
+/// Asks for the password of a computer; returns what the user decided.
+fn ask_for_password(
+    ui: &mut Ui,
+    id: Id,
+    entry: &mut Password,
+    gate: &mut Gate,
+    palette: &Palette,
+) -> Option<Answer> {
+    let form = Form {
+        gate,
+        hint: "Not the one for signing in there.",
+        verb: "Connect",
+        can_cancel: true,
+    };
+    let typed = match entry.ask(ui, id, &form, palette)? {
+        Entry::Cancelled => return Some(Answer::Cancel),
+        Entry::Sent(typed) => typed,
+    };
+    match pairing::Password::new(&typed) {
+        Ok(password) => Some(Answer::Password(password)),
+        // No computer has such a long one.
+        Err(err) => {
+            *entry = Password::default();
+            *gate = Gate::Open {
+                reason: Some(err.to_string()),
+            };
+            None
+        }
+    }
 }
 
 /// Writes `text` and the `file` that it is about, which the user has to change; returns the answer
@@ -601,7 +667,22 @@ mod tests {
         }
     }
 
-    /// Enter goes on with no question, Escape goes back from each, and a click on the left button goes
+    /// A password is sent with the Enter key, and one that no computer can have is refused here.
+    #[gtest]
+    fn a_password_is_sent_with_enter() {
+        let mut window = Window::new(Question::of(&Request::Password { was_wrong: false }));
+        expect_that!(window.press(Key::Enter).is_none(), eq(true));
+        window.type_in(&"o".repeat(1025));
+        expect_that!(window.press(Key::Enter).is_none(), eq(true));
+        window.show(vec![]);
+        window.type_in("open sesame");
+        expect_that!(
+            window.press(Key::Enter),
+            some(matches_pattern!(Answer::Password(_)))
+        );
+    }
+
+    /// Enter goes on with no question of yes or no, Escape goes back from each, and a click on the left button goes
     /// on.
     #[gtest]
     fn nobody_goes_on_by_habit() {

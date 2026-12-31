@@ -603,8 +603,9 @@ fn with_files(normal: &Snapshot) -> Snapshot {
     snapshot
 }
 
-/// The window after the direct connection was given up for this `reason`, and the JetKVM took over.
-fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
+/// The window after the direct connection was given up for this `reason`, with the button for the `remedy`, and
+/// the JetKVM took over.
+fn without_direct(normal: &Snapshot, reason: &str, remedy: &'static str) -> Snapshot {
     let mut snapshot = with_microphone(normal, Light::Off, None);
     snapshot.shortcuts = shortcuts(State::ThroughJetkvm);
     snapshot.ways = Some(Ways {
@@ -612,7 +613,7 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
         direct: WayState {
             name: "Disconnected",
             problem: Some(reason.into()),
-            remedy: Some("Reconnect"),
+            remedy: Some(remedy),
         },
         jetkvm: WayState {
             name: "In use",
@@ -635,6 +636,30 @@ fn next_launch(normal: &Snapshot) -> Snapshot {
 
 fn below_header(x: f32, y: f32) -> Pos2 {
     pos2(x, f32::from(HEADER) + y)
+}
+
+/// Draws why the direct way is not in use.
+fn draw_ways(
+    normal: &Snapshot,
+    write: impl Fn(&str, &Snapshot) -> eyre::Result<()>,
+) -> eyre::Result<()> {
+    let no_input = input_problem(GuestInput::default()).map(|problem| problem.reason);
+    for (what, reason, remedy) in [
+        ("", "Another viewer took over.", "Reconnect"),
+        ("-occupied", "laptop is connected.", "Reconnect"),
+        ("-unpaired", "not paired yet.", "Pair"),
+        (
+            "-locked",
+            "The computer requires a password.",
+            "Enter Password",
+        ),
+        ("-changed", "The password did not work.", "Enter Password"),
+        ("-no-input", no_input.unwrap_or_default(), "Reconnect"),
+    ] {
+        let snapshot = without_direct(normal, reason, remedy);
+        write(&format!("settings-ways{what}"), &snapshot)?;
+    }
+    Ok(())
 }
 
 fn draw_audio(
@@ -733,26 +758,18 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("computer-load", &[below_header(106.0, 474.0)], &normal)?;
         write("power", &[power], &normal)?;
-        write_at([312, 1660 + HEADER], "settings", &[settings], &normal)?;
+        // The groups below the first ones are out of sight in a smaller window.
+        let write_all = |what: &str, snapshot: &Snapshot| {
+            write_at([312, 1660 + HEADER], what, &[settings], snapshot)
+        };
+        write_all("settings", &normal)?;
         write(
             "settings-keyboard",
             &[settings],
             &snapshot(State::ThroughJetkvm, start),
         )?;
         write("settings-launch", &[settings], &next_launch(&normal))?;
-        let taken = without_direct(&normal, "Another viewer took over.");
-        write("settings-ways", &[settings], &taken)?;
-        let occupied = without_direct(&normal, "laptop is connected.");
-        write("settings-ways-occupied", &[settings], &occupied)?;
-        let mut unpaired = without_direct(&normal, "not paired yet.");
-        if let Some(ways) = &mut unpaired.ways {
-            ways.direct.remedy = Some("Pair");
-        }
-        write("settings-ways-unpaired", &[settings], &unpaired)?;
-        if let Some(problem) = input_problem(GuestInput::default()) {
-            let refused = without_direct(&normal, problem.reason);
-            write("settings-ways-no-input", &[settings], &refused)?;
-        }
+        draw_ways(&normal, write_all)?;
         write("playing", &[], &plays)?;
         let on_the_button = [below_header(273.0, 106.0)];
         for (what, clicks, tvs) in [

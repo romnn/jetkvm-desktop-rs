@@ -88,6 +88,13 @@ opt-level = 3
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
 
+# Stretching a password goes over 64 MiB three times.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.dev.package.fec-rs]
 opt-level = 3
 
