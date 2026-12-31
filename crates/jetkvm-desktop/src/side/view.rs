@@ -51,6 +51,8 @@ const TABS_WITHOUT_POWER: [(Tab, &str); 2] =
 pub struct View {
     tab: Tab,
     metrics: Metrics,
+    /// Whether the menu bar asked for the panel with the TVs since the last frame.
+    shows_tvs: bool,
 }
 
 impl View {
@@ -58,6 +60,7 @@ impl View {
         Self {
             tab: Tab::Metrics,
             metrics: Metrics::default(),
+            shows_tvs: false,
         }
     }
 
@@ -82,8 +85,9 @@ impl View {
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
-        if self.metrics.tvs.asks(snapshot) {
-            self.show_tvs();
+        if self.metrics.tvs.asks(snapshot) | std::mem::take(&mut self.shows_tvs) {
+            self.select(Tab::Metrics);
+            self.metrics.tvs.open();
         }
         let has_power = snapshot.has_jetkvm || snapshot.machine.direct.is_some();
         self.tabs(ui, tabs, has_power, &palette);
@@ -120,7 +124,7 @@ impl View {
                 .request_repaint_after(SPAN.div_f32(pixels.max(1.0)));
         }
 
-        actions.extend(self.metrics.tvs.news(snapshot));
+        actions.extend(self.metrics.tvs.news());
         if let Some(question) = &snapshot.machine.question
             && let Some(send) = confirmation(ui.ctx(), question, &palette)
         {
@@ -132,10 +136,9 @@ impl View {
         actions
     }
 
-    /// Opens the panel with the TVs, whichever tab is open.
+    /// Opens the panel with the TVs in the next frame, whichever tab is open.
     pub fn show_tvs(&mut self) {
-        self.select(Tab::Metrics);
-        self.metrics.tvs.open();
+        self.shows_tvs = true;
     }
 
     fn select(&mut self, tab: Tab) {
@@ -673,19 +676,23 @@ mod tests {
         let context = egui::Context::default();
         crate::side::theme::dress(&context);
         let now = Instant::now();
-        let mut snapshot = preview::snapshot(State::Normal, now);
+        let snapshot = preview::snapshot(State::Normal, now);
         let mut view = View {
             tab: Tab::Settings,
             ..View::new()
         };
-        // Draws until nothing changes any more, as the viewer hears of each change.
+        // What the viewer was told last: whether it looks for TVs and at the metrics.
+        let mut told = (false, false);
+        // Draws until nothing changes any more.
         let mut draw = |view: &mut View, mut events: Vec<Event>| {
             let mut last = None;
             for _ in 0..3 {
                 last = tree(&context, std::mem::take(&mut events), |ui| {
                     for action in view.show(ui, &snapshot, now) {
-                        if let Action::LookForTvs(looks) = action {
-                            snapshot.looks_for_tvs = looks;
+                        match action {
+                            Action::LookForTvs(looks) => told.0 = looks,
+                            Action::LookAtMetrics(looks) => told.1 = looks,
+                            _ => {}
                         }
                     }
                 });
@@ -694,7 +701,7 @@ mod tests {
             let is_shown = nodes
                 .iter()
                 .any(|(_, node)| node.value() == Some("Looking for TVs"));
-            (nodes, is_shown, snapshot.looks_for_tvs)
+            (nodes, is_shown, told)
         };
         let click = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name| {
             let named = nodes.iter().find(|(_, node)| node.label() == Some(name));
@@ -712,21 +719,21 @@ mod tests {
         for _ in 0..2 {
             view.show_tvs();
             let (nodes, is_shown, looks) = draw(&mut view, vec![]);
-            expect_that!((is_shown, looks), eq((true, true)));
+            expect_that!((is_shown, looks), eq((true, (true, true))));
             let settings = click(&nodes, "Settings").or_fail()?;
             let (_, is_shown, looks) = draw(&mut view, vec![settings]);
-            expect_that!((is_shown, looks), eq((false, false)));
+            expect_that!((is_shown, looks), eq((false, (false, false))));
         }
         let (nodes, ..) = draw(&mut view, vec![]);
         let metrics = click(&nodes, "Metrics").or_fail()?;
         let (nodes, _, looks) = draw(&mut view, vec![metrics]);
-        expect_that!(looks, eq(false));
+        expect_that!(looks, eq((false, true)));
         let button = click(&nodes, crate::side::TVS).or_fail()?;
         let (_, is_shown, looks) = draw(&mut view, vec![button]);
-        expect_that!((is_shown, looks), eq((true, true)));
+        expect_that!((is_shown, looks), eq((true, (true, true))));
         let escape = crate::picker::preview::press(Key::Escape);
         let (_, is_shown, looks) = draw(&mut view, vec![escape]);
-        expect_that!((is_shown, looks), eq((false, false)));
+        expect_that!((is_shown, looks), eq((false, (false, true))));
         Ok(())
     }
 

@@ -63,11 +63,15 @@ impl<'a> Report<'a> {
         (self.events)(Event::Failed(failure));
     }
 
-    /// Waits until no TV plays the stream or is about to.
-    pub(crate) async fn none_plays(&self) {
+    /// Waits until no TV plays the stream, is about to, or waits for its PIN.
+    pub(crate) async fn idle(&self) {
         loop {
             let changed = self.changed.notified();
-            if self.state.borrow().status.playing.is_none() {
+            let is_idle = {
+                let status = &self.state.borrow().status;
+                status.playing.is_none() && status.pairing.is_none()
+            };
+            if is_idle {
                 return;
             }
             changed.await;

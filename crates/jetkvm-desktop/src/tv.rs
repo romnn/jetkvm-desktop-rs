@@ -177,6 +177,11 @@ impl Tv {
     pub fn take_news(&mut self) {
         if let Some(state) = self.news.lock().take() {
             let playing = state.playing();
+            let tv = |state: &State| state.playing().map(|playing| playing.tv.clone());
+            if playing.is_some() && tv(&state) != tv(&self.state) {
+                // Another attempt began, whichever way.
+                self.failure = None;
+            }
             self.outlet.watched.send_replace(playing.is_some());
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);
@@ -194,8 +199,7 @@ impl Tv {
         self.unforgotten = outcome.err();
     }
 
-    pub fn play(&mut self, tv: Device) {
-        self.failure = None;
+    pub fn play(&self, tv: Device) {
         if let Some(cast) = &self.cast {
             cast.play(tv);
         }

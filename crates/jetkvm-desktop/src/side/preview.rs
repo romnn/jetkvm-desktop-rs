@@ -410,7 +410,6 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         is_full: false,
         send_all_keys: false,
         hold_mouse: None,
-        looks_for_tvs: false,
         tv: tv::State::Off,
         tv_failure: None,
         tvs_unforgotten: None,
@@ -512,7 +511,6 @@ pub fn draw_frame(
 /// The window with two TVs, one of which asks for its PIN.
 pub fn with_tvs(normal: &Snapshot) -> Snapshot {
     Snapshot {
-        looks_for_tvs: true,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
             moonlight: None,
@@ -756,20 +754,16 @@ fn draw_the_side_window() -> eyre::Result<()> {
             write("settings-ways-no-input", &[settings], &refused)?;
         }
         write("playing", &[], &plays)?;
-        for (what, tvs) in [
-            ("pin", &with_tvs(&normal)),
-            ("playing", &plays),
-            ("failed", &fails),
-            ("looking", &looks),
+        let on_the_button = [below_header(273.0, 106.0)];
+        for (what, clicks, tvs) in [
+            // The question opens the panel by itself.
+            ("pin", &[][..], &with_tvs(&normal)),
+            ("playing", &on_the_button, &plays),
+            ("failed", &on_the_button, &fails),
+            ("looking", &on_the_button, &looks),
         ] {
-            let on_the_button = [below_header(273.0, 106.0)];
-            write(&format!("tvs-{what}"), &on_the_button, tvs)?;
-            write_at(
-                LEAST_SIZE,
-                &format!("tvs-{what}-smallest"),
-                &on_the_button,
-                tvs,
-            )?;
+            write(&format!("tvs-{what}"), clicks, tvs)?;
+            write_at(LEAST_SIZE, &format!("tvs-{what}-smallest"), clicks, tvs)?;
         }
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
         write("settings-files", &[settings], &with_files(&normal))?;

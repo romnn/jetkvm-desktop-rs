@@ -23,6 +23,8 @@ const PIN_DIGITS: usize = 4;
 #[derive(Default)]
 pub struct Tvs {
     is_open: bool,
+    /// Whether the viewer was told last that it is open.
+    told: bool,
     /// The TV's question for a PIN that opened the panel last.
     asked: Option<PinRequest>,
 }
@@ -45,9 +47,10 @@ impl Tvs {
         std::mem::replace(&mut self.asked, request) != request && request.is_some()
     }
 
-    /// What the viewer has to do as the panel was opened or closed, until it does.
-    pub fn news(&self, snapshot: &Snapshot) -> Option<Action> {
-        (self.is_open != snapshot.looks_for_tvs).then_some(Action::LookForTvs(self.is_open))
+    /// What the viewer has to do as the panel was opened or closed.
+    pub fn news(&mut self) -> Option<Action> {
+        let was_told = std::mem::replace(&mut self.told, self.is_open);
+        (was_told != self.is_open).then_some(Action::LookForTvs(self.is_open))
     }
 
     /// Draws the button in `rect`, and the panel while it is open.
@@ -77,7 +80,6 @@ impl Tvs {
         write(ui, rect.center(), middle, theme::TV, Face::Icon, 19.0, ink);
 
         let was_open = self.is_open;
-        let room = ui.ctx().content_rect().bottom() - rect.bottom();
         Popup::from_response(&response)
             .open_bool(&mut self.is_open)
             .align(RectAlign::BOTTOM_END)
@@ -86,12 +88,7 @@ impl Tvs {
             .frame(floating(palette).corner_radius(14))
             .show(|ui| {
                 ui.set_width(WIDTH);
-                egui::ScrollArea::vertical()
-                    .max_height(room - 40.0)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        panel(ui, snapshot, &palette.on_floating(), actions);
-                    });
+                panel(ui, snapshot, &palette.on_floating(), actions);
             });
         if response.clicked() {
             self.is_open = !was_open;
@@ -101,15 +98,13 @@ impl Tvs {
 
 /// One line of the panel.
 enum Line<'a> {
-    /// Where the user enters the PIN that the TV of this request shows.
-    Pin(PinRequest),
     /// A TV, and how far it is if it is the one that plays.
     Tv(&'a Tv, Option<Stage>),
     Looking,
     Forget,
 }
 
-/// Shows what is to be known and the PIN to enter before the TVs, as those can be many.
+/// Shows the TVs, and above them what the user has to see: the TVs can be many, and scroll.
 fn panel(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
     heading(ui, TVS, palette);
     let unforgotten = snapshot.tvs_unforgotten.as_ref();
@@ -124,15 +119,29 @@ fn panel(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
         note(ui, &text, palette);
         ui.add_space(8.0);
     }
+    if let tv::State::On(status) = &snapshot.tv
+        && let Some(request) = status.pairing
+    {
+        for row in rows(ui, 1, palette) {
+            name(ui, row, PIN, palette);
+            if let Some(pin) = pin(ui, row, request, palette) {
+                actions.push(Action::EnterPin { request, pin });
+            }
+        }
+        ui.add_space(8.0);
+    }
+    let room = ui.ctx().content_rect().bottom() - ui.cursor().top();
+    egui::ScrollArea::vertical()
+        .max_height(room - 40.0)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| list(ui, lines, palette, actions));
+    ui.add_space(16.0);
+}
+
+fn list(ui: &mut Ui, lines: Vec<Line<'_>>, palette: &Palette, actions: &mut Vec<Action>) {
     let places = rows(ui, lines.len(), palette);
     for (line, row) in lines.into_iter().zip(places) {
         match line {
-            Line::Pin(request) => {
-                name(ui, row, PIN, palette);
-                if let Some(pin) = pin(ui, row, request, palette) {
-                    actions.push(Action::EnterPin { request, pin });
-                }
-            }
             Line::Tv(tv, stage) => {
                 let (label, action) = match stage {
                     Some(Stage::Connecting) => ("Cancel", Action::StopTv),
@@ -165,7 +174,6 @@ fn panel(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
             }
         }
     }
-    ui.add_space(16.0);
 }
 
 fn name(ui: &Ui, row: Rect, name: &str, palette: &Palette) {
@@ -193,8 +201,7 @@ fn lines(status: &Status) -> Vec<Line<'_>> {
         let playing = playing.filter(|playing| playing.tv.id == tv.id);
         Line::Tv(tv, playing.map(|playing| playing.stage))
     });
-    let mut lines: Vec<_> = status.pairing.map(Line::Pin).into_iter().collect();
-    lines.extend(tvs);
+    let mut lines: Vec<_> = tvs.collect();
     if status.found.is_empty() && playing.is_none() {
         lines.push(Line::Looking);
     }

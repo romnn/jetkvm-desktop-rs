@@ -96,8 +96,6 @@ pub struct Snapshot {
     pub send_all_keys: bool,
     /// Whether the manual "Hold the mouse" switch is on, or `None` when relative mouse is unavailable.
     pub hold_mouse: Option<bool>,
-    /// Whether the viewer looks for TVs, as it does while their panel is open.
-    pub looks_for_tvs: bool,
     pub tv: tv::State,
     /// Why the TV that was to play last does not.
     pub tv_failure: Option<Failure>,

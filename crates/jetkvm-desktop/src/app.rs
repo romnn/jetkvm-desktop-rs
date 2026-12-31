@@ -1118,7 +1118,6 @@ impl App {
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
             hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
-            looks_for_tvs: self.tv.is_looked_at(),
             tv: self.tv.state().clone(),
             tv_failure: self.tv.failure().cloned(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),

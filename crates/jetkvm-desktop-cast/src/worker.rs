@@ -114,8 +114,8 @@ fn forget(claim: &mut Claim, identity: &Path, pairings: &Pairings) -> Result<(),
     moonlight::forget(identity).and(others)
 }
 
-/// Follows the commands until the TVs are not to be served any more, as nobody looks at them and none
-/// plays; returns whether it is because the user forgets them.
+/// Follows the commands until the TVs are not to be served any more, as nobody looks at them and they are
+/// idle; returns whether it is because the user forgets them.
 async fn follow(
     report: &Report<'_>,
     found: &Found,
@@ -128,7 +128,7 @@ async fn follow(
             // First, so that a TV the user picked just before is not left out.
             biased;
             command = commands.recv() => command,
-            () = report.none_plays(), if !looks => return false,
+            () = report.idle(), if !looks => return false,
         };
         let order = match command {
             Some(Command::EnterPin { request, pin }) => {
