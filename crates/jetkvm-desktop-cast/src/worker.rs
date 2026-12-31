@@ -149,6 +149,9 @@ async fn follow(
             Some(Command::ForgetTvs) => return true,
             Some(Command::Look(now)) => {
                 looks = now;
+                if !looks {
+                    report.dismiss_pin();
+                }
                 continue;
             }
             None => return false,
@@ -214,6 +217,27 @@ mod tests {
             following.as_mut().poll(&mut context),
             eq(Poll::Ready(false))
         );
+        Ok(())
+    }
+
+    /// Whoever closes the panel instead of entering the PIN is done with that TV.
+    #[tokio::test]
+    async fn looking_away_dismisses_the_pin() -> googletest::Result<()> {
+        let events = |_| ();
+        let report = Report::new(&events);
+        let found = Found::default();
+        let (orders, _ordered) = mpsc::unbounded_channel();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let (is_to_forget, pin) =
+            tokio::join!(follow(&report, &found, orders, &mut received), async {
+                let look_away = async {
+                    // Once the question is there
+                    tokio::task::yield_now().await;
+                    commands.send(Command::Look(false)).ok();
+                };
+                tokio::join!(biased; report.ask_pin(), look_away).0
+            });
+        assert_that!((is_to_forget, pin), eq(&(false, None)));
         Ok(())
     }
 }

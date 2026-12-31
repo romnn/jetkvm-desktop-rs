@@ -101,6 +101,14 @@ impl<'a> Report<'a> {
         pin.await.ok()
     }
 
+    /// Takes back the question for a PIN if it is all that is going on, as the user does not answer it.
+    pub(crate) fn dismiss_pin(&self) {
+        let mut state = self.state.borrow_mut();
+        if state.status.playing.is_none() {
+            state.entered = None;
+        }
+    }
+
     /// Hands over the PIN the user entered for `request`, if that still waits for it.
     pub(crate) fn enter_pin(&self, request: PinRequest, pin: String) {
         if self.state.borrow().status.pairing != Some(request) {
