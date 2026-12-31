@@ -815,7 +815,7 @@ impl Link<'_> {
             match tokio::task::spawn_blocking(move || file.read()).await? {
                 Ok(password) => {
                     self.show(Status::Connecting { failure: None })?;
-                    match try_password(device, &password).await {
+                    match try_password(device, Zeroizing::new(password)).await {
                         // A device locks its logins after a few wrong ones, so the file has no other try.
                         Err(LoginError::Refused(refusal)) => {
                             self.password_file = None;
@@ -836,7 +836,7 @@ impl Link<'_> {
             })?;
             let password = answer.await?;
             self.show(Status::Connecting { failure: None })?;
-            match try_password(device, &password).await {
+            match try_password(device, password).await {
                 Err(LoginError::Refused(refusal)) => {
                     self.wait_out(&refusal).await?;
                     reason = match refusal {
@@ -1133,8 +1133,11 @@ async fn needs_h264(needed: &mut watch::Receiver<bool>) -> Result<(), watch::err
 }
 
 /// Logs in to `device` with a `password`, unless that was removed there and no login is needed any more.
-async fn try_password(device: &Endpoint, password: &str) -> Result<Option<Login>, LoginError> {
-    match auth::login(device, password).await {
+async fn try_password(
+    device: &Endpoint,
+    password: Zeroizing<String>,
+) -> Result<Option<Login>, LoginError> {
+    match auth::login(device, &password).await {
         Err(LoginError::NoPassword) => Ok(None),
         outcome => outcome.map(Some),
     }
