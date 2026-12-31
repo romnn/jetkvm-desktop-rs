@@ -3,6 +3,7 @@
 //! See [ADR 38](../../../../adr/0038-each-side-knows-the-other-by-its-key.md).
 
 mod folder;
+mod key;
 mod keyring;
 
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::{Code, PublicKey};
 
 pub use self::folder::{Change, ChosenDisplay, Folder, PairedComputer};
+pub use self::key::{Key, KeyFile, Locked, StaysLocked, Unlocked};
 pub use self::keyring::{Failure, Keyring};
 
 /// What made the key of a computer known to this viewer.

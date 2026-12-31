@@ -17,6 +17,7 @@ use super::command;
 use super::console::{self, Ending, RawConsole};
 use crate::config::Target;
 use crate::guest::Services;
+use crate::terminal_password;
 
 /// How long the device may take to say that the target offers a terminal.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,7 +47,7 @@ pub fn run(
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eyre::bail!("A terminal is required on stdin and stdout.");
     }
-    let session = command::open(target, Some(&command::on_terminal), take_over, runtime)
+    let session = command::open(target, terminal_password::prompt(), take_over, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = runtime.block_on(attach(&session));
     session.close();

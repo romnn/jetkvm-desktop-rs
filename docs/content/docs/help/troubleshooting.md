@@ -136,6 +136,37 @@ It has to be that of the computer itself, such as `office`.
 In the settings file, `address` is only for a JetKVM.
 Write the address of the computer as `direct` instead.
 
+### "Enter the viewer's password"
+
+Somebody set [a password for the viewer]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}) on this computer.
+It is not the one that another computer asks for.
+
+- **"The password did not open the key":** type it once more.
+  If it is certainly right, the key file is damaged, and only a backup of it helps.
+  Nobody can recover a password that you forgot, but you can [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
+- **"This key asks for more memory than the viewer allows":** another program encrypted the file, or a newer version of the viewer, or it is damaged.
+  Keep it until you know which.
+  Use the newer version, or decrypt the file with [age](https://age-encryption.org) and set the password with `jetkvm-desktop --set-password`.
+- **"The viewer on this computer has a password, which this command asks for on a terminal":** the command cannot run unattended while there is one.
+
+### "The key of this viewer in … does not work"
+
+The viewer does not start with such a file, not even for a JetKVM, and never replaces it.
+
+- **"Other users can get at it":** as the message says, `chmod 600` ends that.
+  Whoever read the key meanwhile can act as this viewer, so consider a new one.
+- **"It is a link to a file that is not there":** put that file back, or delete the link for a new key.
+- **"It is damaged" or "not a private key":** put the file back from a backup.
+  Without one, [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}) as with a forgotten password.
+- **Another reason,** such as that there was no key yet and the disk is full, comes from the system.
+  Where no key could be made, the viewer starts all the same, and connects only to a JetKVM.
+
+### "… is a link, and a password would change nothing where it leads"
+
+`--set-password` and `--remove-password` change only a file that is itself in [the viewer's folder]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}).
+Otherwise the key would stay unencrypted at the other place.
+Move the file there in place of the link, and run the command again.
+
 ### "Enter the password of office"
 
 The owner of `office` set [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}).

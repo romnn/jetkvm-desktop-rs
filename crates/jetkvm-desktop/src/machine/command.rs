@@ -14,12 +14,12 @@ use jetkvm_desktop_client::session::{
     SessionOptions, VideoCodecs,
 };
 use tokio::sync::mpsc;
-use zeroize::Zeroizing;
 
 use super::{question, terminal};
 use crate::config::{Config, Target};
 use crate::pairing::{Failure, Keyring, PairOptions};
 use crate::password_file::PasswordFile;
+use crate::terminal_password::{self, Prompt};
 
 /// Powers the computer behind a JetKVM, or opens the computer's shell.
 ///
@@ -83,14 +83,6 @@ struct ActionOptions {
     /// Sends without asking, which is required without a terminal.
     #[arg(long)]
     yes: bool,
-}
-
-/// Asks for a password with this text, and returns what the user typed.
-pub(super) type Prompt<'a> = &'a dyn Fn(&str) -> std::io::Result<Zeroizing<String>>;
-
-/// Asks on the terminal, and shows nothing of what is typed.
-pub(super) fn on_terminal(text: &str) -> std::io::Result<Zeroizing<String>> {
-    rpassword::prompt_password(text).map(Zeroizing::new)
 }
 
 /// A power action, as the command line names it.
@@ -201,7 +193,7 @@ fn act(
     if yes && action == MachineAction::Wake && device.is_none() {
         eyre::bail!("wake with --yes needs --device to name the computer");
     }
-    let prompt = interactive.then_some(&on_terminal as Prompt<'_>);
+    let prompt = terminal_password::prompt().filter(|_| interactive);
     let session = open(target, prompt, false, runtime)
         .wrap_err_with(|| format!("connecting to {} failed", target.route.name))?;
     let result = confirm_and_send(action, target, yes, device, &session, runtime);
@@ -351,8 +343,7 @@ fn ask_for_password(name: &str, prompt: Option<Prompt<'_>>) -> eyre::Result<Pass
     let Some(prompt) = prompt else {
         eyre::bail!("the computer requires a password, which this command asks for on a terminal");
     };
-    let typed = prompt(&format!("Password for viewers of {name}: "))
-        .wrap_err("reading the password failed")?;
+    let typed = terminal_password::ask(prompt, &format!("Password for viewers of {name}: "))?;
     Ok(Password::new(&typed)?)
 }
 
@@ -390,8 +381,8 @@ fn log_in(
              connection, or asks for on a terminal"
         );
     };
-    let password = prompt(&format!("Password for the JetKVM at {device}: "))
-        .wrap_err("reading the password failed")?;
+    let text = format!("Password for the JetKVM at {device}: ");
+    let password = terminal_password::ask(prompt, &text)?;
     log_in(&password).wrap_err("logging in failed")
 }
 
@@ -507,6 +498,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
 
     fn offers(extension: Option<Extension>, names: &[&str]) -> Vec<Offer> {
         Power {
@@ -598,7 +590,8 @@ mod tests {
         let asked = Cell::new(0);
         let types = |text: &'static str| {
             let asked = &asked;
-            move |_: &str| {
+            move |question: &str| {
+                expect_that!(question, eq("Password for viewers of office: "));
                 asked.set(asked.get() + 1);
                 Ok(Zeroizing::new(text.into()))
             }

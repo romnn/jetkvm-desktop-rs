@@ -1,4 +1,5 @@
-//! The question for the password of the JetKVM, and the field in which any password is entered.
+//! The questions for the password of the JetKVM and for that of this viewer, and the field in which any
+//! password is entered.
 
 use std::fmt;
 
@@ -7,14 +8,15 @@ use egui::{Align2, CornerRadius, Id, Key, Rect, Sense, Stroke, Ui, vec2};
 use zeroize::Zeroizing;
 
 use super::{FIELD, NOTE, accented, buttons, escaped, frame, middle, paragraph, press, push};
-use crate::side::snapshot::capitalized;
+use crate::pairing::StaysLocked;
+use crate::side::snapshot::{capitalized, sentence};
 use crate::side::theme::{Face, Palette};
 
 /// The size of what the user types, and the space beside it.
 const LETTER: f32 = 17.0;
 const PADDING: f32 = 16.0;
 
-/// What stands in the question for a password, which goes on until the JetKVM has let this viewer in.
+/// What stands in the question for a password, which goes on until that was right.
 #[derive(Clone)]
 pub enum Password {
     /// The user has typed this much of one.
@@ -59,15 +61,15 @@ pub(super) enum Entry {
     Cancelled,
 }
 
-/// What the JetKVM says to a password.
+/// What whoever checks a password says to one.
 #[derive(Debug, Clone)]
 pub enum Gate {
     /// It takes one, and `reason` says why the last one did not do.
     Open { reason: Option<String> },
     /// It takes none for now, for this reason.
     Shut { reason: String },
-    /// It checks one.
-    Checking,
+    /// It checks one, and the question says this meanwhile.
+    Checking { meanwhile: &'static str },
 }
 
 impl Password {
@@ -82,7 +84,7 @@ impl Password {
         )
     }
 
-    /// Whether the JetKVM checks a password from here.
+    /// Whether a password from here is checked.
     pub fn is_checking(&self) -> bool {
         matches!(self, Self::Checking { .. })
     }
@@ -94,8 +96,8 @@ impl Password {
         }
     }
 
-    /// Asks in the middle of the window, in the colors of `palette`; returns the password once the user
-    /// has entered it.
+    /// Asks for the password of the JetKVM in the middle of the window, in the colors of `palette`; returns
+    /// it once the user has entered it.
     pub fn show(
         &mut self,
         context: &egui::Context,
@@ -143,7 +145,7 @@ impl Password {
                 reason: Some(reason),
             }
             | Gate::Shut { reason } => (capitalized(reason), palette.trouble_ink),
-            Gate::Checking => ("Connecting…".to_owned(), quiet),
+            Gate::Checking { meanwhile } => ((*meanwhile).to_owned(), quiet),
         };
         let top = ui.cursor().top();
         ui.add_space(10.0);
@@ -228,6 +230,60 @@ impl Password {
     }
 }
 
+/// The question for the password of this viewer, which stands until its key is open.
+pub struct Unlocking {
+    password: Password,
+    gate: Gate,
+}
+
+impl Unlocking {
+    pub fn new() -> Self {
+        Self {
+            password: Password::default(),
+            gate: Gate::Open { reason: None },
+        }
+    }
+
+    /// Asks in the middle of the window, in the colors of `palette`; returns the password once the user
+    /// has entered it, and says from then on that it is checked.
+    pub fn show(
+        &mut self,
+        context: &egui::Context,
+        palette: &Palette,
+    ) -> Option<Zeroizing<String>> {
+        let Self { password, gate } = self;
+        let id = Id::unique("viewer password");
+        let entry = frame(context, id, "Enter the viewer's password", palette, |ui| {
+            let form = Form {
+                gate,
+                hint: "Set on this computer with --set-password.",
+                verb: "Unlock",
+                can_cancel: false,
+            };
+            password.ask(ui, id, &form, palette)
+        });
+        let Some(Entry::Sent(typed)) = entry else {
+            return None;
+        };
+        self.gate = Gate::Checking {
+            meanwhile: "Checking…",
+        };
+        Some(typed)
+    }
+
+    /// Asks once more, unless no password can open the key.
+    pub fn refuse(&mut self, why: &StaysLocked) {
+        self.password.checked();
+        let reason = sentence(&why.to_string());
+        self.gate = match why {
+            StaysLocked::NotOpened => Gate::Open {
+                reason: Some(reason),
+            },
+            StaysLocked::TooMuchMemory | StaysLocked::Damaged(_) => Gate::Shut { reason },
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::text::CCursorRange;
@@ -284,7 +340,8 @@ mod tests {
             window.password,
             matches_pattern!(Password::Checking { letters: eq(&12) })
         );
-        expect_that!(window.enter(&Gate::Checking, "more"), none());
+        let checking = Gate::Checking { meanwhile: "" };
+        expect_that!(window.enter(&checking, "more"), none());
 
         window.password.checked();
         let wrong = Gate::Open {
@@ -325,5 +382,34 @@ mod tests {
         window.show(&shut, vec![]);
         expect_that!(window.enter(&shut, "open sesame"), none());
         expect_that!(window.password.has_begun(), eq(false));
+    }
+
+    /// The question for the password of this viewer is there until the key is open: it takes another one
+    /// after one that did not open it, and none while it checks one or once nobody can open the key.
+    #[gtest]
+    fn the_viewer_asks_until_its_key_is_open() {
+        let pages = Pages::new();
+        let mut question = Unlocking::new();
+        let palette = Palette::of(Theme::Light);
+        let show = |question: &mut Unlocking, events| {
+            pages.show(events, |ui| question.show(ui.ctx(), &palette))
+        };
+        let enter = |question: &mut Unlocking, text: &str| {
+            // The field gets the keyboard.
+            for _ in 0..3 {
+                show(question, vec![]);
+            }
+            show(question, vec![Event::Text(text.into())]);
+            let entered = show(question, vec![press(Key::Enter)]);
+            entered.map(|entered| entered.to_string())
+        };
+        expect_that!(enter(&mut question, "tulip"), some(eq("tulip")));
+        expect_that!(enter(&mut question, "rose"), none());
+
+        question.refuse(&StaysLocked::NotOpened);
+        expect_that!(enter(&mut question, "rose"), some(eq("rose")));
+
+        question.refuse(&StaysLocked::TooMuchMemory);
+        expect_that!(enter(&mut question, "tulip"), none());
     }
 }

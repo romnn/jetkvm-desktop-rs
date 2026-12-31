@@ -118,7 +118,8 @@ impl Waiting {
     /// whether the session's task has something new to act on.
     fn admit(&mut self, message: ClientMessage, now: Instant) -> bool {
         if !self.open {
-            tracing::debug!(?message, "input outside a ready session dropped");
+            // Without what it was, as somebody may type a password meanwhile.
+            tracing::debug!("input outside a ready session dropped");
             return false;
         }
         let motion = match &message {

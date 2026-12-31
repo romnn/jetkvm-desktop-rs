@@ -95,6 +95,10 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# So does opening the key of the viewer, over 256 MiB.
+[profile.dev.package.scrypt]
+opt-level = 3
+
 [profile.dev.package.fec-rs]
 opt-level = 3
 

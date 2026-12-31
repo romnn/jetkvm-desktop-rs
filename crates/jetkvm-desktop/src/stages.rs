@@ -1,5 +1,6 @@
-//! The app in its one event loop: the window that asks for the machine, unless one is named, then the
-//! viewer, and from there the list again or the viewer of another computer.
+//! The app in its one event loop: the question for the password of this viewer if it has one, the window that
+//! asks for the machine, unless one is named, then the viewer, and from there the list again or the viewer of
+//! another computer.
 //!
 //! Between stages the old computer lets go of the input and the app waits for outstanding writes.
 //! Beside a viewer, the list can open once more, to add a computer.
@@ -28,7 +29,8 @@ use crate::config::{Config, READING, Target, Writer};
 use crate::drawing::Ended;
 use crate::graphics::Devices;
 use crate::machine::{Menu, MenuPick, Picked};
-use crate::picker::{self, Next, Picker, Purpose, Selection};
+use crate::pairing::{Key, Locked, Unlocked};
+use crate::picker::{self, Next, Picker, Purpose, Selection, Unlock};
 use crate::tasks::Tasks;
 use crate::unfinished::Unfinished;
 use crate::{Options, UserEvent, WindowGone, WindowProxy, keymap};
@@ -36,13 +38,12 @@ use crate::{Options, UserEvent, WindowGone, WindowProxy, keymap};
 /// One deadline covers the tasks of a stage and the writes that can outlive them.
 const PATIENCE: Duration = Duration::from_secs(2);
 
-/// Shows the screen of `target` until the user closes the viewer, or of the machine they pick when
-/// there is none.
+/// Shows the screen of the machine that the `options` name until the user closes the viewer, or of the one
+/// they pick when there is none, once the `key` of this viewer is open.
 pub fn run(
     event_loop: EventLoop<Envelope>,
-    target: Option<Target>,
+    key: Key,
     options: &Options,
-    config: Config,
     runtime: &tokio::runtime::Runtime,
 ) -> eyre::Result<()> {
     let events = event_loop.create_proxy();
@@ -66,10 +67,9 @@ pub fn run(
         },
         stages: Cell::new(0),
     };
-    let config = Arc::new(config);
-    let stage = match target {
-        Some(target) => start.viewer(Selection::of(target), config)?,
-        None => Stage::List(Box::new(start.list(Purpose::Start { left: None }, config))),
+    let stage = match key {
+        Key::Open(unlocked) => start.first(unlocked)?,
+        Key::Locked(locked) => start.locked(locked),
     };
     let mut stages = Stages {
         stage,
@@ -126,11 +126,18 @@ struct Stages<'a> {
 }
 
 enum Stage {
+    /// The key of this viewer takes the password first, so there is no computer yet.
+    Locked(Box<Door>),
     List(Box<List>),
     View(Box<Viewer>),
     Leaving(Box<Leaving>),
     /// None, as the app ends.
     Over,
+}
+
+struct Door {
+    id: StageId,
+    unlock: Unlock,
 }
 
 struct List {
@@ -174,7 +181,15 @@ impl Stage {
         match self {
             Self::List(list) => Some(list),
             Self::View(viewer) => viewer.adding.as_mut(),
-            Self::Leaving(_) | Self::Over => None,
+            Self::Locked(_) | Self::Leaving(_) | Self::Over => None,
+        }
+    }
+
+    /// Returns the question for the password of this viewer, while its window has this `id`.
+    fn door(&mut self, id: WindowId) -> Option<&mut Unlock> {
+        match self {
+            Self::Locked(door) => Some(&mut door.unlock).filter(|unlock| unlock.is(id)),
+            _ => None,
         }
     }
 }
@@ -200,6 +215,27 @@ impl Start<'_> {
             sent.map_err(|_| WindowGone)
         });
         (id, proxy)
+    }
+
+    fn locked(&self, locked: Locked) -> Stage {
+        let (id, proxy) = self.stage();
+        let Resources {
+            devices, clipboard, ..
+        } = self.resources.clone();
+        let unlock = Unlock::new(locked, devices, clipboard, self.runtime.clone(), proxy);
+        Stage::Locked(Box::new(Door { id, unlock }))
+    }
+
+    /// Returns the viewer of the machine that the command line names, or else the list.
+    fn first(&self, unlocked: Unlocked) -> eyre::Result<Stage> {
+        let config = self.options.config(unlocked)?;
+        let target = self.options.target(&config)?;
+        let config = Arc::new(config);
+        if let Some(target) = target {
+            return self.viewer(Selection::of(target), config);
+        }
+        let list = self.list(Purpose::Start { left: None }, config);
+        Ok(Stage::List(Box::new(list)))
     }
 
     fn list(&self, purpose: Purpose, config: Arc<Config>) -> List {
@@ -243,8 +279,9 @@ impl Stages<'_> {
     /// Goes where the user wants to go.
     fn go(&mut self, event_loop: &ActiveEventLoop, go: Go) {
         match (go, &mut self.stage) {
-            (Go::Quit, _) => self.quit(),
-            (_, Stage::Leaving(_) | Stage::Over) | (Go::ToList, Stage::List(_)) => {}
+            (Go::Quit, _) => self.quit(event_loop),
+            (_, Stage::Locked(_) | Stage::Leaving(_) | Stage::Over)
+            | (Go::ToList, Stage::List(_)) => {}
             (Go::To(identity), Stage::View(viewer)) => {
                 if !viewer.app.computers().is_current(&identity)
                     && let Some(target) = viewer.app.config().connections().entry(&identity)
@@ -255,7 +292,7 @@ impl Stages<'_> {
             }
             (Go::To(identity), Stage::List(list)) => {
                 let next = list.picker.go_to(&identity);
-                self.go_on(next);
+                self.go_on(event_loop, next);
             }
             (Go::Add, _) => self.add(event_loop),
             (Go::ToList, Stage::View(_)) => self.leave(To::List),
@@ -263,11 +300,11 @@ impl Stages<'_> {
     }
 
     /// Goes on with what came of the window that asks for the machine.
-    fn go_on(&mut self, next: Next) {
+    fn go_on(&mut self, event_loop: &ActiveEventLoop, next: Next) {
         match (next, &mut self.stage) {
             (Next::Ask, _) => {}
             (Next::Close, Stage::View(viewer)) => viewer.adding = None,
-            (Next::Close, _) => self.quit(),
+            (Next::Close, _) => self.quit(event_loop),
             (Next::Connect(selection), Stage::View(viewer))
                 if viewer
                     .app
@@ -281,13 +318,31 @@ impl Stages<'_> {
     }
 
     /// Leaves the app, also where the user is on the way to a computer.
-    fn quit(&mut self) {
-        if let Stage::Leaving(leaving) = &mut self.stage {
-            leaving.windows.hide();
-            leaving.to.send_replace(To::Out);
-        } else {
-            self.leave(To::Out);
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        match &mut self.stage {
+            Stage::Leaving(leaving) => {
+                leaving.windows.hide();
+                leaving.to.send_replace(To::Out);
+            }
+            // Nothing was begun that has to end first.
+            Stage::Locked(_) => {
+                self.stage = Stage::Over;
+                event_loop.exit();
+            }
+            Stage::List(_) | Stage::View(_) | Stage::Over => self.leave(To::Out),
         }
+    }
+
+    /// Goes on with the key open, to the list in the window of the question or to the viewer.
+    fn enter(&mut self, event_loop: &ActiveEventLoop, unlocked: Unlocked) {
+        let Stage::Locked(door) = std::mem::replace(&mut self.stage, Stage::Over) else {
+            return;
+        };
+        let mut stage = self.start.first(unlocked);
+        if let Ok(Stage::List(list)) = &mut stage {
+            list.picker.take_window(door.unlock.into_window());
+        }
+        self.begin(event_loop, stage, Windows::default());
     }
 
     /// Takes the viewer or the list out of the app, and goes on to where `to` says once it has ended.
@@ -311,7 +366,7 @@ impl Stages<'_> {
                 };
                 (id, config, left, tasks)
             }
-            stage @ (Stage::Leaving(_) | Stage::Over) => {
+            stage @ (Stage::Locked(_) | Stage::Leaving(_) | Stage::Over) => {
                 self.stage = stage;
                 return;
             }
@@ -422,6 +477,7 @@ impl Stages<'_> {
     /// Opens the window of the stage, unless it is open.
     fn open(&mut self, event_loop: &ActiveEventLoop, last: Windows) -> eyre::Result<()> {
         match &mut self.stage {
+            Stage::Locked(door) => door.unlock.open(event_loop)?,
             Stage::List(stage) => {
                 #[cfg(target_os = "linux")]
                 if let Some(files) = &self.files {
@@ -491,13 +547,19 @@ impl Stages<'_> {
                 UserEvent::Forgotten => picker.read_again(),
                 UserEvent::Read(number, config) => {
                     let next = picker.on_read(number, config);
-                    self.go_on(next);
+                    self.go_on(event_loop, next);
                 }
                 event => tracing::debug!(?event, "an event that the list has no use for"),
             }
             return;
         }
         match (&mut self.stage, event) {
+            (Stage::Locked(door), event) if door.id == id => match event {
+                UserEvent::Redraw => door.unlock.redraw(),
+                UserEvent::Unlocked(Ok(unlocked)) => self.enter(event_loop, unlocked),
+                UserEvent::Unlocked(Err(why)) => door.unlock.refuse(&why),
+                event => tracing::debug!(?event, "an event that the question has no use for"),
+            },
             (Stage::View(viewer), event) if viewer.id == id => {
                 if let Some(go) = viewer.app.user_event(event_loop, event) {
                     self.go(event_loop, go);
@@ -514,6 +576,15 @@ impl Stages<'_> {
     /// Carries on after the thread of a window has `ended`, which it also does by itself.
     fn on_window_ended(&mut self, event_loop: &ActiveEventLoop, ended: Ended) {
         let id = ended.window.id();
+        if let Some(unlock) = self.stage.door(id) {
+            unlock.lose_window();
+            // One that lost its surface gets it back with a new window.
+            let opened = match ended.failure {
+                Some(err) => Err(err),
+                None => unlock.open(event_loop),
+            };
+            return self.end_after_failure(event_loop, opened);
+        }
         if let Some(list) = self.stage.list().filter(|list| list.picker.is(id)) {
             list.picker.lose_window();
             // One that lost its surface gets it back with a new window.
@@ -531,7 +602,7 @@ impl Stages<'_> {
         match &mut self.stage {
             Stage::View(viewer) => viewer.app.lose_side(event_loop, &ended),
             Stage::Leaving(leaving) => leaving.windows.lose(&ended),
-            Stage::List(_) | Stage::Over => {}
+            Stage::Locked(_) | Stage::List(_) | Stage::Over => {}
         }
     }
 }
@@ -616,7 +687,9 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             Envelope::WindowEnded(ended) => self.on_window_ended(event_loop, ended),
             Envelope::Access(event) => {
                 let id = event.window_id;
-                if let Some(list) = self.stage.list().filter(|list| list.picker.is(id)) {
+                if let Some(unlock) = self.stage.door(id) {
+                    unlock.on_access(event.window_event);
+                } else if let Some(list) = self.stage.list().filter(|list| list.picker.is(id)) {
                     list.picker.on_access(event.window_event);
                 } else if let Stage::View(viewer) = &mut self.stage {
                     viewer.app.on_access(event);
@@ -646,10 +719,16 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(unlock) = self.stage.door(id) {
+            if unlock.on_window_event(&event) {
+                self.quit(event_loop);
+            }
+            return;
+        }
         let list = self.stage.list().filter(|list| list.picker.is(id));
         if let Some(List { picker, .. }) = list {
             let next = picker.on_window_event(&event);
-            self.go_on(next);
+            self.go_on(event_loop, next);
         } else if let Stage::View(viewer) = &mut self.stage {
             if let Some(go) = viewer.app.window_event(event_loop, id, event) {
                 self.go(event_loop, go);
@@ -659,7 +738,7 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
                 .windows
                 .on_event(id, &event, &mut leaving.unfinished)
         {
-            self.quit();
+            self.quit(event_loop);
         }
     }
 
@@ -675,14 +754,20 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
         }
         if let Some(list) = self.stage.list() {
             let next = list.picker.draw_if_due();
-            self.go_on(next);
+            self.go_on(event_loop, next);
+        }
+        if let Stage::Locked(door) = &mut self.stage
+            && door.unlock.draw_if_due()
+        {
+            self.quit(event_loop);
         }
         let list = self.stage.list().and_then(|list| list.picker.redraw_at());
-        let viewer = match &self.stage {
+        let stage = match &self.stage {
+            Stage::Locked(door) => door.unlock.redraw_at(),
             Stage::View(viewer) => viewer.app.wake_at(),
             Stage::List(_) | Stage::Leaving(_) | Stage::Over => None,
         };
-        let wake_at = viewer.into_iter().chain(list).min();
+        let wake_at = stage.into_iter().chain(list).min();
         event_loop.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         match &self.stage {
             Stage::List(list) => self.menu.show_list(list.picker.computers()),
@@ -699,13 +784,13 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
                 #[cfg(target_os = "macos")]
                 self.menu.show_status(app);
             }
-            Stage::Leaving(_) | Stage::Over => {}
+            Stage::Locked(_) | Stage::Leaving(_) | Stage::Over => {}
         }
     }
 
     /// The target of a viewer lets go of every key and button, also where the system ends the app.
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.quit();
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.quit(event_loop);
         if let Stage::Leaving(leaving) = &mut self.stage {
             self.start.runtime.block_on(&mut leaving.ended).ok();
             self.finish();

@@ -15,6 +15,7 @@ fairplay = ["jetkvm-desktop-cast/fairplay"]
 
 [dependencies]
 accesskit_winit = "0.34.3"
+age = { version = "0.13.0", default-features = false, features = ["armor"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 color-eyre = "0.6.5"
 cpu-time = "1.0.0"
@@ -73,6 +74,7 @@ embed-manifest = "1.5.1"
 googletest = "0.14.4"
 jetkvm-desktop-device.workspace = true
 jetkvm-desktop-offscreen.workspace = true
+log = "0.4.35"
 tokio = { version = "1.54.1", features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

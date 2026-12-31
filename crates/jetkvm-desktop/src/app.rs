@@ -3288,8 +3288,9 @@ impl App {
             UserEvent::Pointer => return self.follow_pointer(),
             UserEvent::Bars(ready) => return self.take_bars(*ready),
             UserEvent::Statistics => return self.take_statistics(),
-            // The list hears of these, and `user_event` has the last.
+            // The windows before the viewer hear of these, and `user_event` has the last.
             UserEvent::Search(_)
+            | UserEvent::Unlocked(_)
             | UserEvent::Forgotten
             | UserEvent::Side(..)
             | UserEvent::Left(..) => return,

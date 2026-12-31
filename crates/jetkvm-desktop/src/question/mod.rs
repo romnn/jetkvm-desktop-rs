@@ -1,5 +1,5 @@
-//! What the user is asked about one computer, and for the password of its JetKVM: in place of the list,
-//! or in the viewer.
+//! What the user is asked about one computer, and for the password of its JetKVM or of this viewer: in place
+//! of the list, or in the viewer.
 
 mod connections;
 mod dialog;
@@ -7,7 +7,7 @@ mod password;
 
 pub use connections::{Connections, Reply};
 pub use dialog::{Dialog, Outcome, Task, Work};
-pub use password::{Gate, Password};
+pub use password::{Gate, Password, Unlocking};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
