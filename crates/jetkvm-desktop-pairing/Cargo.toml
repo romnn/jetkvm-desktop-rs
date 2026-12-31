@@ -12,6 +12,7 @@ publish = false
 rust-version = "1.92"
 
 [dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
 base64 = "0.23.1"
 ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
 opaque-ke = { version = "4.0.1", default-features = false, features = ["ristretto255"] }

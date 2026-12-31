@@ -223,7 +223,7 @@ pub(super) fn open(
             attempt.login = log_in(&device, file, interactive, runtime)?;
             attempt.destination = Destination {
                 addresses: vec![device.into()],
-                // Only a JetKVM asks for a password.
+                // Only a JetKVM asks for a login.
                 expected: Expected::JetKvm,
             };
             runtime.block_on(connect(&mut attempt, keyring))

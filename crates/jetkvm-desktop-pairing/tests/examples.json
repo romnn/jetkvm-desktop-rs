@@ -38,5 +38,29 @@
     "serviceSdp": "v=0\r\ns=answer ü\r\n",
     "offer": "{\"type\":\"offer\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=second\\\\r\\\\n\\\",\\\"takeOver\\\":\\\"pair_JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0\\\"}\",\"signature\":\"zYUpBKP66Hg+jLUyDNlBIN5Rd8qhMXXg/5pZ/C4Ncj4hqsRkMOMvboSTq+cETzLXpBH06lBBQmRCPY51l0R0BA==\"}}",
     "answer": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=answer ü\\\\r\\\\n\\\"}\",\"signature\":\"2zj9dNZXY4Sq2/GEOL9HVFHMqdcCJuTnJNGUSMUyUNbYlrL5H+eD0UXQlsR4hv64QRILHAky5+EckKpsuY/oDA==\"}}"
+  },
+  "passwordRequired": {
+    "challenge": "FBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM=",
+    "introduction": "{\"type\":\"device-metadata\",\"data\":{\"deviceVersion\":\"1.0.0\",\"source\":\"guest\",\"key\":\"pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\",\"name\":\"büro \\\"2\\\"\",\"challenge\":\"FBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM=\"}}",
+    "viewerSdp": "v=0\r\ns=third\r\n",
+    "serviceSdp": null,
+    "offer": "{\"type\":\"offer\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=third\\\\r\\\\n\\\",\\\"password\\\":{}}\",\"signature\":\"xEvfL4QqmzK8QlfS09PovPIqmPljD9SCbH/YgvziV15OYKHY504bZkuYdcW1NoU6lZAPUZy2pUl7TSm3bfA9Dw==\"}}",
+    "answer": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"passwordRequired\\\":true}\",\"signature\":\"fKddfVeT5nUvdOfK8z/xPj9gVlRI1hkbrioiiOrvEEycDSYQnmnoR90zayytEXiUPNq93RNE6fWWGcxSjtXkCQ==\"}}"
+  },
+  "password": {
+    "challenge": "PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWls=",
+    "introduction": "{\"type\":\"device-metadata\",\"data\":{\"deviceVersion\":\"1.0.0\",\"source\":\"guest\",\"key\":\"pair_Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc\",\"name\":\"büro \\\"2\\\"\",\"challenge\":\"PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWls=\"}}",
+    "viewerSdp": "v=0\r\ns=third\r\n",
+    "serviceSdp": "v=0\r\ns=answer\r\n",
+    "offer": "{\"type\":\"offer\",\"data\":{\"key\":\"pair_A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg\",\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=third\\\\r\\\\n\\\",\\\"password\\\":{\\\"message\\\":\\\"zrt9If5lRU1kPSd9f5VwNjmMBvbvM+Br+AlD51OTFhySJjjRpV7HUTA09Opja61B8lnImOfcy9mCSYuMih9kcKDiIsaW25CodNX8XqnI/itLDu+X+zM/CWfjrz41LtlC\\\"}}\",\"signature\":\"8aiRqL0rnGHnQqIuzvlvAvXRbFE5E9jvs6A8PrMhN5Km+tD+IXf2MBwZNmVy8Z+I0X4Err5HdcPRwzWA7C7qCA==\"}}",
+    "answer": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"sdp\\\":\\\"v=0\\\\r\\\\ns=answer\\\\r\\\\n\\\"}\",\"signature\":\"AE3OnSo1Ss6ubJtvl2kp82hPp6npAOSyzHerwee8edMt52COTUlkMjK8mt+MoL9Bs/9Ly1lQylqZ65frD34ECw==\"}}",
+    "password": "öffne dich",
+    "registration": "1zKD7WncSRMwmSE3kZmor2UHD+oxzzb6eZ3Z1Ag4fX3W0nH36e+HvLIVN527SN/DF14LLdxRr4ipyK3gZ+os8JZCjWChy+kFh9ENlmiAFHTJkRbf+ML5ozq9JsIU0SoMwiuJY0GVTKCLb4DMqpVpqBgFWnBEth4QilmhBg90NijQmYk9U8ORAklH1Efal7wWqMnMOKyrtCLVf1LYfMBoZLfKGdPjeZqGi+6HpNYl8fM9KOF6tK6S10BU8/Z/UDJFyQCPzLN6N9s5xNAFK43TATE++r8nNfGLqGo7II0UItM2wnfaEvcD9W6QJ7mmdkEzBz6dDP96dk6XItHYBzTLjb8AOHy57ru0o5gZRP6HuRxKrynDLeOxkFXUyYeeJgtXdKuodG5+l8zNo4LUM7OVZjjk3KpER61zk5QuSXc/tJA=",
+    "ke1": "zrt9If5lRU1kPSd9f5VwNjmMBvbvM+Br+AlD51OTFhySJjjRpV7HUTA09Opja61B8lnImOfcy9mCSYuMih9kcKDiIsaW25CodNX8XqnI/itLDu+X+zM/CWfjrz41LtlC",
+    "ke2": "{\"type\":\"password\",\"data\":{\"message\":\"ihQXFQT7ob4dXdoMpe5J13QAv3KnBbVS7UwwVdENIk0RkZ0qUev4cA1XNpbUIWoTYrp6A/UAo6gJeUNXO2sFxyFkE/nwPwLOgZYyk9VqIpm1/KMKrDE5dHa5Cz4ZRvglh4I/Rjoa2Cdvc6qk01RsGJQu/ORYWa+ya5JtsvBkAztiNxmfvMUw41cDLJRvL8J9NXZC82/ILwEyAmmLKjXYQ7OLPjjuxeHFXoJU/78zCpObrJK+GGIxNtbasxkIci8WnYyUhrTCoe9JF5Nsz47qcOzB6UuoK4k0utqRtC8ZVVLooa7SyzFuJ7i5/mhPb+nPJxUwinKHyJVvY4Erusu3QTsbLgKLENyybs+vpn+/93eGdZ0WcI8hpAVZPd8GckiExjlp02CITBZajvYyHdQKgG0bTA21ID03Beg2WyVcJso=\",\"signature\":\"ESnzY23Xv4dD1NSniRCqeyt5vu93ISmtg2waZrfqj7jRUAjSC9Uc/xpqFFqEHkVxHTrbUc5aoQwBd62kHXgbCg==\"}}",
+    "ke3": "{\"type\":\"password\",\"data\":{\"message\":\"Tty52orkcyZFw3uwDPVsEMP4zzrEeazUYnzKB4GjRWwiJNLr1eBIvSJkYhiGibA4CU4Sx+PIKPGJMgmk8dHiFA==\"}}",
+    "retryAfter": "{\"type\":\"answer\",\"data\":{\"signed\":\"{\\\"retryAfter\\\":5}\",\"signature\":\"q1KXn7HjzQHy6X/fFGe2x6gAY05NcTyfM8+dn0FDCLH0MeIt7V8PHf7nuOz22VpL8aeVLVc2ryY0FmNxslm3Dg==\"}}",
+    "viewerState": "56KeUgPdVvwp588qmkTr+56kITESbCW6+mL4lbR4/A3Ou30h/mVFTWQ9J31/lXA2OYwG9u8z4Gv4CUPnU5MWHJImONGlXsdRMDT06mNrrUHyWciY59zL2YJJi4yKH2RwoOIixpbbkKh01fxeqcj+K0sO75f7Mz8JZ+OvPjUu2UIHjCZQnv9edCttJNILsHnpLC+/gMsHvsY53GpDxWR5AJImONGlXsdRMDT06mNrrUHyWciY59zL2YJJi4yKH2Rw",
+    "serviceState": "8dTFS908T/f7/x2imu+izPolAwMNMi3eU6P+aluq+z7/tWsNSQOyY2l7S/5tk5KY4PW5jaRubo1TmBCY+AdWRE7cudqK5HMmRcN7sAz1bBDD+M86xHms1GJ8ygeBo0VsIiTS69XgSL0iZGIYhomwOAlOEsfjyCjxiTIJpPHR4hQ="
   }
 }

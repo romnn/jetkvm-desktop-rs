@@ -459,6 +459,19 @@ pub enum ConnectError {
     /// [`Acquaintance::take_over`] takes it.
     #[error("{} is connected", .0.name())]
     Occupied(Occupied),
+    /// The computer has a password, and the viewer named none in [`Acquaintance::password`].
+    #[error("the computer asks for a password")]
+    ComputerPasswordRequired,
+    /// The computer has another password than [`Acquaintance::password`].
+    #[error("the password of the computer is wrong")]
+    WrongComputerPassword,
+    /// The computer does not look at the password before this `wait` is over, as this viewer has sent too many
+    /// wrong ones.
+    #[error("the computer takes the password again in {} s", .wait.as_secs())]
+    PasswordTooEarly {
+        /// How long it is from now on.
+        wait: Duration,
+    },
     /// OS Services 1.0.0 cannot be asked for a free place only, so it is left alone.
     #[error("OS Services 1.0.0 cannot be asked for a free place only")]
     CannotAskIfFree,
@@ -2192,8 +2205,14 @@ impl<'a> Candidates<'a> {
                 Err(err) => Err(err),
             };
             match joined {
-                // Only the right computer signs an answer, and nothing else ends the search for it.
-                Ok(_) | Err(ConnectError::Occupied(_)) => {
+                // Only the right computer signs what leads to these, and nothing else ends the search for it.
+                Ok(_)
+                | Err(
+                    ConnectError::Occupied(_)
+                    | ConnectError::ComputerPasswordRequired
+                    | ConnectError::WrongComputerPassword
+                    | ConnectError::PasswordTooEarly { .. },
+                ) => {
                     self.proved_at = Some(device.into());
                     return joined;
                 }
@@ -2411,7 +2430,7 @@ mod tests {
     use futures_util::future::join_all;
     use googletest::prelude::*;
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
-    use jetkvm_desktop_pairing::service::{Connection, Message as First};
+    use jetkvm_desktop_pairing::service::{Checked, Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
     use std::convert::Infallible;
@@ -2733,7 +2752,11 @@ mod tests {
                     Read::Next(First::Offer(offer)) => Some(offer),
                     _ => None,
                 };
-                offer.or_fail()?.check(|_| true)?.sdp().into()
+                let offer = match offer.or_fail()?.check(|_| true, None)? {
+                    Checked::Offer(offer) => Some(offer),
+                    _ => None,
+                };
+                offer.or_fail()?.sdp().into()
             };
             Ok(Offered {
                 sdp,

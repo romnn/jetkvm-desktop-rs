@@ -1,5 +1,7 @@
 //! The exchange between the two roles, and what somebody in between or in place of one can try.
 
+mod password;
+
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -12,14 +14,14 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::message::{self, Bytes, Kind};
-use crate::opaque::fixed;
-use crate::service::{self, OfferError, OpenCode, UsedUp};
-use crate::viewer::{self, IntroductionError, Place};
+use crate::opaque::{Profile, Registration, fixed};
+use crate::service::{self, Checked, OfferError, OpenCode, UsedUp};
+use crate::viewer::{self, IntroductionError, PasswordProof, Place, Reply};
 use crate::{Code, CodeError, KeyError, KeyPair, MessageError, Name, Paired, PublicKey, Read};
 
 /// Fixed exchanges, down to each byte.
 ///
-/// `tests/examples.py` made them, from the text of ADR 38 and the RFCs that it names.
+/// `tests/examples.py` made them, from the text of ADR 38, ADR 90 and the RFCs that they name.
 /// Another text of a message or of the context is another protocol, and so another major version.
 /// The session descriptions are any text, as the crate never reads them.
 #[derive(Deserialize)]
@@ -37,6 +39,10 @@ struct Examples {
     occupied: Example,
     /// The next connection, on which the viewer takes it.
     take_over: Example,
+    /// The computer has a password, and the viewer has none.
+    password_required: Example,
+    /// The viewer has it.
+    password: password::PasswordExample,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +79,7 @@ struct Example {
 impl Examples {
     fn read() -> eyre::Result<Self> {
         Ok(serde_json::from_str(include_str!(
-            "../tests/examples.json"
+            "../../tests/examples.json"
         ))?)
     }
 
@@ -98,15 +104,30 @@ impl Examples {
 
     /// The offer of the first connection as the viewer has sent it.
     fn sent(&self) -> eyre::Result<viewer::Offer> {
-        let computer = known(&self.occupied.introduction, self.service()?.public())?;
-        Ok(computer.offer(&self.viewer()?, &self.occupied.viewer_sdp, None))
+        self.sent_without_password(&self.occupied, None)
+    }
+
+    /// An offer as a viewer sends it that is from before computers had a password.
+    fn sent_without_password(
+        &self,
+        example: &Example,
+        take_over: Option<PublicKey>,
+    ) -> eyre::Result<viewer::Offer> {
+        let computer = known(&example.introduction, self.service()?.public())?;
+        let offered = message::Offered {
+            sdp: example.viewer_sdp.clone(),
+            take_over,
+            if_free: false,
+            password: None,
+        };
+        Ok(computer.sign(&self.viewer()?, &offered, PasswordProof::NoPassword))
     }
 
     /// The same offer as the service has checked it.
     fn received(&self) -> eyre::Result<service::Offer> {
         let viewer = self.viewer()?.public();
         let connection = self.connection(&self.occupied.challenge)?;
-        Ok(unchecked(&connection, &self.occupied.offer)?.check(|key| *key == viewer)?)
+        checked(&connection, &self.occupied.offer, |key| *key == viewer)
     }
 }
 
@@ -114,7 +135,7 @@ impl PairingExample {
     /// The code as the service has it.
     fn open(&self) -> eyre::Result<OpenCode> {
         let (Bytes(setup), Bytes(record)) = (&self.setup, &self.record);
-        let registration = fixed::registration(setup, record)?;
+        let registration = Registration::read(Profile::Code, setup, record)?;
         Ok(OpenCode::with_registration(registration))
     }
 
@@ -122,7 +143,7 @@ impl PairingExample {
     fn viewer(&self, introduction: &str) -> eyre::Result<viewer::Pairing> {
         let introduction = introduced(introduction)?;
         let Bytes(state) = &self.viewer_state;
-        let state = fixed::viewer(state, self.code.parse()?)?;
+        let state = fixed::viewer(Profile::Code, state, self.code.as_bytes())?;
         Ok(viewer::Pairing::resumed(
             introduction,
             self.ke1.clone(),
@@ -164,7 +185,7 @@ fn next<Next, Same>(read: Read<Next, Same>) -> eyre::Result<Next> {
 
 /// Reads the introduction of a computer that the viewer knows.
 fn known(introduction: &str, key: PublicKey) -> eyre::Result<viewer::Computer> {
-    Ok(introduced(introduction)?.recognize(&key)?)
+    Ok(introduced(introduction)?.recognize(&key, None)?)
 }
 
 fn unchecked(
@@ -174,6 +195,31 @@ fn unchecked(
     match next(connection.clone().read(message)?)? {
         service::Message::Offer(offer) => Ok(offer),
         service::Message::Pair(request) => Err(eyre::eyre!("no offer: {request:?}")),
+    }
+}
+
+/// Reads an offer on a computer without a password.
+fn checked(
+    connection: &service::Connection,
+    message: &str,
+    is_known: impl FnOnce(&PublicKey) -> bool,
+) -> eyre::Result<service::Offer> {
+    offered(unchecked(connection, message)?.check(is_known, None)?)
+}
+
+/// The offer that needs no password.
+fn offered(checked: Checked) -> eyre::Result<service::Offer> {
+    match checked {
+        Checked::Offer(offer) => Ok(offer),
+        other => Err(eyre::eyre!("no offer: {other:?}")),
+    }
+}
+
+/// The answer to an offer that needs no password.
+fn answered(read: Read<Reply, viewer::Offer>) -> eyre::Result<viewer::Answer> {
+    match next(read)? {
+        Reply::Answer(answer) => Ok(answer),
+        Reply::Challenge(challenge) => Err(eyre::eyre!("no answer: {challenge:?}")),
     }
 }
 
@@ -192,12 +238,15 @@ struct Attempt {
 
 impl Attempt {
     fn new(code: &Code) -> eyre::Result<Self> {
+        Self::with_viewer(&KeyPair::generate(), code)
+    }
+
+    fn with_viewer(viewer: &KeyPair, code: &Code) -> eyre::Result<Self> {
         let office = Arc::new(KeyPair::generate());
         let connection = service::Connection::new(office, Name::new("office")?, "1.0.0");
-        let viewer = KeyPair::generate();
         let introduction = introduced(connection.message())?;
         Ok(Self {
-            pairing: introduction.pair(&viewer, &Name::new("laptop")?, code),
+            pairing: introduction.pair(viewer, &Name::new("laptop")?, code),
             connection,
         })
     }
@@ -255,7 +304,7 @@ fn the_offers_and_answers_are_those_of_the_examples() -> eyre::Result<()> {
     expect_that!(received.viewer(), eq(viewer.public()));
     let message::Occupied { name, key } = &examples.other;
     expect_that!(received.occupied(name.clone(), *key), eq(&example.answer));
-    let answer = next(sent.read(&example.answer)?)?;
+    let answer = answered(sent.read(&example.answer)?)?;
     expect_that!(answer.paired, none());
     let Place::Occupied(other) = answer.place else {
         return Err(eyre::eyre!("the place is not occupied"));
@@ -266,14 +315,17 @@ fn the_offers_and_answers_are_those_of_the_examples() -> eyre::Result<()> {
     let example = &examples.take_over;
     let connection = examples.connection(&example.challenge)?;
     expect_that!(connection.message(), eq(&example.introduction));
-    let computer = known(&example.introduction, service.public())?;
-    let sent = computer.offer(&viewer, &example.viewer_sdp, Some(&other));
+    let sent = examples.sent_without_password(example, Some(*key))?;
     expect_that!(sent.message(), eq(&example.offer));
-    let received = unchecked(&connection, &example.offer)?.check(|_| true)?;
+    let received = checked(&connection, &example.offer, |_| true)?;
     let sdp = example.service_sdp.clone().unwrap_or_default();
     expect_that!(received.answer(&sdp), eq(&example.answer));
-    let answer = next(sent.read(&example.answer)?)?;
+    let answer = answered(sent.read(&example.answer)?)?;
     expect_that!(answer.place, eq(&Place::Given { sdp }));
+    let computer = known(&example.introduction, service.public())?;
+    let sent = computer.offer(&viewer, &example.viewer_sdp, Some(&other));
+    let received = checked(&connection, sent.message(), |_| true)?;
+    expect_that!(received.may_replace(key), eq(true));
     Ok(())
 }
 
@@ -290,19 +342,19 @@ fn the_pairing_is_that_of_the_examples() -> eyre::Result<()> {
 
     // The viewer finishes with the last message of the example, and the service takes that.
     let pairing = || example.viewer(&example.introduction);
-    let offered = || -> eyre::Result<(viewer::Offer, service::Offer)> {
+    let paired = || -> eyre::Result<(viewer::Offer, service::Offer)> {
         let proof = next(pairing()?.read(&example.ke2)?)?;
         expect_that!(proof.message, eq(&example.ke3));
         let mut open = example.open()?;
         let exchange = example.exchange(&connection, &open)?;
         let proven = next(exchange.read(&mut open, &example.ke3)?)?;
         let sent = proof.computer.offer(&examples.viewer()?, "sdp", None);
-        let received = next(proven.read(sent.message())?)?;
+        let received = offered(next(proven.read(sent.message(), None)?)?)?;
         Ok((sent, received))
     };
 
     // The service knows who that was.
-    let (sent, received) = offered()?;
+    let (sent, received) = paired()?;
     let viewer = Paired {
         key: examples.viewer()?.public(),
         name: example.name.clone(),
@@ -314,11 +366,11 @@ fn the_pairing_is_that_of_the_examples() -> eyre::Result<()> {
         key: examples.service()?.public(),
         name: examples.name.clone(),
     };
-    let answer = next(sent.read(&received.answer("sdp"))?)?;
+    let answer = answered(sent.read(&received.answer("sdp"))?)?;
     expect_that!(answer.paired, some(eq(&computer)));
-    let (sent, received) = offered()?;
+    let (sent, received) = paired()?;
     let message::Occupied { name, key } = &examples.other;
-    let answer = next(sent.read(&received.occupied(name.clone(), *key))?)?;
+    let answer = answered(sent.read(&received.occupied(name.clone(), *key))?)?;
     expect_that!(answer.paired, some(eq(&computer)));
 
     // What the service answers with random numbers of its own suits the viewer as well.
@@ -471,7 +523,7 @@ fn a_changed_message_does_not_count() -> eyre::Result<()> {
             continue;
         };
         let sent = computer.offer(&viewer, &example.viewer_sdp, None);
-        let received = unchecked(&connection, sent.message())?.check(|_| true);
+        let received = unchecked(&connection, sent.message())?.check(|_| true, None);
         expect_that!(received, err(anything()), "{introduction}");
     }
 
@@ -480,7 +532,7 @@ fn a_changed_message_does_not_count() -> eyre::Result<()> {
         let Ok(offer) = unchecked(&connection, &message) else {
             continue;
         };
-        expect_that!(offer.check(|_| true), err(anything()), "{message}");
+        expect_that!(offer.check(|_| true, None), err(anything()), "{message}");
     }
 
     // Both kinds of answer.
@@ -503,13 +555,13 @@ fn a_stranger_gets_no_offer_through() -> eyre::Result<()> {
     let computer = known(&example.introduction, examples.service()?.public())?;
     let sent = computer.offer(&stranger, "sdp", None);
 
-    let refused = unchecked(&connection, sent.message())?.check(|key| *key == owner);
+    let refused = unchecked(&connection, sent.message())?.check(|key| *key == owner, None);
     expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
 
     // With the key of the known viewer in place of its own.
     let own = stranger.public().to_string();
     let claimed = sent.message().replace(&own, &owner.to_string());
-    let refused = unchecked(&connection, &claimed)?.check(|key| *key == owner);
+    let refused = unchecked(&connection, &claimed)?.check(|key| *key == owner, None);
     expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
     Ok(())
 }
@@ -525,7 +577,7 @@ fn whoever_relays_a_pairing_gains_nothing() -> eyre::Result<()> {
     let proven = next(exchange.read(&mut open, &proof.message)?)?;
     let own = proof.computer.offer(&KeyPair::generate(), "sdp", None);
     expect_that!(
-        proven.read(own.message()),
+        proven.read(own.message(), None),
         err(matches_pattern!(OfferError::NotKnown))
     );
     Ok(())
@@ -573,7 +625,7 @@ fn each_message_has_its_place() -> eyre::Result<()> {
                 Err(service::PairError::Message(MessageError::Order))
             ),
             matches!(
-                proven()?.read(message),
+                proven()?.read(message, None),
                 Err(OfferError::Message(MessageError::Order))
             ),
         ];
@@ -596,11 +648,11 @@ fn an_offer_counts_for_one_connection() -> eyre::Result<()> {
     let connection = connect(&office)?;
     let computer = known(connection.message(), office.public())?;
     let recorded = computer.offer(&KeyPair::generate(), "sdp", None);
-    unchecked(&connection, recorded.message())?.check(|_| true)?;
+    unchecked(&connection, recorded.message())?.check(|_| true, None)?;
 
     let elsewhere = Arc::new(KeyPair::generate());
     for connection in [connect(&office)?, connect(&elsewhere)?] {
-        let refused = unchecked(&connection, recorded.message())?.check(|_| true);
+        let refused = unchecked(&connection, recorded.message())?.check(|_| true, None);
         expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
     }
     Ok(())
@@ -620,7 +672,7 @@ fn an_answer_counts_for_one_offer() -> eyre::Result<()> {
     // Somebody who answers in place of the computer, and repeats its introduction.
     let impostor = Arc::new(KeyPair::generate());
     let impostor = service::Connection::repeating(impostor, example.introduction.clone());
-    let forged = unchecked(&impostor, &example.offer)?.check(|_| true)?;
+    let forged = checked(&impostor, &example.offer, |_| true)?;
 
     for (sent, answer) in [
         (offer(&examples.viewer()?, "another sdp")?, &answer),
@@ -645,7 +697,7 @@ fn another_key_is_not_recognized() -> eyre::Result<()> {
     expect_that!(introduction.name(), eq(&examples.name));
     let remembered = KeyPair::generate().public();
     expect_that!(
-        introduction.recognize(&remembered).err(),
+        introduction.recognize(&remembered, None).err(),
         some(eq(viewer::AnotherKey { key }))
     );
     Ok(())
@@ -704,7 +756,7 @@ fn a_viewer_replaces_only_whom_it_was_told_about() -> eyre::Result<()> {
     expect_that!(plain.may_replace(&other), eq(false));
 
     let connection = examples.connection(&examples.take_over.challenge)?;
-    let told = unchecked(&connection, &examples.take_over.offer)?.check(|_| true)?;
+    let told = checked(&connection, &examples.take_over.offer, |_| true)?;
     expect_that!(told.may_replace(&own), eq(true));
     expect_that!(told.may_replace(&other), eq(true));
     expect_that!(told.may_replace(&third), eq(false));
@@ -718,11 +770,11 @@ fn a_viewer_replaces_only_whom_it_was_told_about() -> eyre::Result<()> {
     let sent = computer.offer_if_free(&examples.viewer()?, &examples.occupied.viewer_sdp);
     expect_that!(sent.message(), contains_substring(r#"\"ifFree\":true"#));
     expect_that!(examples.occupied.offer, not(contains_substring("ifFree")));
-    let gentle = unchecked(&connection, sent.message())?.check(|key| *key == own)?;
+    let gentle = checked(&connection, sent.message(), |key| *key == own)?;
     expect_that!(gentle.may_replace(&own), eq(false));
     expect_that!(gentle.may_replace(&other), eq(false));
     let message::Occupied { name, key } = &examples.other;
-    let answer = next(sent.read(&gentle.occupied(name.clone(), *key))?)?;
+    let answer = answered(sent.read(&gentle.occupied(name.clone(), *key))?)?;
     expect_that!(answer.place, matches_pattern!(Place::Occupied(anything())));
     Ok(())
 }
@@ -743,14 +795,14 @@ fn what_is_unknown_is_ignored() -> eyre::Result<()> {
         return Err(eyre::eyre!("the message is known"));
     };
     // Both go on.
-    let offer = unchecked(&connection, sent.message())?.check(|_| true);
+    let offer = unchecked(&connection, sent.message())?.check(|_| true, None);
     expect_that!(offer, ok(anything()));
 
     // A field beside the known ones, in the message and in what is signed.
     let wide = example
         .offer
         .replacen(r#""data":{"#, r#""data":{"more":[1],"#, 1);
-    let offer = unchecked(&connection, &wide)?.check(|_| true);
+    let offer = unchecked(&connection, &wide)?.check(|_| true, None);
     expect_that!(offer, ok(anything()));
     let answered: message::Answered = serde_json::from_str(r#"{"sdp":"v=0","more":true}"#)?;
     expect_that!(answered.sdp, some(eq("v=0")));
@@ -824,6 +876,7 @@ fn an_answer_says_one_thing() -> eyre::Result<()> {
             name: name.clone(),
             key: *key,
         }),
+        ..message::Answered::default()
     };
     for answered in [nothing, both] {
         expect_that!(
@@ -874,7 +927,7 @@ fn noise_is_never_taken_for_a_message() -> eyre::Result<()> {
 
         match connection.clone().read(&text) {
             Ok(Read::Next(service::Message::Offer(offer))) => {
-                if let Ok(offer) = offer.check(|_| true) {
+                if let Ok(Checked::Offer(offer)) = offer.check(|_| true, None) {
                     expect_that!(offer.sdp(), eq(&example.viewer_sdp));
                 }
             }
@@ -886,7 +939,7 @@ fn noise_is_never_taken_for_a_message() -> eyre::Result<()> {
             }
             Ok(Read::Unknown(_)) | Err(_) => {}
         }
-        if let Ok(Read::Next(answer)) = examples.sent()?.read(&text) {
+        if let Ok(Read::Next(Reply::Answer(answer))) = examples.sent()?.read(&text) {
             expect_that!(answer.place, matches_pattern!(Place::Occupied(anything())));
         }
         if let Ok(Read::Next(proof)) = pairing.viewer(&pairing.introduction)?.read(&text) {

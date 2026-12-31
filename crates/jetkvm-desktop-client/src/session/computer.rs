@@ -1,6 +1,7 @@
 //! How a viewer and a computer that runs OS Services find out that they know each other.
 //!
-//! See [ADR 38](../../../../adr/0038-each-side-knows-the-other-by-its-key.md).
+//! See [ADR 38](../../../../adr/0038-each-side-knows-the-other-by-its-key.md), and
+//! [ADR 90](../../../../adr/0090-a-password-besides-the-key.md) for the password of a computer.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -8,9 +9,11 @@ use std::time::Instant;
 
 use futures_util::SinkExt as _;
 use jetkvm_desktop_pairing::viewer::{
-    self, Computer, Introduction, IntroductionError, Occupied, Place,
+    self, Computer, Introduction, IntroductionError, Occupied, Place, Reply,
 };
-use jetkvm_desktop_pairing::{Code, KeyPair, MessageError, Name, Paired, PublicKey, Read};
+use jetkvm_desktop_pairing::{
+    Code, KeyPair, MessageError, Name, Paired, Password, PublicKey, Read,
+};
 use semver::Version;
 use str0m::change::SdpAnswer;
 use str0m::{Candidate, Rtc};
@@ -53,7 +56,7 @@ pub enum Expected {
     JetKvm,
     /// A computer that runs OS Services, with this key, or with any that this viewer knows.
     ///
-    /// It has no password, so it is never sent a login.
+    /// It takes no login, so it is never sent one.
     Computer(Option<PublicKey>),
 }
 
@@ -80,6 +83,8 @@ pub struct Acquaintance {
     ///
     /// OS Services 1.0.0 cannot be asked that, so it is left alone.
     pub if_free: bool,
+    /// The password of the computer, which only one gets to check that has proved its key.
+    pub password: Option<Password>,
     /// The one place where the computer has proved its key, which an attempt to connect fills in, also when
     /// somebody else is connected there.
     pub proved_at: Option<DeviceAddress>,
@@ -256,6 +261,7 @@ impl<'a> Known<'a> {
             own,
             known,
             if_free,
+            password,
             ..
         } = acquaintance;
         let introduction = introduction(first)?;
@@ -271,7 +277,7 @@ impl<'a> Known<'a> {
             }
         };
         let version = introduction.version().clone();
-        let recognized = introduction.recognize(&key);
+        let recognized = introduction.recognize(&key, password.clone());
         let computer = recognized.map_err(|_| ConnectError::AnotherKey)?;
         let own = own.as_deref().ok_or(ConnectError::NoKey)?;
         // This version would give away the place of another viewer with the same key.
@@ -304,6 +310,8 @@ impl<'a> Known<'a> {
         match exchange(setup, socket, offer).await?.place {
             Place::Given { sdp } => Ok(SdpAnswer::from_sdp_string(&sdp)?),
             Place::Occupied(by) => Err(ConnectError::Occupied(by)),
+            Place::PasswordRequired => Err(ConnectError::ComputerPasswordRequired),
+            Place::RetryAfter(wait) => Err(ConnectError::PasswordTooEarly { wait }),
         }
     }
 }
@@ -330,24 +338,40 @@ fn read_introduction(first: &str, own: Version) -> Result<Introduction, ConnectE
     }
 }
 
-/// Sends an `offer` and returns what the computer signed as the answer to it.
+/// Sends an `offer`, proves the password if the computer asks for that, and returns what it signed as the
+/// answer.
+///
+/// All of this is one step of the setup, as the computer gives the whole exchange ten seconds.
 async fn exchange(
     setup: &mut Setup,
     socket: &mut WebSocket,
     offer: viewer::Offer,
 ) -> Result<viewer::Answer, ConnectError> {
-    send(setup, socket, offer.message()).await?;
-    let mut waiting = offer;
-    loop {
-        let text = next(setup, socket).await?;
-        match waiting.read(&text) {
-            Ok(Read::Next(answer)) => return Ok(answer),
-            Ok(Read::Unknown(same)) => waiting = same,
-            // It said that it has the key, and cannot prove it.
-            Err(MessageError::Signature) => return Err(ConnectError::AnotherKey),
-            Err(err) => return Err(err.into()),
+    let exchange = async {
+        let mut waiting = offer;
+        socket.send(Message::text(waiting.message())).await?;
+        loop {
+            let text = super::next_text(socket).await?;
+            waiting = match waiting.read(&text) {
+                Ok(Read::Next(Reply::Answer(answer))) => return Ok(answer),
+                Ok(Read::Next(Reply::Challenge(challenge))) => {
+                    // Stretching the password would hold up everything else on this thread.
+                    let proved = tokio::task::spawn_blocking(move || challenge.prove()).await;
+                    let proved =
+                        proved.map_err(|err| ConnectError::Ended(CloseReason::lost(err)))?;
+                    let offer = proved.map_err(|_| ConnectError::WrongComputerPassword)?;
+                    socket.send(Message::text(offer.message())).await?;
+                    offer
+                }
+                Ok(Read::Unknown(same)) => same,
+                // It said that it has the key, and cannot prove it.
+                Err(MessageError::Signature) => return Err(ConnectError::AnotherKey),
+                Err(err) => return Err(err.into()),
+            };
         }
-    }
+    };
+    // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
+    setup.step(Box::pin(exchange)).await
 }
 
 async fn send(setup: &mut Setup, socket: &mut WebSocket, text: &str) -> Result<(), ConnectError> {

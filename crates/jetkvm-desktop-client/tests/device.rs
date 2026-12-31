@@ -1,5 +1,6 @@
 //! Whole sessions with a stand-in for the device.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -18,12 +19,12 @@ use jetkvm_desktop_client::guest::{
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MediaKey};
 use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoiceCodec, VoicePacket};
 use jetkvm_desktop_client::numbers;
-use jetkvm_desktop_client::pairing::KeyPair;
+use jetkvm_desktop_client::pairing::{Code, KeyPair, Name, Password};
 use jetkvm_desktop_client::pointer::{self, Look, Shape};
 use jetkvm_desktop_client::rpc::RpcError;
 use jetkvm_desktop_client::session::{
     Acquaintance, Audio, CallError, Cipher, CloseReason, ConnectError, Destination, EncodedFrame,
-    Session, SessionEvent, SessionOptions, VideoCodecs,
+    PairOptions, Session, SessionEvent, SessionOptions, VideoCodecs, pair,
 };
 use jetkvm_desktop_client::state::GuestInput;
 use jetkvm_desktop_device::{
@@ -311,6 +312,164 @@ async fn an_expired_login_needs_the_password_again() -> googletest::Result<()> {
         refused.err(),
         some(matches_pattern!(ConnectError::PasswordRequired { .. }))
     );
+    Ok(())
+}
+
+/// Starts a computer with a password, which knows every viewer.
+async fn locked(password: &Password) -> googletest::Result<Device> {
+    let computer = Computer {
+        password: Some(password.clone()),
+        ..Computer::default()
+    };
+    let options = DeviceOptions {
+        computer: Some(computer),
+        ..DeviceOptions::default()
+    };
+    Ok(Device::start(options).await?)
+}
+
+/// Connects to a computer with this `password`, as the `own` viewer.
+async fn connect_with(
+    device: &Device,
+    own: &Arc<KeyPair>,
+    password: Option<&Password>,
+) -> googletest::Result<std::result::Result<Client, ConnectError>> {
+    let acquaintance = Acquaintance {
+        own: Some(Arc::clone(own)),
+        known: device.key().into_iter().collect(),
+        password: password.cloned(),
+        ..Acquaintance::default()
+    };
+    let address = device.address().to_string().parse()?;
+    let connects = Box::pin(Client::connect_as(acquaintance, &address, None));
+    within(connects).await
+}
+
+/// A computer lets nobody in without its password, and says who is connected only to a viewer that has it.
+#[gtest]
+#[tokio::test]
+async fn a_computer_asks_for_its_password() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let mut device = locked(&password).await?;
+    let [laptop, tablet] = [(); 2].map(|()| Arc::new(KeyPair::generate()));
+    let mut client = connect_with(&device, &laptop, Some(&password)).await??;
+    within(device.accept()).await?.or_fail()?;
+    client.ready().await?;
+
+    let refused = connect_with(&device, &tablet, None).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::ComputerPasswordRequired))
+    );
+    let wrong = Password::new("open says me")?;
+    let refused = connect_with(&device, &tablet, Some(&wrong)).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::WrongComputerPassword))
+    );
+    let refused = connect_with(&device, &tablet, Some(&password)).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::Occupied(_)))
+    );
+    Ok(())
+}
+
+/// After five wrong passwords a viewer has to wait, also with the right one, and no other viewer does.
+#[gtest]
+#[tokio::test]
+async fn wrong_passwords_slow_down_their_viewer() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let device = locked(&password).await?;
+    let [laptop, tablet] = [(); 2].map(|()| Arc::new(KeyPair::generate()));
+    let wrong = Password::new("open says me")?;
+    for _ in 0..5 {
+        let refused = connect_with(&device, &laptop, Some(&wrong)).await?;
+        expect_that!(
+            refused.err(),
+            some(matches_pattern!(ConnectError::WrongComputerPassword))
+        );
+    }
+    let refused = connect_with(&device, &laptop, Some(&password)).await?;
+    let Some(ConnectError::PasswordTooEarly { wait }) = refused.err() else {
+        return fail!("expected to have to wait");
+    };
+    expect_that!(wait, le(Duration::from_secs(5)));
+    expect_that!(
+        connect_with(&device, &tablet, Some(&password))
+            .await?
+            .is_ok(),
+        eq(true)
+    );
+    Ok(())
+}
+
+/// A viewer that still has a password gets in without one where the computer has none any more.
+#[gtest]
+#[tokio::test]
+async fn a_removed_password_is_not_asked_for() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let own = Arc::new(KeyPair::generate());
+    let computer = Computer {
+        password: Some(password.clone()),
+        ..Computer::default()
+    };
+    // OS Services starts anew in between, with the same key.
+    for computer in [
+        computer.clone(),
+        Computer {
+            password: None,
+            ..computer
+        },
+    ] {
+        let options = DeviceOptions {
+            computer: Some(computer),
+            ..DeviceOptions::default()
+        };
+        let device = Device::start(options).await?;
+        connect_with(&device, &own, Some(&password)).await??;
+    }
+    Ok(())
+}
+
+/// A code pairs with a computer that has a password as with any other, and leaves the password to be asked
+/// for.
+#[gtest]
+#[tokio::test]
+async fn a_code_pairs_despite_a_password() -> googletest::Result<()> {
+    let password = Password::new("open sesame")?;
+    let code = Code::random();
+    let options = DeviceOptions {
+        computer: Some(Computer {
+            viewers: Some(HashMap::new()),
+            code: Some(code.clone()),
+            password: Some(password.clone()),
+            ..Computer::default()
+        }),
+        ..DeviceOptions::default()
+    };
+    let device = Device::start(options).await?;
+    let own = Arc::new(KeyPair::generate());
+    let (addresses, name) = (
+        [device.address().to_string().parse()?],
+        Name::new("laptop")?,
+    );
+    let paired = pair(PairOptions {
+        addresses: &addresses,
+        known: None,
+        code: &code,
+        own: &own,
+        name: &name,
+    });
+    let paired = within(Box::pin(paired)).await??;
+    expect_that!(Some(paired.computer.key()), eq(device.key()));
+
+    let refused = connect_with(&device, &own, None).await?;
+    expect_that!(
+        refused.err(),
+        some(matches_pattern!(ConnectError::ComputerPasswordRequired))
+    );
+    connect_with(&device, &own, Some(&password)).await??;
     Ok(())
 }
 

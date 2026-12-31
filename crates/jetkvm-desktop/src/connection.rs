@@ -642,7 +642,7 @@ impl Link<'_> {
                     };
                 }
             }
-            // Only a JetKVM asks for a password.
+            // Only a JetKVM asks for a login.
             let goal = Goal {
                 addresses: vec![device.clone().into()],
                 whom: Whom::JetKvm,
@@ -682,6 +682,9 @@ impl Link<'_> {
             | ConnectError::NoComputer
             | ConnectError::NoJetKvm
             | ConnectError::NoKey
+            | ConnectError::ComputerPasswordRequired
+            | ConnectError::WrongComputerPassword
+            | ConnectError::PasswordTooEarly { .. }
             | ConnectError::NoAddress => Ok(Next::Stop(Why::Failed(text))),
             err => Ok(Next::Retry(Setback {
                 reason: text,

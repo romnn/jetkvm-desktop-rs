@@ -137,6 +137,9 @@ Another offer needs a new KE1 and the password again, which the viewer has in me
 - After an offer with `{}`, it takes `passwordRequired`, `sdp` or `occupied`.
   After one with KE1, it takes 5a, `retryAfter`, `sdp` or `occupied`, and after 5b only `sdp` or `occupied`.
 - A closing code alone never says that the password was wrong.
+- 5a with a right signature proves the key of the computer as a signed answer does, so the viewer saves the address.
+- `takeOver` counts for one offer, also when `passwordRequired` or `retryAfter` came back.
+  The viewer asks the person again once it hears `occupied`.
 
 **The service** checks KE3 against the exchange that made 5a.
 Only then does it read the SDP, look at `takeOver` and `ifFree`, make a WebRTC peer, or say who has the place.
@@ -156,7 +159,7 @@ Nobody types meanwhile, as the question comes between two connections.
 **A code still pairs by itself.**
 A code makes a viewer known, and with a password set, that alone gives it no access.
 After message 4, the viewer sends its offer with `{}`, also when it has a password in memory, and the service takes
-none with KE1 there.
+none with KE1 there, whether the computer has a password or not.
 When the computer has a password, the service checks the key and the signature, saves the viewer, and answers
 `passwordRequired`, and the viewer saves the computer after the check of that answer.
 That ends the pairing, as `occupied` can.
@@ -175,6 +178,7 @@ Nothing takes a try back when the connection ends without KE3.
 - **A try that comes too early** gets `retryAfter`, with the seconds that are left, rounded up.
   It is not counted, and changes no wait.
 - **A right KE3 ends the count** for that key.
+  A new password does not.
 - To look and to count are one step for all connections with that key.
   It is one count for all networks, in memory, by a clock that nobody sets.
 

@@ -4,13 +4,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use color_eyre::eyre;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jetkvm_desktop_pairing::service::{
-    Connection, Message as First, Offer, OfferError, OpenCode, PairError, UsedUp,
+    Checked, Connection, Message as First, Offer, OfferError, OpenCode, PairError, PairRequest,
+    PasswordRegistration, PasswordRequest, PasswordRequired, PasswordTries, TooEarly, UsedUp,
 };
-use jetkvm_desktop_pairing::{Code, KeyPair, Name, PublicKey, Read};
+use jetkvm_desktop_pairing::{Code, KeyPair, Name, Paired, Password, PublicKey, Read};
 use parking_lot::Mutex;
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
@@ -32,6 +34,8 @@ pub struct Computer {
     pub viewers: Option<HashMap<PublicKey, Name>>,
     /// The code that it shows as it starts.
     pub code: Option<Code>,
+    /// What it asks each viewer for besides its key.
+    pub password: Option<Password>,
 }
 
 impl Default for Computer {
@@ -43,6 +47,7 @@ impl Default for Computer {
             name,
             viewers: None,
             code: None,
+            password: None,
         }
     }
 }
@@ -54,6 +59,8 @@ pub(crate) struct Gate {
     pub(crate) name: Name,
     viewers: Mutex<Option<HashMap<PublicKey, Name>>>,
     code: Mutex<Option<OpenCode>>,
+    password: Option<PasswordRegistration>,
+    tries: Mutex<PasswordTries>,
 }
 
 /// Why the computer closes a connection: with this code and these words.
@@ -66,6 +73,14 @@ impl Refusal {
     fn new(code: u16) -> Self {
         Self {
             code: code.into(),
+            reason: String::new(),
+        }
+    }
+
+    /// The viewer has already got a message that says why.
+    fn answered() -> Self {
+        Self {
+            code: CloseCode::Normal,
             reason: String::new(),
         }
     }
@@ -85,12 +100,15 @@ impl Gate {
             name,
             viewers,
             code,
+            password,
         } = computer;
         Self {
             key,
             name,
             viewers: Mutex::new(viewers),
             code: Mutex::new(code.as_ref().map(OpenCode::new)),
+            password: password.as_ref().map(PasswordRegistration::new),
+            tries: Mutex::default(),
         }
     }
 
@@ -123,8 +141,12 @@ impl Gate {
                 Err(err) => return Ok(Some(Err(Refusal::broken(&err)))),
             }
         };
-        let request = match first {
-            First::Pair(request) => request,
+        let checked = match first {
+            First::Pair(request) => match self.pair(signaling, request).await? {
+                Some(Ok(checked)) => checked,
+                Some(Err(refusal)) => return Ok(Some(Err(refusal))),
+                None => return Ok(None),
+            },
             First::Offer(offer) => {
                 let known = |key: &PublicKey| {
                     let viewers = self.viewers.lock();
@@ -132,9 +154,66 @@ impl Gate {
                         .as_ref()
                         .is_none_or(|viewers| viewers.contains_key(key))
                 };
-                return Ok(Some(offer.check(known).map_err(|err| refusal_of(&err))));
+                match offer.check(known, self.password.as_ref()) {
+                    Ok(checked) => checked,
+                    Err(err) => return Ok(Some(Err(refusal_of(&err)))),
+                }
             }
         };
+        match checked {
+            Checked::Offer(offer) => {
+                self.save(offer.paired());
+                Ok(Some(Ok(offer)))
+            }
+            Checked::PasswordRequired(PasswordRequired { paired, message }) => {
+                self.save(paired.as_ref());
+                send(signaling, &message).await?;
+                Ok(Some(Err(Refusal::answered())))
+            }
+            Checked::Password(request) => self.ask_for_password(signaling, *request).await,
+        }
+    }
+
+    /// Lets in a viewer that a code has paired.
+    fn save(&self, paired: Option<&Paired>) {
+        if let (Some(paired), Some(viewers)) = (paired, self.viewers.lock().as_mut()) {
+            viewers.insert(paired.key(), paired.name().clone());
+        }
+    }
+
+    /// Returns the offer of a known viewer that has the password, or `None` when the viewer left.
+    async fn ask_for_password(
+        &self,
+        signaling: &mut WebSocketStream<TcpStream>,
+        request: PasswordRequest,
+    ) -> eyre::Result<Option<Result<Offer, Refusal>>> {
+        let answered = request.answer(&mut self.tries.lock(), Instant::now());
+        let mut waiting = match answered {
+            Ok(exchange) => exchange,
+            Err(TooEarly { message }) => {
+                send(signaling, &message).await?;
+                return Ok(Some(Err(Refusal::answered())));
+            }
+        };
+        send(signaling, waiting.message()).await?;
+        loop {
+            let Some(text) = next(signaling).await else {
+                return Ok(None);
+            };
+            match waiting.read(&mut self.tries.lock(), &text) {
+                Ok(Read::Next(offer)) => return Ok(Some(Ok(offer))),
+                Ok(Read::Unknown(same)) => waiting = same,
+                Err(err) => return Ok(Some(Err(Refusal::broken(&err)))),
+            }
+        }
+    }
+
+    /// Pairs a viewer by the code, and returns what follows its offer, or `None` when the viewer left.
+    async fn pair(
+        &self,
+        signaling: &mut WebSocketStream<TcpStream>,
+        request: PairRequest,
+    ) -> eyre::Result<Option<Result<Checked, Refusal>>> {
         let exchange = match self.code.lock().as_mut().map(|code| code.answer(request)) {
             Some(Ok(exchange)) => exchange,
             None | Some(Err(UsedUp)) => return Ok(Some(Err(Refusal::new(NO_CODE)))),
@@ -157,27 +236,23 @@ impl Gate {
                 Err(PairError::Message(err)) => return Ok(Some(Err(Refusal::broken(&err)))),
             }
         };
-        let offer = loop {
+        loop {
             let Some(text) = next(signaling).await else {
                 return Ok(None);
             };
-            match proven.read(&text) {
-                Ok(Read::Next(offer)) => break offer,
+            match proven.read(&text, self.password.as_ref()) {
+                Ok(Read::Next(checked)) => return Ok(Some(Ok(checked))),
                 Ok(Read::Unknown(same)) => proven = same,
                 Err(err) => return Ok(Some(Err(refusal_of(&err)))),
             }
-        };
-        if let (Some(paired), Some(viewers)) = (offer.paired(), self.viewers.lock().as_mut()) {
-            viewers.insert(paired.key(), paired.name().clone());
         }
-        Ok(Some(Ok(offer)))
     }
 }
 
 fn refusal_of(err: &OfferError) -> Refusal {
     match err {
         OfferError::NotKnown => Refusal::new(NOT_KNOWN),
-        OfferError::Message(err) => Refusal::broken(err),
+        OfferError::Outdated | OfferError::Message(_) => Refusal::broken(err),
     }
 }
 

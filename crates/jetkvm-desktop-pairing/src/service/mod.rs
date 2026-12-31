@@ -6,8 +6,13 @@
 //! - One that pairs: [`Connection::read`], [`OpenCode::answer`], [`Exchange::read`],
 //!   [`Proven::read`].
 //!
-//! Both end in an [`Offer`], so whoever has one knows that a known viewer made it, for this
-//! connection.
+//! Both lead to a [`Checked`], and on a computer with a password, a known viewer goes on with
+//! [`PasswordRequest::answer`] and [`PasswordExchange::read`].
+//! All of them end in an [`Offer`], so whoever has one knows that a known viewer made it, for this
+//! connection, and knew the password if there is one.
+
+mod password;
+mod tries;
 
 use std::fmt;
 use std::sync::Arc;
@@ -16,12 +21,21 @@ use ed25519_dalek::Signature;
 use rand::Rng as _;
 use rand::rngs::OsRng;
 
-use crate::message::{self, Incoming, Kind, MessageError};
-use crate::opaque::{self, Registration, ServiceState, Step};
+use crate::message::{self, Incoming, Kind, MessageError, OfferedPassword};
+use crate::opaque::{self, Profile, Registration, ServiceState, Step};
 use crate::{Code, KeyPair, Name, Paired, PublicKey, Read};
+
+pub use self::password::{
+    PasswordExchange, PasswordExchangeError, PasswordRegistration, PasswordRegistrationError,
+    PasswordRequest, TooEarly,
+};
+pub use self::tries::PasswordTries;
 
 /// The most tries of a code, whoever makes them.
 const TRIES: u8 = 3;
+
+/// What a viewer from before there were passwords shows to its user.
+const UPDATE: &str = "This computer asks for a password. Update jetkvm-desktop to connect";
 
 /// A connection that begins, with the introduction of the service.
 #[derive(Debug)]
@@ -110,6 +124,12 @@ pub struct UncheckedOffer {
     signature: Signature,
 }
 
+/// An offer that a known viewer signed, before anybody has looked whether there is a password.
+struct SignedOffer {
+    offer: Offer,
+    password: Option<OfferedPassword>,
+}
+
 /// Why an offer does not count.
 #[derive(Debug, thiserror::Error)]
 pub enum OfferError {
@@ -118,12 +138,39 @@ pub enum OfferError {
     /// Which of the two it was is nobody's business who gets refused.
     #[error("the viewer is not known here")]
     NotKnown,
+    /// The computer has a password, and the viewer is from before there were any.
+    ///
+    /// Its text is the reason for the closing frame.
+    #[error("{UPDATE}")]
+    Outdated,
     /// The message does not follow the protocol.
     #[error(transparent)]
     Message(#[from] MessageError),
 }
 
-/// An offer that a known viewer made for this connection.
+/// What follows an offer that a known viewer made for this connection.
+#[derive(Debug)]
+pub enum Checked {
+    /// The viewer may connect.
+    Offer(Offer),
+    /// The viewer first has to prove that it knows the password, which one that a code has just paired
+    /// never tries.
+    Password(Box<PasswordRequest>),
+    /// The viewer needs the password, and has none.
+    PasswordRequired(PasswordRequired),
+}
+
+/// The end of a connection whose viewer has to come back with the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordRequired {
+    /// The viewer to save before the message goes out, when a code has just paired it.
+    pub paired: Option<Paired>,
+    /// The message that says so, after which the service closes the connection.
+    pub message: String,
+}
+
+/// An offer that a known viewer made for this connection, on a computer without a password or with the right
+/// one.
 #[derive(Debug)]
 pub struct Offer {
     introduction: Introduction,
@@ -192,7 +239,9 @@ impl Connection {
             Kind::Pair => Read::Next(Message::Pair(introduction.pair(&incoming)?)),
             Kind::Offer => Read::Next(Message::Offer(introduction.offer(&incoming)?)),
             Kind::Unknown => Read::Unknown(Self(introduction)),
-            Kind::DeviceMetadata | Kind::Answer => return Err(MessageError::Order),
+            Kind::DeviceMetadata | Kind::Password | Kind::Answer => {
+                return Err(MessageError::Order);
+            }
         })
     }
 }
@@ -237,7 +286,7 @@ impl OpenCode {
     /// Panics when the system has no random numbers.
     #[must_use]
     pub fn new(code: &Code) -> Self {
-        let registration = Registration::new(code);
+        let registration = Registration::new(Profile::Code, code.as_str().as_bytes());
         #[expect(
             clippy::expect_used,
             reason = "OPAQUE refuses only a password that is empty or longer than 64 KiB"
@@ -324,7 +373,7 @@ impl Exchange {
         match incoming.kind {
             Kind::Pair => {}
             Kind::Unknown => return Ok(Read::Unknown(self)),
-            Kind::DeviceMetadata | Kind::Offer | Kind::Answer => {
+            Kind::DeviceMetadata | Kind::Offer | Kind::Password | Kind::Answer => {
                 return Err(MessageError::Order.into());
             }
         }
@@ -353,17 +402,22 @@ impl Proven {
     ///
     /// Whoever sits in between could otherwise let the pairing pass and offer with a key of their
     /// own.
+    /// On a computer that has a `password`, the pairing ends with [`Checked::PasswordRequired`].
     ///
     /// # Errors
     ///
     /// Returns [`OfferError::NotKnown`] when another key made the offer, or it is not signed for
-    /// this connection.
-    pub fn read(self, text: &str) -> Result<Read<Offer, Self>, OfferError> {
+    /// this connection, and [`OfferError::Outdated`] when the viewer can send no password but needs to.
+    pub fn read(
+        self,
+        text: &str,
+        password: Option<&PasswordRegistration>,
+    ) -> Result<Read<Checked, Self>, OfferError> {
         let incoming = Incoming::read(text)?;
         match incoming.kind {
             Kind::Offer => {}
             Kind::Unknown => return Ok(Read::Unknown(self)),
-            Kind::DeviceMetadata | Kind::Pair | Kind::Answer => {
+            Kind::DeviceMetadata | Kind::Pair | Kind::Password | Kind::Answer => {
                 return Err(MessageError::Order.into());
             }
         }
@@ -373,23 +427,65 @@ impl Proven {
             name,
         } = self;
         let offer = introduction.offer(&incoming)?;
-        let offer = offer.check(|made_by| *made_by == key)?;
-        Ok(Read::Next(Offer {
-            paired: Some(Paired { key, name }),
-            ..offer
-        }))
+        let mut signed = offer.verify(|made_by| *made_by == key)?;
+        // A pairing ends without the password, so that nobody tries one here.
+        if let Some(OfferedPassword { message: Some(_) }) = signed.password {
+            return Err(MessageError::Order.into());
+        }
+        signed.offer.paired = Some(Paired { key, name });
+        Ok(Read::Next(signed.check(password)?))
+    }
+}
+
+impl SignedOffer {
+    /// Goes on as the `password` of the computer asks, if it has one.
+    fn check(self, password: Option<&PasswordRegistration>) -> Result<Checked, OfferError> {
+        let Self {
+            offer,
+            password: offered,
+        } = self;
+        let Some(registration) = password else {
+            return Ok(Checked::Offer(offer));
+        };
+        let OfferedPassword { message } = offered.ok_or(OfferError::Outdated)?;
+        let Some(message::Bytes(ke1)) = message else {
+            let message = offer.sign(&message::Answered {
+                password_required: Some(true),
+                ..message::Answered::default()
+            });
+            return Ok(Checked::PasswordRequired(PasswordRequired {
+                paired: offer.paired,
+                message,
+            }));
+        };
+        let ke1 = opaque::Request::read(&ke1).map_err(|_| MessageError::KeyExchange)?;
+        Ok(Checked::Password(Box::new(PasswordRequest {
+            offer,
+            ke1,
+            registration: registration.clone(),
+        })))
     }
 }
 
 impl UncheckedOffer {
-    /// Checks that `is_known` knows the viewer, and that it signed this offer for this connection.
+    /// Checks that `is_known` knows the viewer, and that it signed this offer for this connection, and
+    /// then what it has of the `password`, if the computer has one.
     ///
-    /// Nothing in the offer is read before both hold.
+    /// Nothing in the offer is read before the first two hold.
     ///
     /// # Errors
     ///
-    /// Returns [`OfferError::NotKnown`] when one of the two does not hold.
-    pub fn check(self, is_known: impl FnOnce(&PublicKey) -> bool) -> Result<Offer, OfferError> {
+    /// Returns [`OfferError::NotKnown`] when one of these two does not hold, and
+    /// [`OfferError::Outdated`] when the viewer can send no password but needs to.
+    pub fn check(
+        self,
+        is_known: impl FnOnce(&PublicKey) -> bool,
+        password: Option<&PasswordRegistration>,
+    ) -> Result<Checked, OfferError> {
+        self.verify(is_known)?.check(password)
+    }
+
+    fn verify(self, is_known: impl FnOnce(&PublicKey) -> bool) -> Result<SignedOffer, OfferError> {
         let Self {
             introduction,
             viewer,
@@ -408,15 +504,19 @@ impl UncheckedOffer {
             sdp,
             take_over,
             if_free,
+            password,
         } = serde_json::from_str(&signed).map_err(MessageError::from)?;
-        Ok(Offer {
-            introduction,
-            viewer,
-            signed,
-            sdp,
-            take_over,
-            if_free,
-            paired: None,
+        Ok(SignedOffer {
+            offer: Offer {
+                introduction,
+                viewer,
+                signed,
+                sdp,
+                take_over,
+                if_free,
+                paired: None,
+            },
+            password,
         })
     }
 }

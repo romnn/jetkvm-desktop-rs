@@ -1,12 +1,13 @@
-"""Makes the examples from ADR 38 and the RFCs it names (9807, 9497, 9496, 9380) alone.
+"""Makes the examples from ADR 38, ADR 90 and the RFCs they name (9807, 9497, 9496, 9380) alone.
 
-Ed25519 is that of the package `cryptography`, and everything of OPAQUE is written out here.
+Ed25519 and Argon2id are those of the package `cryptography`, and everything else of OPAQUE is written out here.
 Every random number is fixed, so the output is too:
 
     uv run --no-project --with cryptography python examples.py | diff - examples.json
 """
 import base64, hashlib, hmac, json, sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 # --- ristretto255, RFC 9496
@@ -101,7 +102,7 @@ def derive_secret(s, label, h):
     return expand(s, i2(64) + bytes([len(label)]) + label + bytes([len(h)]) + h, 64)
 s32 = lambda k: k.to_bytes(32, "little")
 
-def opaque(code, credential, context_of):
+def opaque(code, credential, context_of, stretch=lambda output: output):
     fixed = lambda name: hashlib.sha512(b"example " + name).digest()
     scalar = lambda name: int.from_bytes(fixed(name), "little") % L
     # The registration, which the service makes with itself
@@ -110,7 +111,7 @@ def opaque(code, credential, context_of):
     oprf_key = derive_scalar(expand(seed, credential + b"OprfKey", 32), b"OPAQUE-DeriveKeyPair")
     unblinded = encode(mul(oprf_key, to_group(code)))
     output = sha(i2(len(code)) + code + i2(32) + unblinded + b"Finalize")
-    rwd = mac(b"", output + output)
+    rwd = mac(b"", output + stretch(output))
     nonce = fixed(b"envelope")[:32]
     masking_key = expand(rwd, b"MaskingKey", 64)
     csk = derive_dh(expand(rwd, nonce + b"PrivateKey", 32))
@@ -188,6 +189,27 @@ def pairing(first, code):
     return c | {"code": code.decode(), "name": "Anna's läptop", "context": b64(context),
                 "ke1": first_of(ke1), "ke2": pair(ke(ke2)), "ke3": pair(ke(ke3))} | states
 
+# --- ADR 90
+def stretch(output):
+    return Argon2id(salt=bytes(16), length=64, iterations=3, lanes=4, memory_cost=64 * 1024).derive(output)
+
+def password(first, typed):
+    c = introduction(first)
+    M = c["introduction"].encode()
+    label = b"os-services-direct/1 password"
+    offered = lambda ke1: {"sdp": "v=0\r\ns=third\r\n", "password": {"message": b64(ke1)}}
+    context_of = lambda ke1: E(label, M, V, sha(text(offered(ke1)).encode()))
+    ke1, ke2, ke3, _, states = opaque(typed.encode(), label, context_of, stretch)
+    H = sha(text(offered(ke1)).encode())
+    message = lambda data: text({"type": "password", "data": data})
+    registration = base64.b64decode(states.pop("setup")) + base64.b64decode(states.pop("record"))
+    return connection(first, offered(ke1), {"sdp": "v=0\r\ns=answer\r\n"}) | {
+        "password": typed, "registration": b64(registration), "ke1": b64(ke1),
+        "ke2": message({"message": b64(ke2), "signature": b64(s.sign(E(label, M, V, H, ke2)))}),
+        "ke3": message({"message": b64(ke3)}),
+        "retryAfter": connection(first, offered(ke1), {"retryAfter": 5})["answer"],
+    } | states
+
 json.dump({
     "viewer": "private_pair_" + url(vseed), "viewerPublic": public(V),
     "service": "private_pair_" + url(sseed), "servicePublic": public(S),
@@ -196,5 +218,7 @@ json.dump({
     "occupied": connection(140, {"sdp": "v=0\r\ns=\"first\"\r\n"}, {"occupied": other}),
     "takeOver": connection(180, {"sdp": "v=0\r\ns=second\r\n", "takeOver": public(W)},
                            {"sdp": "v=0\r\ns=answer ü\r\n"}),
+    "passwordRequired": connection(20, {"sdp": "v=0\r\ns=third\r\n", "password": {}}, {"passwordRequired": True}),
+    "password": password(60, "öffne dich"),
 }, sys.stdout, indent=2, ensure_ascii=False)
 print()
