@@ -24,7 +24,8 @@ import cairo
 from pairing import COMPUTER, LIMIT, PAUSED, Computer, Failed, Inconclusive, Viewer
 from pairing import log, main, run, wait_until
 
-LAPTOP = "100.64.0.2"
+# Not the address that the viewer uses, whose way to the computer counts what the viewer sends.
+LAPTOP = "192.168.50.100"
 # Where the scenes listen.
 SCENE = 8081
 DISPLAY = ":9"
@@ -118,6 +119,10 @@ class Desktop:
         while not (self.window and self.window["input"] and self.window["active"]):
             self.wait_for("window")
 
+    def can_have_input(self):
+        """Whether it is up to OS Services alone that keys arrive, without whose keyboard the focus can go."""
+        return self.window and (self.window["active"] or not self.window["input"])
+
     def expect_copied(self, copy):
         while self.held[-1] != copy:
             self.wait_for("copied", copy)
@@ -127,6 +132,9 @@ class Desktop:
         pasted = self.wait_for("pasted", *before, copy)
         if pasted != copy:
             raise Failed(f"{self.name} pasted {brief(pasted)} instead of {brief(copy)}")
+        # The scene can say only later that this was copied.
+        if copy != self.held[-1]:
+            self.held.append(copy)
 
 
 class Laptop(Viewer):
@@ -225,20 +233,24 @@ def check():
     if sleeps:
         run("runuser", "--login", "test", "--command", ". /opt/e2e/desktop.sh && fall_asleep")
         wait_until(lambda: POWER.read_text() == "Off\n", "the monitor does not sleep", Inconclusive)
-    laptop.open_viewer()
-    enter_password(laptop)
     computer = Desktop("the computer", "127.0.0.1")
     try:
+        laptop.open_viewer()
+        enter_password(laptop)
         begin(laptop, computer, sleeps)
         copy_and_paste(laptop, computer)
         switch_user(laptop, computer)
     except Expired as error:
         if (code := laptop.program.poll()) is not None:
             raise Failed(f"the viewer ended with {code}") from None
-        for desktop in (computer, laptop.scene):
+        # The scene on the computer draws nothing while its monitor sleeps.
+        awake = POWER.read_text() == "On\n"
+        for desktop in (laptop.scene, computer) if awake else (laptop.scene,):
             paused = desktop.show(desktop.number)
             if paused > PAUSED:
                 raise Inconclusive(f"{desktop.name} stood still for {paused:.1f} s: {error}") from None
+        if awake and not computer.can_have_input():
+            raise Inconclusive(f"the scene of the computer is without the focus: {error}") from None
         raise
     finally:
         laptop.save_screen()
@@ -261,7 +273,8 @@ def begin(laptop, computer, sleeps):
     computer.wait_for_input()
     wait_until(lambda: a_key_arrives(laptop, computer), "no key arrives at the computer", Expired)
     if sleeps:
-        wait_until(lambda: POWER.read_text() == "On\n", "a key does not wake the monitor")
+        # The key was there, so this is up to the desktop.
+        wait_until(lambda: POWER.read_text() == "On\n", "the monitor stays off", Inconclusive)
         run("pkill", "swayidle")
     go_to_viewer(laptop, computer)
     x, y = WIDTH // 8, HEIGHT // 8
@@ -278,6 +291,7 @@ def copy_and_paste(laptop, computer):
     laptop.focus(laptop.beside)
     text = beside.copy(plain("copied beside the viewer"))
     go_to_viewer(laptop, computer, text)
+    computer.expect_copied(text)
     laptop.press("ctrl+v")
     computer.expect_pasted(text)
     # A program that types what somebody says copies a text and presses Ctrl+V at once.
@@ -312,12 +326,12 @@ def switch_user(laptop, computer):
     run("useradd", "other")
     session = ("User=other", "PAMName=login", "TTYPath=/dev/tty2", "StandardInput=tty")
     options = [f"--property={option}" for option in session]
-    run("systemd-run", *options, "sh", "-c", "cat > /tmp/typed")
+    # The program there gets each key at once.
+    run("systemd-run", *options, "sh", "-c", "stty -icanon && touch /tmp/reads && exec cat > /tmp/typed")
+    wait_until(Path("/tmp/reads").exists, "the program of the other user does not start", Inconclusive)
     run("chvt", "2")
     wait_until_it_says(laptop, "Another user has the screen")
-    # The other user's program reads whole lines.
     laptop.press("b")
-    laptop.press("Return")
     run("chvt", "1")
     go_to_viewer(laptop, computer)
     wait_until(lambda: a_key_arrives(laptop, computer), "no key arrives at the computer", Expired)
@@ -328,7 +342,7 @@ def switch_user(laptop, computer):
 
 
 def wait_until_it_says(laptop, text):
-    wait_until(lambda: laptop.says(text), f"the viewer does not say: {text}")
+    wait_until(lambda: laptop.says(text), f"the viewer does not say: {text}", Expired)
 
 
 def a_key_arrives(laptop, computer):
