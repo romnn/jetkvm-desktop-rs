@@ -9,30 +9,34 @@
 //! Its exit code is the verdict: 0 for passed, 2 for failed and 3 for inconclusive.
 //! What it prints on standard output is why.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::f32::consts::TAU;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::guest::{
     self, ClipboardStatus, FileDropError, FileOutcome, Terminal, TerminalOutput,
 };
 use jetkvm_desktop_client::hid::{ClientMessage, KeyUsage, MouseButtons};
 use jetkvm_desktop_client::message::Message;
+use jetkvm_desktop_client::microphone::{self, Offer, Voice, VoicePacket};
 use jetkvm_desktop_client::numbers;
 use jetkvm_desktop_client::reach::Reach;
 use jetkvm_desktop_client::session::{
-    Acquaintance, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
+    Acquaintance, Audio, CallError, Cipher, ConnectError, Destination, EncodedFrame, Expected,
     KEYFRAME_RETRY, Session, SessionEvent, SessionOptions, VideoCodec, VideoCodecs,
 };
 use jetkvm_desktop_offscreen::{Gpu, Target};
 use jetkvm_desktop_video::{
     AccessUnit, Codec, Decoder, FrameSize, Scaling, VideoContext, VideoRenderer, Viewport,
 };
+use opus_rs::OpusDecoder;
 use serde::Deserialize;
 use tokio::runtime::Runtime;
 
@@ -50,6 +54,19 @@ const PAUSE: Duration = Duration::from_millis(100);
 const PAUSED: Duration = Duration::from_secs(1);
 /// How many access units wait for the decoder at most, as in the viewer.
 const QUEUE: usize = 30;
+/// The pitch that a program on the desktop plays, and the one that the viewer speaks.
+const PLAYED: f32 = 1_000.0;
+const SPOKEN: f32 = 1_500.0;
+/// The rate of the sound both ways, and how many samples tell a pitch.
+const SAMPLE_RATE: u16 = 48_000;
+const PIECE: usize = 4_800;
+/// How the desktop's programs play and record.
+const SAMPLES: [&str; 4] = [
+    "--raw",
+    "--format=float32le",
+    "--rate=48000",
+    "--channels=1",
+];
 /// Where OS Services saves files for the user at the screen.
 const DOWNLOADS: &str = "/home/test/Downloads";
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -124,7 +141,13 @@ fn session(scene: &mut Scene, viewer: &mut Option<Viewer>) -> Result<(), Verdict
     viewer.wait_for_numbers()?;
     scene.wait_for_input()?;
     use_input(scene, viewer)?;
-    exchange(scene, viewer)
+    exchange(scene, viewer)?;
+    hear(viewer)?;
+    // Only PipeWire takes the microphone of a viewer.
+    if std::env::var("SOUND")? == "pipewire" {
+        speak(viewer)?;
+    }
+    Ok(())
 }
 
 /// Presses and releases keys and the mouse button, each once the one before arrived.
@@ -236,6 +259,141 @@ fn exchange(scene: &mut Scene, viewer: &Viewer) -> Result<(), Verdict> {
             }
         }
         Ok(())
+    })
+}
+
+/// Hears what a program on the desktop plays.
+fn hear(viewer: &Viewer) -> Result<(), Verdict> {
+    let mut player = Command::new("paplay");
+    let mut player = Tool::start(player.args(SAMPLES).stdin(Stdio::piped()))?;
+    let speakers = player.0.stdin.take();
+    // It ends with the program, which takes the sound as fast as it plays it.
+    std::thread::spawn(move || {
+        let second = tone(PLAYED).take(SAMPLE_RATE.into());
+        let second: Vec<_> = second.flat_map(f32::to_le_bytes).collect();
+        if let Some(mut speakers) = speakers {
+            while speakers.write_all(&second).is_ok() {}
+        }
+    });
+    let mut decoder = OpusDecoder::new(SAMPLE_RATE.into(), 2)
+        .map_err(|err| Inconclusive(format!("no decoder for the sound: {err}")))?;
+    let deadline = Instant::now() + LIMIT;
+    let mut heard = Vec::new();
+    let mut packets = 0;
+    while !has_tone(&mut heard, PLAYED) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(packet) = viewer.sound.recv_timeout(left) else {
+            return Err(Expired(format!(
+                "the viewer does not hear what the desktop plays, in {packets} packets of sound"
+            )));
+        };
+        packets += 1;
+        let mut samples = vec![0.0; 2 * PIECE];
+        let frames = decoder
+            .decode(&packet.data, PIECE, &mut samples)
+            .map_err(|err| Failed(format!("the sound cannot be decoded: {err}")))?;
+        heard.extend(samples.iter().step_by(2).take(frames));
+    }
+    Ok(())
+}
+
+/// Has a program on the desktop record what the viewer speaks.
+fn speak(viewer: &Viewer) -> Result<(), Verdict> {
+    let session = &viewer.session;
+    let offer = viewer.call("asking for the microphone", microphone::offer(session))?;
+    let Some(voice) = session.open_voice().filter(|_| offer == Offer::Takes) else {
+        return Err(Failed(format!("the desktop takes no voice: {offer:?}")));
+    };
+    let switch = |on| microphone::switch(session, on);
+    viewer.call("adding the microphone", switch(true))?;
+    viewer.runtime.spawn(say(voice, tone(SPOKEN)));
+
+    let mut recorder = Command::new("parec");
+    let mut recorder = Tool::start(recorder.args(SAMPLES).stdout(Stdio::piped()))?;
+    let recording = recorder.0.stdout.take();
+    let (send, samples) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut recording = recording?;
+        let mut sample = [0; 4];
+        while recording.read_exact(&mut sample).is_ok() {
+            send.send(f32::from_le_bytes(sample)).ok()?;
+        }
+        Some(())
+    });
+    let deadline = Instant::now() + LIMIT;
+    let mut heard = Vec::new();
+    while !has_tone(&mut heard, SPOKEN) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(sample) = samples.recv_timeout(left) else {
+            return Err(Expired(
+                "the desktop does not record what the viewer speaks".into(),
+            ));
+        };
+        heard.push(sample);
+    }
+    viewer.call("removing the microphone", switch(false))
+}
+
+/// Sends `sound` until the `voice` ends, each packet once its last sample would have been recorded.
+async fn say(voice: Voice, mut sound: impl Iterator<Item = f32>) {
+    let codec = voice.codec();
+    let packet = usize::try_from(codec.samples(codec.packet_time())).unwrap_or_default();
+    let mut recorded = tokio::time::interval(codec.packet_time());
+    while voice.is_open() {
+        let recorded = recorded.tick().await.into_std();
+        let samples = sound.by_ref().take(packet).collect();
+        voice.send(VoicePacket { samples, recorded });
+    }
+}
+
+/// A program of the desktop, which ends with this.
+struct Tool(Child);
+
+impl Tool {
+    fn start(command: &mut Command) -> Result<Self, Verdict> {
+        match command.spawn() {
+            Ok(child) => Ok(Self(child)),
+            Err(err) => Err(Inconclusive(format!("{command:?} does not start: {err}"))),
+        }
+    }
+}
+
+impl Drop for Tool {
+    fn drop(&mut self) {
+        let Self(child) = self;
+        child.kill().and_then(|()| child.wait()).ok();
+    }
+}
+
+fn tone(pitch: f32) -> impl Iterator<Item = f32> {
+    let place = |sample| f32::from(sample) / f32::from(SAMPLE_RATE);
+    // Each has whole waves in a second, so one second goes over into the next.
+    (0..SAMPLE_RATE)
+        .cycle()
+        .map(move |sample| 0.5 * (TAU * (pitch * place(sample)).fract()).sin())
+}
+
+/// Takes the whole pieces out of `heard`, and returns whether one is a tone of this `pitch`.
+fn has_tone(heard: &mut Vec<f32>, pitch: f32) -> bool {
+    let whole = heard.len() / PIECE * PIECE;
+    let heard: Vec<_> = heard.drain(..whole).collect();
+    heard.chunks(PIECE).any(|piece| {
+        let place = |sample| TAU * pitch * f32::from(sample) / f32::from(SAMPLE_RATE);
+        let waves = (0_u16..).zip(piece);
+        let (sine, cosine, power) = waves.fold((0.0, 0.0, 0.0), |sums, (sample, value)| {
+            let (sine, cosine, power) = sums;
+            let (at_sine, at_cosine) = place(sample).sin_cos();
+            let power = value.mul_add(*value, power);
+            (
+                value.mul_add(at_sine, sine),
+                value.mul_add(at_cosine, cosine),
+                power,
+            )
+        });
+        // Of a pure tone, all the power is at its pitch.
+        let pieces = f32::from(u16::try_from(PIECE).unwrap_or(u16::MAX));
+        let at_pitch = 2.0 * sine.hypot(cosine).powi(2) / pieces;
+        power / pieces > 1e-4 && at_pitch > 0.8 * power
     })
 }
 
@@ -409,6 +567,7 @@ struct Viewer {
     runtime: Runtime,
     session: Session,
     video: Receiver<EncodedFrame>,
+    sound: Receiver<EncodedAudio>,
     decoder: Decoder,
     gpu: Gpu,
     renderer: VideoRenderer,
@@ -450,10 +609,13 @@ impl Viewer {
         let gpu = Gpu::new(wgpu::Features::empty())?;
         let renderer = VideoRenderer::new(&gpu.device, FORMAT);
         let deadline = Instant::now() + LIMIT;
-        let (session, mut events, video) = loop {
+        let (session, mut events, video, sound) = loop {
             let (sender, video) = std::sync::mpsc::sync_channel(QUEUE);
-            match runtime.block_on(Session::connect(&mut options.clone(), sender, None)) {
-                Ok((session, events)) => break (session, events, video),
+            // More than comes until it is heard is left out.
+            let (speakers, sound) = std::sync::mpsc::sync_channel(QUEUE);
+            let (mut options, audio) = (options.clone(), Some(Audio::Both(speakers)));
+            match runtime.block_on(Session::connect(&mut options, sender, audio)) {
+                Ok((session, events)) => break (session, events, video, sound),
                 // OS Services starts with the desktop and may not listen yet.
                 Err(ConnectError::Connect(_)) if Instant::now() < deadline => {
                     std::thread::sleep(PAUSE);
@@ -478,6 +640,7 @@ impl Viewer {
             runtime,
             session,
             video,
+            sound,
             decoder: Decoder::with_context(&VideoContext::software(), Arc::default()),
             gpu,
             renderer,

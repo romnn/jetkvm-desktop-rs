@@ -1,6 +1,8 @@
 # shellcheck shell=sh disable=SC2034
 # GNOME on Wayland, drawn by the processor.
 type=wayland
+# The sound server, which starts with the first program that uses it.
+export SOUND=pipewire
 
 desktop() {
     # Neither the overview nor the welcome of a first start.
