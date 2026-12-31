@@ -11,7 +11,6 @@ use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
-use super::tvs::Tvs;
 use super::{computers, power, settings};
 use crate::machine::Question;
 
@@ -52,7 +51,6 @@ const TABS_WITHOUT_POWER: [(Tab, &str); 2] =
 pub struct View {
     tab: Tab,
     metrics: Metrics,
-    tvs: Tvs,
 }
 
 impl View {
@@ -60,7 +58,6 @@ impl View {
         Self {
             tab: Tab::Metrics,
             metrics: Metrics::default(),
-            tvs: Tvs::default(),
         }
     }
 
@@ -85,7 +82,7 @@ impl View {
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
-        if self.tvs.asks(snapshot) {
+        if self.metrics.tvs.asks(snapshot) {
             self.show_tvs();
         }
         let has_power = snapshot.has_jetkvm || snapshot.machine.direct.is_some();
@@ -109,15 +106,8 @@ impl View {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| match self.tab {
                     Tab::Metrics => {
-                        self.metrics.show(
-                            ui,
-                            page.height(),
-                            snapshot,
-                            &mut self.tvs,
-                            &palette,
-                            now,
-                            &mut actions,
-                        );
+                        self.metrics
+                            .show(ui, page.height(), snapshot, &palette, now, &mut actions);
                     }
                     Tab::Power => power::show(ui, snapshot, &palette, &mut actions),
                     Tab::Settings => settings::show(ui, snapshot, &palette, &mut actions),
@@ -130,7 +120,7 @@ impl View {
                 .request_repaint_after(SPAN.div_f32(pixels.max(1.0)));
         }
 
-        actions.extend(self.tvs.news(snapshot));
+        actions.extend(self.metrics.tvs.news(snapshot));
         if let Some(question) = &snapshot.machine.question
             && let Some(send) = confirmation(ui.ctx(), question, &palette)
         {
@@ -145,13 +135,12 @@ impl View {
     /// Opens the panel with the TVs, whichever tab is open.
     pub fn show_tvs(&mut self) {
         self.select(Tab::Metrics);
-        self.tvs.open();
+        self.metrics.tvs.open();
     }
 
     fn select(&mut self, tab: Tab) {
         if self.tab == Tab::Metrics && tab != Tab::Metrics {
-            self.metrics.clear_counters();
-            self.tvs.close();
+            self.metrics.leave();
         }
         self.tab = tab;
     }

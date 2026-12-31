@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use jetkvm_desktop_cast::Failure;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::display;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
@@ -1123,6 +1124,15 @@ impl App {
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
             settings_unsaved: self.saving.problem().cloned(),
         }
+    }
+
+    /// Says that a TV does not play, unless the list of the TVs does.
+    fn on_tv_failure(&mut self, failure: Failure) {
+        if !self.tv.is_looked_at() {
+            let message = Message::tv_failed(&failure.tv);
+            self.notices.say(message, Instant::now());
+        }
+        self.tv.on_failure(failure);
     }
 
     /// Asks the JetKVM for a keyframe, which the TV needs.
@@ -3464,13 +3474,7 @@ impl App {
                 self.share_clipboard();
                 return self.update_side();
             }
-            UserEvent::TvFailed(failure) => {
-                if !self.tv.is_looked_at() {
-                    self.notices
-                        .say(Message::tv_failed(&failure.tv), Instant::now());
-                }
-                self.tv.on_failure(failure);
-            }
+            UserEvent::TvFailed(failure) => self.on_tv_failure(failure),
             UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }
         self.show_news();

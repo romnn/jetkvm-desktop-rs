@@ -173,6 +173,7 @@ pub struct Metrics {
     /// The metric the user picked for a section's graph.
     picked: HashMap<Owner, Metric>,
     diagram: Diagram,
+    pub tvs: Tvs,
 }
 
 /// One frame of the tab.
@@ -188,9 +189,10 @@ struct Frame<'a> {
 }
 
 impl Metrics {
-    /// A session can change while another tab is open.
-    pub fn clear_counters(&mut self) {
+    /// Hears that another tab is open now, during which the session can change.
+    pub fn leave(&mut self) {
         self.numbers.clear();
+        self.tvs.close();
     }
 
     /// Draws the tab, at least as tall as the `visible` part of the window.
@@ -199,7 +201,6 @@ impl Metrics {
         ui: &mut Ui,
         visible: f32,
         snapshot: &Snapshot,
-        tvs: &mut Tvs,
         palette: &Palette,
         now: Instant,
         actions: &mut Vec<Action>,
@@ -234,7 +235,7 @@ impl Metrics {
         };
 
         self.measure(&frame, &sections);
-        self.hero(&frame, row(HERO), snapshot, tvs, actions);
+        self.hero(&frame, row(HERO), snapshot, actions);
         let path = row(PATH);
         let path = Rect::from_min_size(
             path.min + vec2(MARGIN, 26.0),
@@ -337,11 +338,10 @@ impl Metrics {
 
     /// The latency in large, what the viewer shows, and whether all is well.
     fn hero(
-        &self,
+        &mut self,
         frame: &Frame<'_>,
         rect: Rect,
         snapshot: &Snapshot,
-        tvs: &mut Tvs,
         actions: &mut Vec<Action>,
     ) {
         let Frame { ui, palette, .. } = frame;
@@ -363,7 +363,13 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
-        let edge = buttons(frame, pos2(right, rect.top() + 8.0), snapshot, tvs, actions);
+        let edge = buttons(
+            frame,
+            pos2(right, rect.top() + 8.0),
+            snapshot,
+            &mut self.tvs,
+            actions,
+        );
         let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
