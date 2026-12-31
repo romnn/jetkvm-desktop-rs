@@ -170,6 +170,9 @@ pub struct GuestClipboard {
     pub write: bool,
     /// Whether every write also sets the primary selection.
     pub primary: bool,
+    /// Whether a direct connection takes long and formatted texts on a channel of their own.
+    #[serde(rename = "longText")]
+    pub long_text: bool,
 }
 
 /// Which file transfers the target allows.

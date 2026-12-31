@@ -1,4 +1,4 @@
-//! Copied files and pictures travel over ordered data channels on a direct connection.
+//! Copied files, pictures and long texts travel over ordered data channels on a direct connection.
 
 use std::fs::{self, File};
 use std::io::{self, Write as _};
@@ -17,36 +17,53 @@ use crate::session::{ChannelMessage, DataChannel, Session};
 const IDLE: Duration = Duration::from_secs(30);
 const WINDOW: usize = 512 * 1024;
 
-const PICTURE: &str = "guest-clipboard-png";
-/// The wire limit is the clipboard crate's `LARGEST_PNG`.
-const LARGEST_PNG: usize = 12 << 20;
+/// The limit is the clipboard crate's `LARGEST_COPY`.
+const LARGEST_COPY: usize = 12 << 20;
 
-/// Fetches the PNG at the target's clipboard change count.
+/// What a copy is that goes over whole, each on a channel with a label of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copied {
+    /// A PNG.
+    Picture,
+    /// A text with its formatting, as the clipboard crate's `CopiedText` has it in bytes.
+    Text,
+}
+
+impl Copied {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Picture => "guest-clipboard-png",
+            Self::Text => "guest-clipboard-text",
+        }
+    }
+}
+
+/// Fetches the copy at the target's clipboard change count.
 ///
 /// # Errors
 ///
 /// Fails if the copy changed, the transfer stalled or the target sent invalid data.
-pub async fn read_picture(session: &Session, count: u64) -> io::Result<Vec<u8>> {
+pub async fn read_copy(session: &Session, kind: Copied, count: u64) -> io::Result<Vec<u8>> {
     let mut channel = session
-        .open_channel(PICTURE)
+        .open_channel(kind.label())
         .await
         .map_err(io::Error::other)?;
     control_send(&channel, json!({"read": count})).await?;
     let size = control_number(&control_value(&mut channel).await?, "size")
-        .filter(|size| (1..=LARGEST_PNG).contains(size))
-        .ok_or_else(|| io::Error::other("invalid picture size"))?;
-    let mut png = Vec::with_capacity(size);
-    while png.len() < size {
-        let mut credit = (size - png.len()).min(WINDOW);
+        .filter(|size| (1..=LARGEST_COPY).contains(size))
+        .ok_or_else(|| io::Error::other("invalid size of a copy"))?;
+    let mut copy = Vec::with_capacity(size);
+    while copy.len() < size {
+        let mut credit = (size - copy.len()).min(WINDOW);
         grant(&channel, credit as u64).await?;
         while credit > 0 {
             let ChannelMessage::Binary(bytes) = next(&mut channel).await? else {
-                return Err(io::Error::other("picture transfer interrupted"));
+                return Err(io::Error::other("transfer interrupted"));
             };
             let data = chunk(&bytes, 1)
                 .filter(|data| (1..=FILE_CHUNK_BYTES.min(credit)).contains(&data.len()))
-                .ok_or_else(|| io::Error::other("unexpected picture data"))?;
-            png.extend_from_slice(data);
+                .ok_or_else(|| io::Error::other("unexpected data of a copy"))?;
+            copy.extend_from_slice(data);
             credit -= data.len();
         }
     }
@@ -56,26 +73,31 @@ pub async fn read_picture(session: &Session, count: u64) -> io::Result<Vec<u8>> 
         .and_then(serde_json::Value::as_bool)
         != Some(true)
     {
-        return Err(io::Error::other("picture transfer interrupted"));
+        return Err(io::Error::other("transfer interrupted"));
     }
-    Ok(png)
+    Ok(copy)
 }
 
-/// Sends a PNG at the given count and returns the new count, or `None` if the target refused it.
+/// Sends a copy at the given count and returns the new count, or `None` if the target refused it.
 ///
 /// # Errors
 ///
 /// Fails if the copy changed, the transfer stalled or the target did not confirm the write.
-pub async fn write_picture(session: &Session, count: u64, png: &[u8]) -> io::Result<Option<u64>> {
-    if !(1..=LARGEST_PNG).contains(&png.len()) {
-        return Err(io::Error::other("invalid picture size"));
+pub async fn write_copy(
+    session: &Session,
+    kind: Copied,
+    count: u64,
+    copy: &[u8],
+) -> io::Result<Option<u64>> {
+    if !(1..=LARGEST_COPY).contains(&copy.len()) {
+        return Err(io::Error::other("invalid size of a copy"));
     }
     let mut channel = session
-        .open_channel(PICTURE)
+        .open_channel(kind.label())
         .await
         .map_err(io::Error::other)?;
-    control_send(&channel, json!({"write": count, "size": png.len()})).await?;
-    let mut left = png;
+    control_send(&channel, json!({"write": count, "size": copy.len()})).await?;
+    let mut left = copy;
     while !left.is_empty() {
         let reply = control_value(&mut channel).await?;
         if reply
@@ -87,7 +109,7 @@ pub async fn write_picture(session: &Session, count: u64, png: &[u8]) -> io::Res
         }
         let credit = control_number(&reply, "bytes")
             .filter(|bytes| (1..=WINDOW.min(left.len())).contains(bytes))
-            .ok_or_else(|| io::Error::other("invalid picture credit"))?;
+            .ok_or_else(|| io::Error::other("invalid credit"))?;
         let (window, rest) = left.split_at(credit);
         for data in window.chunks(FILE_CHUNK_BYTES) {
             let mut message = 1u32.to_le_bytes().to_vec();
@@ -111,7 +133,7 @@ pub async fn write_picture(session: &Session, count: u64, png: &[u8]) -> io::Res
         .and_then(serde_json::Value::as_u64)
         .filter(|written| *written != count)
         .map(Some)
-        .ok_or_else(|| io::Error::other("the computer did not confirm the picture"))
+        .ok_or_else(|| io::Error::other("the computer did not confirm the copy"))
 }
 
 fn control_number(value: &serde_json::Value, key: &str) -> Option<usize> {

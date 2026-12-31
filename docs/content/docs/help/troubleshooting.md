@@ -287,7 +287,8 @@ For other connections, see [where there is a switch]({{< ref "/docs/use/sound-an
 
 ## The clipboard or a file does not arrive
 
-- **"Copied text not shared":** it is longer than about 64 KB.
+- **"Copied text not shared":** it is [too long]({{< ref "/docs/use/clipboard-and-files.md#long-and-formatted-text" >}}), or it did not come over.
+  While [files are copied]({{< ref "/docs/use/clipboard-and-files.md#get-files-and-folders" >}}), nothing else does: click into the viewer and leave it again afterwards.
 - **"Copied password not shared":** your password manager marked it as secret, and [a setting]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) allows you to paste it with the keyboard.
 - **"Not pasted":** the viewer left a paste out that would have pasted [something older]({{< ref "/docs/use/clipboard-and-files.md#when-a-paste-is-left-out" >}}).
 - **"The clipboard is not shared":** GNOME has no clipboard for programs without a window unless Xwayland is installed, [on either computer]({{< ref "/docs/use/clipboard-and-files.md#what-to-know" >}}).

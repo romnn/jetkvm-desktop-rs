@@ -32,7 +32,15 @@ On a direct connection, copy a screenshot here, then focus the viewer and paste 
 
 Pictures up to 12 MiB as PNG and up to 16,777,216 pixels can cross the clipboard. Marked pictures stay on the computer where you copied them. When a copy holds both plain text and a picture, the viewer shares the text.
 
-If a paste shortcut says **Not pasted** while the picture is on its way, try again. A menu or local application can still paste the previous contents until the picture arrives. On Linux, use the regular paste shortcut for pictures, since <kbd>Shift</kbd>+<kbd>Insert</kbd> can paste the primary selection.
+A paste shortcut waits up to two seconds for the picture. If it says **Not pasted**, try again in a moment. A menu or local application can still paste the previous contents until the picture arrives. On Linux, use the regular paste shortcut for pictures, since <kbd>Shift</kbd>+<kbd>Insert</kbd> can paste the primary selection.
+
+### Long and formatted text
+
+On a direct connection, up to 4 MiB of text go over, and the formatting goes with it, such as the links of a web page or the cells of a table.
+A program that knows only plain text gets that.
+Both programs have to be newer than 1.1.0.
+
+Through a JetKVM, plain text of up to about 64 KB goes over.
 
 ### What is not shared
 
@@ -40,9 +48,9 @@ If a paste shortcut says **Not pasted** while the picture is on its way, try aga
   To send one from here, enable [`share-clipboard-passwords`]({{< ref "/docs/settings/reference.md#in-the-settings-file" >}}), copy it after the viewer shows the computer and press a paste shortcut in the viewer.
   Even with that setting, a marked password already on your clipboard when the viewer first shows a computer stays here.
 - **Content copied for the viewer itself,** such as a pairing code or the password of a JetKVM, stays here even when you switch computers.
-- **Files and formatting** stay on their own computer.
+- **Files** stay on their own computer.
   To bring back files, use [Paste here](#get-files-and-folders).
-- **Text longer than about 64 KB** stays where it is.
+- **Text that is [too long](#long-and-formatted-text)** stays where it is.
   The side window says why under **Settings**.
 
 On Sway and other desktops built on wlroots, a program running through Xwayland can lose the secret mark.
@@ -68,7 +76,7 @@ A paste from a menu or with the mouse cannot wait.
 If the viewer says **Not pasted**, it also leaves out keys you pressed while waiting, such as <kbd>Enter</kbd>.
 This keeps a terminal from running an older command.
 
-- If the text is still on its way or the transfer failed, try pasting again in a moment.
+- If the copy is still on its way or the transfer failed, try pasting again in a moment.
 - If the copy must stay here, paste again to use what the other computer has.
 
 ### What to know
@@ -77,7 +85,7 @@ This keeps a terminal from running an older command.
   A Linux terminal can paste the primary selection, so on Linux or an unknown system the viewer needs confirmation that OS Services sets both selections.
 - If the viewer has no access to the clipboard on this computer, you can still copy and paste on the other computer.
 - If a dictation program puts the previous text back after a paste, that counts as another copy.
-  It replaces whatever was on the other clipboard with plain text.
+  It replaces whatever was on the other clipboard.
 - After a restart, a direct connection can put the shared text back if the other clipboard is entirely empty.
   Through a JetKVM, copy the text again.
 - GNOME needs Xwayland for clipboard sharing and for copying or pasting in the viewer's own fields.

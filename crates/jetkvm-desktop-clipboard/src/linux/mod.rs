@@ -17,6 +17,7 @@ use crate::{Clipboard, Error, Held, Reading};
 /// The type that a password manager offers beside a secret, on both.
 const MARK: &str = "x-kde-passwordManagerHint";
 const PNG: &str = "image/png";
+const HTML: &str = "text/html";
 const FILES: &str = "text/uri-list";
 
 /// How long the program that copied has to answer, as long as `arboard` gives it.

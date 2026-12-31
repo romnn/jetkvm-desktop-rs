@@ -174,6 +174,10 @@ impl Message {
         line: Cow::Borrowed("Copied text not shared"),
         quiet: Some("It is too long"),
     };
+    pub const TEXT_NOT_FETCHED: Self = Self {
+        line: Cow::Borrowed("Copied text not shared"),
+        quiet: Some("Settings says why"),
+    };
     pub const PASSWORD: Self = Self {
         line: Cow::Borrowed("Copied password not shared"),
         quiet: Some("The settings file can allow it"),
@@ -184,8 +188,7 @@ impl Message {
     };
 
     /// Said instead of a paste, which would have pasted something older.
-    pub const NOT_PASTED_YET: Self = Self::not_pasted("The copied text is still on its way");
-    pub const NOT_PASTED_PICTURE: Self = Self::not_pasted("The copied picture is still on its way");
+    pub const NOT_PASTED_YET: Self = Self::not_pasted("The copy is still on its way");
     pub const NOT_PASTED_TOO_LONG: Self = Self::not_pasted("The copied text is too long");
     pub const NOT_PASTED_PASSWORD: Self =
         Self::not_pasted("A copied password stays on this computer");

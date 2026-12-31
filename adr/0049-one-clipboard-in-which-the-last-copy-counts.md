@@ -26,11 +26,13 @@ There is one shortcut to paste and no notice for an ordinary copy.
   It looks at the local clipboard on focus and checks its change count every 100 ms while focused.
   A new text goes over at once, also for a paste from a menu.
 - One task orders the transfers between clipboards.
-  It remembers the local copy and what the other computer held before the user copied there.
+  It remembers the local copy and what the other computer held when that copy was first dealt with.
+  Whatever else the other computer has later is newer, also after a failed transfer.
+  Where a computer counts its copies, the count tells one from another, and the contents do otherwise.
   On focus loss it brings a changed text back, provided nothing newer appeared here while it waited.
   Returning to the window with the same clipboard leaves the other computer's copy alone.
 - Only a new session can follow a restart.
-  If OS Services reports an entirely empty clipboard then, the viewer sends the shared text again.
+  If OS Services reports an entirely empty clipboard then, the viewer deals with the local copy anew.
   An older reply without `nothing` could mean a picture or files, so the viewer leaves it alone.
 
 **The paste key waits for the text.**
@@ -51,7 +53,7 @@ There is one shortcut to paste and no notice for an ordinary copy.
   A write already sent can still finish.
 - A copy that cannot be shared costs one paste, unless the other computer has a newer copy.
   A second paste lets the user choose what is already there.
-  A failed transfer must succeed before its text can be pasted.
+  A failed transfer must succeed before its text can be pasted, unless the other computer has a newer copy.
 - A menu or mouse click does not identify itself as a paste, so it cannot wait.
 
 **Marked secrets stay on the computer that holds them.**
@@ -60,9 +62,10 @@ The viewer must know the target's operating system to tell a paste from a contro
 Even then, what was already marked at activation and what was copied for a viewer prompt stay here.
 The two programs use the same crate to check the marks and read the content of a single copy.
 
-**Only plain text crosses the connection.**
-Directly and through a JetKVM, the viewer uses the existing `guestClipboardGet` and
-`guestClipboardSet` calls and the advertised read and write permissions.
+**A short plain text uses the same two calls everywhere.**
+Directly and through a JetKVM, these are `guestClipboardGet` and `guestClipboardSet`, with the advertised read
+and write permissions.
+[ADR 88](0088-more-than-short-text-crosses-the-direct-clipboard.md) has what else crosses a direct connection.
 Putting back an earlier text counts as another copy.
 To avoid an echo between clipboard bridges, the sender leaves a selection alone if it can promptly confirm that it already holds the requested text.
 
