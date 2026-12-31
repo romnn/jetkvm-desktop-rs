@@ -32,6 +32,8 @@ DISPLAY = ":9"
 WIDTH, HEIGHT = 1280, 720
 PICTURE = "/opt/e2e/evidence/viewer.png"
 
+PASSWORD = "open sesame"
+
 # Whether the monitor of the computer sleeps, by the kernel.
 POWER = next(Path("/sys/class/drm").glob("card*-Virtual-1/dpms"))
 
@@ -146,6 +148,8 @@ class Laptop(Viewer):
     def open_viewer(self):
         # Neither the side window nor a sound that nobody hears.
         self.write_settings("jetkvm-desktop", "side-window = false\n")
+        # In the middle, the pointer would cover what the viewer says.
+        self.xdotool("mousemove", "0", "0")
         log_level = "RUST_LOG=info,jetkvm_desktop=debug"
         self.program = self.start("env", log_level, "/opt/e2e/jetkvm-desktop", "--no-audio", COMPUTER)
         self.viewer = self.window(os.uname().nodename)
@@ -214,13 +218,15 @@ def connect(address):
 
 def check():
     run("tc", "qdisc", "add", "dev", "tailscale0", "root", "netem", "delay", DELAY, "limit", "10000")
-    laptop = Laptop()
-    Computer().let_in(laptop)
+    laptop, computer = Laptop(), Computer()
+    computer.let_in(laptop)
+    computer.set_password(PASSWORD)
     sleeps = "SLEEPS" in os.environ
     if sleeps:
         run("runuser", "--login", "test", "--command", ". /opt/e2e/desktop.sh && fall_asleep")
         wait_until(lambda: POWER.read_text() == "Off\n", "the monitor does not sleep", Inconclusive)
     laptop.open_viewer()
+    enter_password(laptop)
     computer = Desktop("the computer", "127.0.0.1")
     try:
         begin(laptop, computer, sleeps)
@@ -236,6 +242,15 @@ def check():
         raise
     finally:
         laptop.save_screen()
+
+
+def enter_password(laptop):
+    """Types the password that the computer asks for besides the key, once wrong."""
+    laptop.focus(laptop.viewer)
+    for typed, question in (("wrong", "Enter the password of"), (PASSWORD, "Wrong password")):
+        wait_until_it_says(laptop, question)
+        laptop.xdotool("type", typed)
+        laptop.press("Return")
 
 
 def begin(laptop, computer, sleeps):
