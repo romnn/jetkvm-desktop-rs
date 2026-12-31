@@ -431,11 +431,12 @@ mod tests {
         let plain = folder.key_file()?;
         std::thread::scope(|scope| {
             // It ends once nobody listens, and what it says ends with the first reading that fails.
-            let (tell, readings) = mpsc::sync_channel(0);
+            let (tell, readings) = mpsc::sync_channel(1);
             scope.spawn(|| {
                 let tell = tell;
                 while let Ok(Some(file)) = folder.key_file() {
-                    if tell.send(file).is_err() {
+                    // It goes on reading while nobody listens, so that it sees the change itself.
+                    if let Err(mpsc::TrySendError::Disconnected(_)) = tell.try_send(file) {
                         break;
                     }
                 }
