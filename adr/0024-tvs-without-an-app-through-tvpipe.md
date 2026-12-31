@@ -75,8 +75,11 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   although it announces it.
   Google Cast has not been tried on a device yet, only with Chromium's
   [standalone receiver](https://chromium.googlesource.com/openscreen).
-- The delay is larger than with Moonlight: Google Cast holds 300 ms of the stream back, and tvpipe's
-  authors measured about a quarter of a second from screen to screen over AirPlay.
+- The delay is larger than with Moonlight: an Apple TV holds 170 ms of the stream back, and any other TV 300 ms.
+  Picture and sound get the same, so that they belong together.
+  Without a word from us, tvpipe has a TV with AirPlay show the picture after 100 ms and play its sound after
+  170 ms, below which the sound crackled on its authors' Apple TV.
+  They measured about a quarter of a second from screen to screen that way, to which this adds 70 ms.
 - Picking a TV interrupts the viewer for the moment the new connection takes, unless the JetKVM sends
   H.264 already.
   What runs in OS Services over the session, such as a transfer, ends with it.

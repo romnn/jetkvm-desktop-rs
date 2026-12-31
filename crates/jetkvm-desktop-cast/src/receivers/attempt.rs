@@ -110,13 +110,19 @@ impl Attempt<'_> {
         pictures: &mut Pictures,
         sounds: &mut Sounds<P>,
     ) -> Result<End, TvError> {
-        let Receiver { target, rate, .. } = self.receiver;
+        let Receiver {
+            target,
+            rate,
+            delay,
+            ..
+        } = self.receiver;
         let options = options(&self.receivers.pairings).to(target);
         // The size and rate the pictures really have come from their parameter sets.
         // Google Cast is sent at most three times the bitrate stated here, and a target that is
         // connected to directly sends up to 50 Mbit/s.
         let options = options
             .audio(*rate, 2)
+            .latency(*delay)
             .h264(1920, 1080, 60)
             .bitrate_kbps(20_000);
         let started = std::time::Instant::now();
