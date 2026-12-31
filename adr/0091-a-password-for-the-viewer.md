@@ -31,12 +31,16 @@ fails, the earlier file stays.
 
 - **The viewer asks once, when it starts,** before it looks for computers or connects to anything, a JetKVM included.
   It stays unlocked until it is closed.
+  The viewer reads its key only then, and makes it at its first start, so a password that is set meanwhile locks no open
+  viewer out.
+  What connects or looks for computers takes the open key, so none of it can run before.
 - **With a password set, the commands under `jetkvm-desktop machine` ask in the terminal,** and `--print-key` too.
   Without a terminal they fail and say why.
   `--yes` answers for the power action alone.
 - **The file `key` is then an [age](https://age-encryption.org/v1) file** with a passphrase, in ASCII armor, and what is
   in it is the one line of ADR 38.
-  The crate `age` reads and writes it, and slows down guessing with scrypt.
+  The crate `age` reads and writes it, and slows down guessing with scrypt, at a cost of 2^18 on every machine.
+  Left to itself, it would measure the machine, and a busy moment would give a weaker file.
   A file that does not open stays as it is, and the viewer stays locked: the password is wrong, or the file is damaged.
 - **A viewer from before this cannot read that file** and does not replace it.
   It still connects to a JetKVM, which needs no key.
