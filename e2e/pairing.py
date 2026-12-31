@@ -205,11 +205,11 @@ def run(*command, check=True):
     return done
 
 
-def wait_until(happened, otherwise):
+def wait_until(happened, otherwise, error=Failed):
     deadline = time.monotonic() + LIMIT
     while not (result := happened()):
         if time.monotonic() > deadline:
-            raise Failed(f"{otherwise} within {LIMIT} s")
+            raise error(f"{otherwise} within {LIMIT} s")
         time.sleep(0.1)
     return result
 
@@ -349,7 +349,8 @@ def check():
     Shell(laptop, at="desk").works()
 
 
-def main():
+def main(check):
+    """Makes the network, runs `check` in it, and ends with the verdict."""
     clock = Clock()
     try:
         # Before the viewers, OS Services waits for an interface of Tailscale.
@@ -369,4 +370,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(check)

@@ -3,6 +3,8 @@
 type=wayland
 # The sound server, which starts with the first program that uses it.
 export SOUND=pipewire
+# The viewer has no picture of a monitor that sleeps, as `fall_asleep` has it.
+export SLEEPS=true
 export SWAYSOCK=/tmp/sway.sock
 
 desktop() {
@@ -43,6 +45,11 @@ print(*sorted(place(**output) for output in json.load(sys.stdin) if output["acti
         echo "sway has the monitors $monitors, not $2"
         return 3
     }
+}
+
+# Has the monitor sleep after two seconds without input, and wake with the next, as people have sway do it.
+fall_asleep() {
+    swaymsg "exec swayidle timeout 2 'swaymsg \"output * power off\"' resume 'swaymsg \"output * power on\"'"
 }
 
 check() {

@@ -85,7 +85,7 @@ jobs:
             fail-fast: false
             matrix:
                 desktop: [sway, xorg, gnome]
-                check: [session]
+                check: [session, window]
                 include:
                     # Which viewers get in does not depend on the desktop.
                     - desktop: sway

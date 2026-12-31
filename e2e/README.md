@@ -25,6 +25,18 @@ It checks that a wrong code lets nobody in, that a second viewer takes over only
 one that was forgotten goes and stays out, also after OS Services started anew.
 Then it allows the local network, from which nobody gets in before that, and has a connection find its computer
 although another one has the first of its addresses.
+
+`CHECK=window` uses the viewer as people do, with its window and its keys, and `window.py` says how.
+The viewer is on a computer of its own in the same machine, with a network and a screen that is only in memory, so
+it has a clipboard of its own too.
+Another scene stands beside it for the program in which people copy.
+It checks that the window shows the picture and takes the mouse and the keys, and that Ctrl+V pastes what was copied
+last here, also right after the copy and while a long text is still on its way.
+It checks that a text and a picture from the computer are here once the viewer loses the focus, and that no copy
+goes back to where it came from.
+Under sway, the monitor sleeps before the viewer connects, which has to say so, and a key has to wake it.
+At the end another user takes the screen for a while: the viewer has to say so, and its keys must arrive nowhere.
+
 `task --exit-code e2e` ends with 2 for failed and 3 for inconclusive.
 To look for a rare failure, let it run until it does not pass: `while task e2e; do :; done`.
 
@@ -36,8 +48,8 @@ After `kill -9` a folder `tmp…` stays in it, or beside the image, which can go
 | File | What it is |
 | --- | --- |
 | `screen-1.png`, `screen-2.png` | the two outputs of the graphics card at the end, as QEMU has them; one without a monitor is black |
-| `viewer.png` | the last picture that the viewer decoded in the last session, if it got one |
-| `viewer.log` | the viewer's log of all sessions, with all that the scene reported, or each command of `pairing.py` with what it said |
+| `viewer.png` | the last picture that the viewer decoded in the last session, if it got one, or the screen of `window.py` at the end |
+| `viewer.log` | the viewer's log of all sessions, with all that the scene reported, or each command of `pairing.py` or `window.py` with what it said |
 | `service.log`, `scene.log` | what the two programs in the desktop said; an installed OS Services writes to the journal |
 | `journal.log`, `console.log`, `qemu.log` | the system, its start, and QEMU itself |
 
@@ -57,6 +69,10 @@ The `.sh` names the type of its session and its sound server, starts the desktop
 runs `session <monitor>` for each arrangement of monitors.
 The viewer hears a tone under each, and speaks one only where `SOUND` is `pipewire`, as OS Services has a
 microphone only there.
+Where the viewer has no picture of a monitor that sleeps, the `.sh` sets `SLEEPS` and has `fall_asleep` put it to
+sleep as a user's own settings do.
+Under Xorg the viewer has a picture even then, and GNOME leaves that to its settings daemon, which its image
+does not have.
 A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
 it is.
 
@@ -133,3 +149,5 @@ The TV generates a fresh key and certificate each time and announces itself thro
    button that bounces.
    Only a modifier shows that the release of a key arrives.
 1. Take texts and files that no session before used, so that what one left passes for nothing.
+1. Give the window of the viewer the focus, and wait until it shows a new number before you press a key.
+   A key that comes sooner than the viewer learns of the focus is lost.

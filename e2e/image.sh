@@ -28,9 +28,10 @@ echo 'APT::Snapshot "20261212T000000Z";' > /etc/apt/apt.conf.d/50snapshot
 # A repository that does not answer would leave older packages in the image.
 apt-get -qq --error-on=any update
 # The service takes VAAPI, EGL and GLES from the computer, and the check draws with Vulkan.
+# The window of the viewer is on a screen of Xvfb, where xdotool presses the keys and Tesseract reads.
 apt-get -qq install --no-install-recommends $packages \
-    dbus-user-session gir1.2-gtk-4.0 libegl1 libgles2 libva-drm2 libva2 mesa-vulkan-drivers \
-    python3-gi-cairo
+    dbus-user-session gir1.2-gtk-4.0 libegl1 libgles2 libva-drm2 libva2 libxkbcommon-x11-0 \
+    mesa-vulkan-drivers python3-gi-cairo tesseract-ocr xdotool xvfb
 useradd --create-home --shell /bin/bash test
 echo 'test ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/test
 # The console is for the desktop, and no timer catches up during a check on what it missed since.

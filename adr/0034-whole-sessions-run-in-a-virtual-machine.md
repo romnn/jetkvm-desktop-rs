@@ -21,13 +21,18 @@ that fails for no reason is worse than none: people learn to run it again.
   desktop, reaches no network, and is thrown away.
   The check runs inside it and connects over the loopback address, as OS Services allows, so no
   address is rewritten and no port of the two programs is forwarded.
-- **Two checks share that computer.**
+- **Three checks share that computer.**
   `session` looks at the picture, the input, the sound and what the two sides exchange, on each desktop, with keys that
   each side knows from the start ([ADR 38](0038-each-side-knows-the-other-by-its-key.md)).
   `pairing` goes the way of people, from the code of the setup to a viewer that is forgotten.
   None of that depends on the desktop, so it runs on one.
-  Its viewers connect from a network of their own in the same machine, as OS Services takes nobody who comes
-  from an address of its own computer.
+  `window` uses the viewer with its window as people do, on each desktop: its focus, its keys, the clipboard of the
+  desktop that it is on, and what it says while there is no picture.
+- **The viewers of `pairing` and `window` have a network of their own in the same machine,** as OS Services takes
+  nobody who comes from an address of its own computer.
+  The window is on an X server without a screen, which has its own focus and its own clipboard, so one machine is
+  enough for the two desktops.
+  What the viewer says there is read from the picture of that screen, as people read it.
 - **A run ends in one of three outcomes**, which the exit code of the check names.
   Any other code is inconclusive.
   - *Passed*: the behaviour was seen.
@@ -62,5 +67,4 @@ that fails for no reason is worse than none: people learn to run it again.
   Who has none of the recipe makes one, from Ubuntu's cloud image by its checksum and packages as of one
   day, so that all have the same.
 - A further desktop costs two files, an image and a job of its own.
-- Linux is the only target that these checks control so far, and the viewer runs there without its
-  window.
+- Linux is the only target that these checks control so far, and the window of the viewer runs only under X11.

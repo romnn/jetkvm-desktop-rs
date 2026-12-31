@@ -23,6 +23,7 @@ desktop() {
         # it got, and the X server refuses that if it was before. The property is one more event.
         until window=$(focus) && xprop -root _NET_SUPPORTING_WM_CHECK | grep "$window\$"; do sleep 0.1; done
         xprop -root -format E2E 8s -set E2E ready
+        arrange 1 --off || exit
         exec /opt/e2e/programs.sh
     ) &
     echo on | sudo tee /sys/class/drm/card*-Virtual-2/status
@@ -58,7 +59,6 @@ session() {
 }
 
 check() {
-    arrange 1 --off || return
     session || return
     # OS Services shows the primary monitor, also beside a second one.
     # That one is on the right, as the scene's window stays where it is when its monitor moves.

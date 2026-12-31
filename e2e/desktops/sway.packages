@@ -1,1 +1,1 @@
-sway pipewire-pulse wireplumber pulseaudio-utils
+sway pipewire-pulse wireplumber pulseaudio-utils swayidle

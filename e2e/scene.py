@@ -21,10 +21,18 @@ A check connects to port 8081, and each line is one message as JSON:
                                                  the mouse button went down or up on this pixel
     {"copy": {"text": "a text", "html": "<b>a text</b>"}}
                                                  a request to put this on the clipboard
-    {"copied": {"text": "a text", "html": null}}  somebody put this on the clipboard, this window included
+    {"copy": {"picture": 5}}                     the same with a picture that no other number has
+    {"copied": {"text": "a text", "html": null, "own": false}}
+                                                 somebody put this on the clipboard, or this window itself
+    {"copied": {"picture": "6e0d…", "own": true}}
+                                                 the same for a picture, by the checksum of its pixels
+    {"pasted": {"text": "a text", "html": null, "own": false}}
+                                                 Ctrl+V was pressed, and the clipboard had this
 """
 
+import hashlib
 import json
+import random
 import time
 
 import gi
@@ -36,13 +44,15 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 PORT = 8081
 # What it shows first, which the launcher looks for.
 START = 0x1B
+# The size of a picture that it copies.
+WIDTH, HEIGHT = 640, 360
 
 
 class Scene(Gtk.ApplicationWindow):
     def __init__(self, app):
         self.area = Gtk.DrawingArea()
         self.area.set_draw_func(self.paint)
-        super().__init__(application=app, child=self.area)
+        super().__init__(application=app, title="scene", child=self.area)
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self.on_key, True)
         keys.connect("key-released", self.on_key, False)
@@ -118,46 +128,81 @@ class Scene(Gtk.ApplicationWindow):
     def pixels(self, length):
         return int(length * self.get_surface().get_scale())
 
-    def on_key(self, _keys, value, _code, _state, pressed):
+    def on_key(self, _keys, value, _code, state, pressed):
         self.tell({"key": {"name": Gdk.keyval_name(value), "pressed": pressed}})
+        if pressed and value == Gdk.KEY_v and state & Gdk.ModifierType.CONTROL_MASK:
+            self.read_clipboard(lambda content: self.tell({"pasted": content}))
 
     def on_button(self, _click, _presses, x, y, pressed):
         self.tell({"button": {"pressed": pressed, "x": self.pixels(x), "y": self.pixels(y)}})
 
-    def on_copy(self, clipboard):
+    def on_copy(self, _clipboard):
         self.copies += 1
-        clipboard.read_text_async(None, self.on_text, self.copies)
+        copy = self.copies
 
-    def on_text(self, clipboard, result, copy):
+        def report(content):
+            # Otherwise its parts can be of two copies, and the later one is read by itself.
+            if content and copy == self.copies:
+                self.tell({"copied": content})
+
+        self.read_clipboard(report)
+
+    def read_clipboard(self, report):
+        """Calls `report` with what the clipboard has now, or with `None` if that cannot be read."""
+        clipboard = self.get_clipboard()
+        own = clipboard.is_local()
+
+        def add_owner(content):
+            report(content and content | {"own": own})
+
+        if clipboard.get_formats().contain_mime_type("image/png"):
+            clipboard.read_texture_async(None, self.on_picture, add_owner)
+        else:
+            clipboard.read_text_async(None, self.on_text, add_owner)
+
+    def on_picture(self, clipboard, result, report):
+        try:
+            picture = Gdk.TextureDownloader.new(clipboard.read_texture_finish(result))
+        except GLib.Error as error:
+            print(f"no picture on the clipboard: {error.message}", flush=True)
+            report(None)
+            return
+        picture.set_format(Gdk.MemoryFormat.R8G8B8)
+        pixels, _stride = picture.download_bytes()
+        report({"picture": hashlib.sha256(pixels.get_data()).hexdigest()})
+
+    def on_text(self, clipboard, result, report):
         try:
             text = clipboard.read_text_finish(result)
         except GLib.Error as error:
             print(f"no text on the clipboard: {error.message}", flush=True)
+            report(None)
             return
         if clipboard.get_formats().contain_mime_type("text/html"):
-            clipboard.read_async(["text/html"], GLib.PRIORITY_DEFAULT, None, self.on_html, copy, text)
+            clipboard.read_async(["text/html"], GLib.PRIORITY_DEFAULT, None, self.on_html, report, text)
         else:
-            self.report_copy(copy, text, None)
+            report({"text": text, "html": None})
 
-    def on_html(self, clipboard, result, copy, text):
+    def on_html(self, clipboard, result, report, text):
         try:
             stream, _type = clipboard.read_finish(result)
         except GLib.Error as error:
             print(f"no formatting on the clipboard: {error.message}", flush=True)
+            report(None)
             return
         whole = Gio.MemoryOutputStream.new_resizable()
         flags = Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET
-        whole.splice_async(stream, flags, GLib.PRIORITY_DEFAULT, None, self.on_whole, copy, text)
+        whole.splice_async(stream, flags, GLib.PRIORITY_DEFAULT, None, self.on_whole, report, text)
 
-    def on_whole(self, whole, result, copy, text):
+    def on_whole(self, whole, result, report, text):
         whole.splice_finish(result)
         html = whole.steal_as_bytes().get_data().decode()
-        self.report_copy(copy, text, html)
+        report({"text": text, "html": html})
 
-    def report_copy(self, copy, text, html):
-        # Otherwise its parts can be of two copies, and the later one is read by itself.
-        if copy == self.copies:
-            self.tell({"copied": {"text": text, "html": html}})
+    def copy(self, content):
+        if not self.get_clipboard().set_content(content):
+            print("the desktop takes no clipboard from the scene", flush=True)
+            self.get_application().quit()
 
     def tell(self, message):
         line = json.dumps(message)
@@ -193,9 +238,12 @@ class Scene(Gtk.ApplicationWindow):
                         for kind, content in [("text/html", html), ("text/plain;charset=utf-8", text)]
                         if content is not None
                     ]
-                    if not self.get_clipboard().set_content(Gdk.ContentProvider.new_union(offers)):
-                        print("the desktop takes no clipboard from the scene", flush=True)
-                        self.get_application().quit()
+                    self.copy(Gdk.ContentProvider.new_union(offers))
+                case {"copy": {"picture": number}}:
+                    pixels = GLib.Bytes.new(random.Random(number).randbytes(3 * WIDTH * HEIGHT))
+                    layout = Gdk.MemoryFormat.R8G8B8
+                    picture = Gdk.MemoryTexture.new(WIDTH, HEIGHT, layout, pixels, 3 * WIDTH)
+                    self.copy(Gdk.ContentProvider.new_for_bytes("image/png", picture.save_to_png_bytes()))
             self.read(requests)
 
 
