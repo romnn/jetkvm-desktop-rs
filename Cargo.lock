@@ -2899,7 +2899,6 @@ dependencies = [
 name = "jetkvm-desktop-pairing"
 version = "1.1.0"
 dependencies = [
- "argon2",
  "base64",
  "color-eyre",
  "ed25519-dalek",
@@ -3940,6 +3939,7 @@ version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ded22991b43cd15561b62b2e1cf9ace1344a8534eebec96202d5c96a77a6616a"
 dependencies = [
+ "argon2",
  "curve25519-dalek",
  "derive-where",
  "digest 0.10.7",

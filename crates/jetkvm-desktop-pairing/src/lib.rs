@@ -35,7 +35,8 @@
 //! let mut open = service::OpenCode::new(&code);
 //!
 //! // The service introduces itself, and the viewer does not know its key.
-//! let connection = service::Connection::new(office, Name::new("office")?, "1.0.0");
+//! // This one has no password.
+//! let connection = service::Connection::new(office, Name::new("office")?, "1.0.0", None);
 //! let own = semver::Version::new(1, 0, 0);
 //! let introduction = viewer::Introduction::read(connection.message(), &own)?;
 //! let introduction = introduction.ok_or_eyre("unknown message")?;
@@ -51,8 +52,7 @@
 //! let viewer::Proof { message, computer } = next(pairing.read(exchange.message())?)?;
 //! let sent = computer.offer(&laptop, "the viewer's SDP", None);
 //! let proven = next(exchange.read(&mut open, &message)?)?;
-//! // This computer has no password.
-//! let service::Checked::Offer(offer) = next(proven.read(sent.message(), None)?)? else {
+//! let service::Checked::Offer(offer) = next(proven.read(sent.message())?)? else {
 //!     return Err(eyre::eyre!("it asks for a password"));
 //! };
 //!
@@ -89,22 +89,22 @@
 //! # let laptop = KeyPair::generate();
 //! # let office = Arc::new(KeyPair::generate());
 //! # let (known_computer, known_viewer) = (office.public(), laptop.public());
-//! # let connection = service::Connection::new(office, Name::new("office")?, "1.0.0");
-//! # let own = semver::Version::new(1, 0, 0);
-//! # let introduction = viewer::Introduction::read(connection.message(), &own)?;
-//! # let introduction = introduction.ok_or_eyre("unknown message")?;
 //! let password = Password::new("open sesame")?;
 //! let registration = service::PasswordRegistration::new(&password);
 //! let mut tries = service::PasswordTries::default();
 //!
+//! let name = Name::new("office")?;
+//! let connection = service::Connection::new(office, name, "1.0.0", Some(registration));
+//! # let own = semver::Version::new(1, 0, 0);
+//! # let introduction = viewer::Introduction::read(connection.message(), &own)?;
+//! # let introduction = introduction.ok_or_eyre("unknown message")?;
 //! let computer = introduction.recognize(&known_computer, Some(password))?;
 //! let sent = computer.offer(&laptop, "the viewer's SDP", None);
 //!
 //! let service::Message::Offer(offer) = next(connection.read(sent.message())?)? else {
 //!     return Err(eyre::eyre!("no offer"));
 //! };
-//! let checked = offer.check(|key| *key == known_viewer, Some(&registration))?;
-//! let service::Checked::Password(request) = checked else {
+//! let service::Checked::Password(request) = offer.check(|key| *key == known_viewer)? else {
 //!     return Err(eyre::eyre!("no password"));
 //! };
 //! let exchange = request.answer(&mut tries, Instant::now())?;

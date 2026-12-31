@@ -67,12 +67,26 @@ impl PasswordExample {
         Ok(computer.sign(&examples.viewer()?, &offered, proof))
     }
 
+    /// A connection to the computer of the examples with this `challenge`, which has the password.
+    fn connection(
+        &self,
+        challenge: &Bytes<32>,
+        examples: &Examples,
+    ) -> eyre::Result<service::Connection> {
+        let Bytes(challenge) = challenge;
+        Ok(service::Connection::with_challenge(
+            examples.service()?,
+            examples.name.clone(),
+            &examples.version,
+            Some(self.registration.parse()?),
+            *challenge,
+        ))
+    }
+
     /// The same offer as the service has checked it.
     fn request(&self, examples: &Examples) -> eyre::Result<PasswordRequest> {
-        let connection = examples.connection(&self.challenge)?;
-        let registration = self.registration.parse()?;
-        let offer = unchecked(&connection, &self.offer)?;
-        request(offer.check(|_| true, Some(&registration))?)
+        let connection = self.connection(&self.challenge, examples)?;
+        request(unchecked(&connection, &self.offer)?.check(|_| true)?)
     }
 
     /// The service, after it has answered that.
@@ -127,35 +141,35 @@ impl Office {
     }
 
     fn connection(&self) -> eyre::Result<service::Connection> {
-        let key = Arc::clone(&self.key);
-        Ok(service::Connection::new(key, Name::new("office")?, "1.0.0"))
+        Ok(service::Connection::new(
+            Arc::clone(&self.key),
+            Name::new("office")?,
+            "1.0.0",
+            Some(self.registration.clone()),
+        ))
     }
 
-    fn offer(
+    /// Both sides of a new connection, once the service has checked the offer with this `password`.
+    fn requested(&self, password: &Password) -> eyre::Result<(viewer::Offer, PasswordRequest)> {
+        self.requested_on(&self.connection()?, password)
+    }
+
+    fn requested_on(
         &self,
         connection: &service::Connection,
-        password: Option<&Password>,
-    ) -> eyre::Result<viewer::Offer> {
+        password: &Password,
+    ) -> eyre::Result<(viewer::Offer, PasswordRequest)> {
         let introduction = introduced(connection.message())?;
-        let computer = introduction.recognize(&self.key.public(), password.cloned())?;
-        Ok(computer.offer(&self.viewer, "the viewer's SDP", None))
-    }
-
-    /// Reads an offer by the password of the computer.
-    fn check(
-        &self,
-        connection: &service::Connection,
-        message: &str,
-    ) -> eyre::Result<std::result::Result<Checked, OfferError>> {
+        let computer = introduction.recognize(&self.key.public(), Some(password.clone()))?;
+        let sent = computer.offer(&self.viewer, "the viewer's SDP", None);
         let viewer = self.viewer.public();
-        Ok(unchecked(connection, message)?.check(|key| *key == viewer, Some(&self.registration)))
+        let checked = unchecked(connection, sent.message())?.check(|key| *key == viewer)?;
+        Ok((sent, request(checked)?))
     }
 
     /// Both sides after the service has answered the first try of this password.
     fn exchange(&self, password: &Password) -> eyre::Result<(viewer::Offer, PasswordExchange)> {
-        let connection = self.connection()?;
-        let sent = self.offer(&connection, Some(password))?;
-        let request = request(self.check(&connection, sent.message())??)?;
+        let (sent, request) = self.requested(password)?;
         let exchange = request.answer(&mut PasswordTries::default(), Instant::now())?;
         Ok((sent, exchange))
     }
@@ -199,15 +213,14 @@ fn the_password_is_proved_as_in_the_examples() -> eyre::Result<()> {
 fn the_refusals_are_those_of_the_examples() -> eyre::Result<()> {
     let examples = Examples::read()?;
     let example = &examples.password;
-    let registration: PasswordRegistration = example.registration.parse()?;
 
     // The viewer has no password.
     let without = &examples.password_required;
-    let connection = examples.connection(&without.challenge)?;
+    let connection = example.connection(&without.challenge, &examples)?;
     let computer = known(&without.introduction, examples.service()?.public())?;
     let sent = computer.offer(&examples.viewer()?, &without.viewer_sdp, None);
     expect_that!(sent.message(), eq(&without.offer));
-    let refused = unchecked(&connection, &without.offer)?.check(|_| true, Some(&registration))?;
+    let refused = unchecked(&connection, &without.offer)?.check(|_| true)?;
     let Checked::PasswordRequired(PasswordRequired { paired, message }) = refused else {
         return Err(eyre::eyre!("no password is required: {refused:?}"));
     };
@@ -291,21 +304,53 @@ fn a_wrong_password_ends_the_exchange() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Each try counts as soon as it is answered, and only a right proof takes the count back.
+#[gtest]
+fn only_the_right_password_ends_the_count() -> eyre::Result<()> {
+    let office = Office::new()?;
+    let mut tries = PasswordTries::default();
+    let now = Instant::now();
+    let begin = |tries: &mut PasswordTries| -> eyre::Result<_> {
+        let (sent, request) = office.requested(&office.password)?;
+        Ok(request.answer(tries, now).map(|exchange| (sent, exchange)))
+    };
+    let mut begun = Vec::new();
+    for _ in 0..5 {
+        begun.push(begin(&mut tries)??);
+    }
+    expect_that!(begin(&mut tries)?.is_err(), eq(true));
+
+    let Some(((sent, exchange), (_, other))) = begun.pop().zip(begun.pop()) else {
+        return Err(eyre::eyre!("no try was answered"));
+    };
+    let sent = challenged(sent.read(exchange.message())?)?.prove()?;
+    expect_that!(
+        other.read(&mut tries, sent.message()),
+        err(matches_pattern!(PasswordExchangeError::NoProof))
+    );
+    expect_that!(begin(&mut tries)?.is_err(), eq(true));
+
+    next(exchange.read(&mut tries, sent.message())?)?;
+    for _ in 0..5 {
+        begin(&mut tries)??;
+    }
+    expect_that!(begin(&mut tries)?.is_err(), eq(true));
+    Ok(())
+}
+
 /// Whatever somebody in between changes ends the exchange, for the viewer or for the service.
 #[gtest]
 fn a_changed_exchange_does_not_count() -> eyre::Result<()> {
     let examples = Examples::read()?;
     let example = &examples.password;
-    let registration: PasswordRegistration = example.registration.parse()?;
 
     // The introduction and the offer
-    let connection = examples.connection(&example.challenge)?;
+    let connection = example.connection(&example.challenge, &examples)?;
     for introduction in changed(&example.introduction) {
         let Ok(sent) = example.sent_after(&introduction, &examples) else {
             continue;
         };
-        let offer = unchecked(&connection, sent.message())?;
-        let refused = offer.check(|_| true, Some(&registration));
+        let refused = unchecked(&connection, sent.message())?.check(|_| true);
         expect_that!(refused, err(anything()), "{introduction}");
         expect_that!(sent.read(&example.ke2), err(anything()), "{introduction}");
     }
@@ -313,8 +358,7 @@ fn a_changed_exchange_does_not_count() -> eyre::Result<()> {
         let Ok(offer) = unchecked(&connection, &message) else {
             continue;
         };
-        let refused = offer.check(|_| true, Some(&registration));
-        expect_that!(refused, err(anything()), "{message}");
+        expect_that!(offer.check(|_| true), err(anything()), "{message}");
     }
 
     // What proves that the computer has the password, and that the viewer does
@@ -337,8 +381,7 @@ fn a_proof_counts_for_one_offer() -> eyre::Result<()> {
     let connection = office.connection()?;
     let mut tries = PasswordTries::default();
     let mut exchange = || -> eyre::Result<(viewer::Offer, PasswordExchange)> {
-        let sent = office.offer(&connection, Some(&office.password))?;
-        let request = request(office.check(&connection, sent.message())??)?;
+        let (sent, request) = office.requested_on(&connection, &office.password)?;
         Ok((sent, request.answer(&mut tries, Instant::now())?))
     };
     let (first, with_first) = exchange()?;
@@ -426,14 +469,12 @@ fn each_message_of_the_password_has_its_place() -> eyre::Result<()> {
 fn only_a_known_viewer_hears_of_the_password() -> eyre::Result<()> {
     let examples = Examples::read()?;
     let example = &examples.password;
-    let registration = example.registration.parse()?;
-    let connection = examples.connection(&example.challenge)?;
-    let refused = unchecked(&connection, &example.offer)?.check(|_| false, Some(&registration));
+    let connection = example.connection(&example.challenge, &examples)?;
+    let refused = unchecked(&connection, &example.offer)?.check(|_| false);
     expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
 
-    let connection = examples.connection(&examples.occupied.challenge)?;
-    let refused =
-        unchecked(&connection, &examples.occupied.offer)?.check(|_| true, Some(&registration));
+    let connection = example.connection(&examples.occupied.challenge, &examples)?;
+    let refused = unchecked(&connection, &examples.occupied.offer)?.check(|_| true);
     expect_that!(
         refused,
         err(displays_as(eq(
@@ -449,18 +490,18 @@ fn a_code_does_not_replace_the_password() -> eyre::Result<()> {
     let registration = PasswordRegistration::new(&Password::new("open sesame")?);
     let code = Code::random();
     let laptop = KeyPair::generate();
-    let paired = || -> eyre::Result<(viewer::Computer, service::Proven)> {
+    let paired = |password| -> eyre::Result<(viewer::Computer, service::Proven)> {
         let mut open = OpenCode::new(&code);
-        let attempt = Attempt::with_viewer(&laptop, &code)?;
+        let attempt = Attempt::at(password, &laptop, &code)?;
         let exchange = open.answer(attempt.request()?)?;
         let proof = attempt.proof(&exchange)?;
         let proven = next(exchange.read(&mut open, &proof.message)?)?;
         Ok((proof.computer, proven))
     };
 
-    let (computer, proven) = paired()?;
+    let (computer, proven) = paired(Some(registration.clone()))?;
     let sent = computer.offer(&laptop, "sdp", None);
-    let checked = next(proven.read(sent.message(), Some(&registration))?)?;
+    let checked = next(proven.read(sent.message())?)?;
     let Checked::PasswordRequired(PasswordRequired {
         paired: viewer,
         message,
@@ -473,29 +514,33 @@ fn a_code_does_not_replace_the_password() -> eyre::Result<()> {
     expect_that!(answer.paired, some(anything()));
     expect_that!(answer.place, eq(&Place::PasswordRequired));
 
-    // One from before there were passwords, and one that tries the password here
+    // One from before there were passwords
     let offered = |password| message::Offered {
         sdp: "sdp".into(),
         take_over: None,
         if_free: false,
         password,
     };
-    let (computer, proven) = paired()?;
+    let (computer, proven) = paired(Some(registration.clone()))?;
     let sent = computer.sign(&laptop, &offered(None), PasswordProof::NoPassword);
     expect_that!(
-        proven.read(sent.message(), Some(&registration)),
+        proven.read(sent.message()),
         err(matches_pattern!(OfferError::Outdated))
     );
-    let message = Some(Examples::read()?.password.ke1);
-    let password = Some(message::OfferedPassword { message });
-    let (computer, proven) = paired()?;
-    let sent = computer.sign(&laptop, &offered(password), PasswordProof::NoPassword);
-    expect_that!(
-        proven.read(sent.message(), Some(&registration)),
-        err(matches_pattern!(OfferError::Message(matches_pattern!(
-            MessageError::Order
-        ))))
-    );
+
+    // One that tries a password here, whether or not the computer has one
+    for registration in [Some(registration), None] {
+        let message = Some(Examples::read()?.password.ke1);
+        let password = Some(message::OfferedPassword { message });
+        let (computer, proven) = paired(registration)?;
+        let sent = computer.sign(&laptop, &offered(password), PasswordProof::NoPassword);
+        expect_that!(
+            proven.read(sent.message()),
+            err(matches_pattern!(OfferError::Message(matches_pattern!(
+                MessageError::Order
+            ))))
+        );
+    }
     Ok(())
 }
 
@@ -525,28 +570,37 @@ fn a_password_and_its_registration_have_their_form() -> eyre::Result<()> {
     Ok(())
 }
 
-/// No log shows the password, or what it can be guessed with.
+/// No log shows the password, what it can be guessed with, or what is in an offer.
 #[gtest]
 fn a_password_is_never_shown() -> eyre::Result<()> {
     let office = Office::new()?;
     let connection = office.connection()?;
-    let sent = office.offer(&connection, Some(&office.password))?;
-    let sent_text = format!("{sent:?}");
-    let request = request(office.check(&connection, sent.message())??)?;
-    let request_text = format!("{request:?}");
-    let exchange = request.answer(&mut PasswordTries::default(), Instant::now())?;
-    let exchange_text = format!("{exchange:?}");
-    let challenge = challenged(sent.read(exchange.message())?)?;
-    let registration = office.registration.to_text();
-    for shown in [
+    let (sent, request) = office.requested_on(&connection, &office.password)?;
+    let unchecked = unchecked(&connection, sent.message())?;
+    let mut shown = vec![
         format!("{:?} {:?}", office.password, office.registration),
-        sent_text,
-        request_text,
-        exchange_text,
-        format!("{challenge:?}"),
-    ] {
-        expect_that!(shown, not(contains_substring("open sesame")));
-        expect_that!(shown, not(contains_substring(&registration[..20])));
+        format!("{connection:?} {unchecked:?} {request:?} {sent:?}"),
+    ];
+    let mut tries = PasswordTries::default();
+    let exchange = request.answer(&mut tries, Instant::now())?;
+    shown.push(format!("{exchange:?}"));
+    let challenge = challenged(sent.read(exchange.message())?)?;
+    shown.push(format!("{challenge:?}"));
+    let sent = challenge.prove()?;
+    let offer = next(exchange.read(&mut tries, sent.message())?)?;
+    shown.push(format!("{sent:?} {:?}", Checked::Offer(offer)));
+
+    let registration = office.registration.to_text();
+    for shown in shown {
+        // The last two are in the session description and in the text that is signed around it.
+        for secret in [
+            "open sesame",
+            &registration[..20],
+            "the viewer's SDP",
+            "sdp",
+        ] {
+            expect_that!(shown, not(contains_substring(secret)));
+        }
     }
     Ok(())
 }

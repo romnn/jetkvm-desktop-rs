@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use crate::DeviceOptions;
-use crate::computer::{Gate, Refusal};
+use crate::computer::{Ended, Gate};
 use crate::hid::{HANDSHAKE, HidInput};
 use crate::login::Lock;
 use crate::viewer::{Call, Command, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
@@ -146,10 +146,11 @@ pub(crate) async fn serve(stream: TcpStream, lock: Arc<Lock>, seat: &Seat) -> ey
         Err(err) => return Err(err.into()),
     };
     let (offer, checked) = if let Some(gate) = &seat.gate {
-        match gate.admit(&mut signaling, &seat.version).await? {
-            Some(Ok(offer)) => (SdpOffer::from_sdp_string(offer.sdp())?, Some(offer)),
-            Some(Err(Refusal { code, reason })) => return close(signaling, code, reason).await,
-            None => return Ok(()),
+        match gate.admit(&mut signaling, &seat.version).await {
+            Ok(offer) => (SdpOffer::from_sdp_string(offer.sdp())?, Some(offer)),
+            Err(Ended::Refused { code, reason }) => return close(signaling, code, reason).await,
+            Err(Ended::Left) => return Ok(()),
+            Err(Ended::Failed(err)) => return Err(err.into()),
         }
     } else {
         let metadata = json!({"deviceVersion": seat.version});

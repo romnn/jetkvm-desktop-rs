@@ -3,9 +3,7 @@
 //!
 //! The service registers the secret with itself, so only the three messages of a login travel.
 
-use std::fmt;
-
-use argon2::Argon2;
+use opaque_ke::argon2::{Algorithm, Argon2, Params, Version};
 use opaque_ke::ciphersuite::CipherSuite;
 use opaque_ke::errors::{InternalError, ProtocolError};
 use opaque_ke::generic_array::{ArrayLength, GenericArray};
@@ -56,14 +54,10 @@ impl Ksf for Profile {
         match self {
             Self::Code => Ok(input),
             Self::Password => {
-                let mut stretched = GenericArray::default();
-                argon2::Params::new(64 * 1024, 3, 4, None)
-                    .map(|cost| {
-                        Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, cost)
-                    })
-                    .and_then(|argon2| argon2.hash_password_into(&input, &[0; 16], &mut stretched))
-                    .map_err(|_| InternalError::KsfError)?;
-                Ok(stretched)
+                let cost = Params::new(64 * 1024, 3, 4, None);
+                let cost = cost.map_err(|_| InternalError::KsfError)?;
+                // `opaque-ke` hashes with 16 zero bytes as the salt, since the OPRF has salted the input.
+                Argon2::new(Algorithm::Argon2id, Version::V0x13, cost).hash(input)
             }
         }
     }
@@ -211,13 +205,6 @@ impl ViewerState {
             },
         )?;
         exactly(&finished.message.serialize())
-    }
-}
-
-/// Shows nothing of the secret or of what it is checked with.
-impl fmt::Debug for ViewerState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ViewerState(…)")
     }
 }
 

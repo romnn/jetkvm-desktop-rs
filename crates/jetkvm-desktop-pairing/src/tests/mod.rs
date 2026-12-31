@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::message::{self, Bytes, Kind};
 use crate::opaque::{Profile, Registration, fixed};
-use crate::service::{self, Checked, OfferError, OpenCode, UsedUp};
+use crate::service::{self, Checked, OfferError, OpenCode, PasswordRegistration, UsedUp};
 use crate::viewer::{self, IntroductionError, PasswordProof, Place, Reply};
 use crate::{Code, CodeError, KeyError, KeyPair, MessageError, Name, Paired, PublicKey, Read};
 
@@ -98,6 +98,7 @@ impl Examples {
             self.service()?,
             self.name.clone(),
             &self.version,
+            None,
             *challenge,
         ))
     }
@@ -204,7 +205,7 @@ fn checked(
     message: &str,
     is_known: impl FnOnce(&PublicKey) -> bool,
 ) -> eyre::Result<service::Offer> {
-    offered(unchecked(connection, message)?.check(is_known, None)?)
+    offered(unchecked(connection, message)?.check(is_known)?)
 }
 
 /// The offer that needs no password.
@@ -238,12 +239,17 @@ struct Attempt {
 
 impl Attempt {
     fn new(code: &Code) -> eyre::Result<Self> {
-        Self::with_viewer(&KeyPair::generate(), code)
+        Self::at(None, &KeyPair::generate(), code)
     }
 
-    fn with_viewer(viewer: &KeyPair, code: &Code) -> eyre::Result<Self> {
+    /// The connection to a computer that has this `password`.
+    fn at(
+        password: Option<PasswordRegistration>,
+        viewer: &KeyPair,
+        code: &Code,
+    ) -> eyre::Result<Self> {
         let office = Arc::new(KeyPair::generate());
-        let connection = service::Connection::new(office, Name::new("office")?, "1.0.0");
+        let connection = service::Connection::new(office, Name::new("office")?, "1.0.0", password);
         let introduction = introduced(connection.message())?;
         Ok(Self {
             pairing: introduction.pair(viewer, &Name::new("laptop")?, code),
@@ -349,7 +355,7 @@ fn the_pairing_is_that_of_the_examples() -> eyre::Result<()> {
         let exchange = example.exchange(&connection, &open)?;
         let proven = next(exchange.read(&mut open, &example.ke3)?)?;
         let sent = proof.computer.offer(&examples.viewer()?, "sdp", None);
-        let received = offered(next(proven.read(sent.message(), None)?)?)?;
+        let received = offered(next(proven.read(sent.message())?)?)?;
         Ok((sent, received))
     };
 
@@ -523,7 +529,7 @@ fn a_changed_message_does_not_count() -> eyre::Result<()> {
             continue;
         };
         let sent = computer.offer(&viewer, &example.viewer_sdp, None);
-        let received = unchecked(&connection, sent.message())?.check(|_| true, None);
+        let received = unchecked(&connection, sent.message())?.check(|_| true);
         expect_that!(received, err(anything()), "{introduction}");
     }
 
@@ -532,7 +538,7 @@ fn a_changed_message_does_not_count() -> eyre::Result<()> {
         let Ok(offer) = unchecked(&connection, &message) else {
             continue;
         };
-        expect_that!(offer.check(|_| true, None), err(anything()), "{message}");
+        expect_that!(offer.check(|_| true), err(anything()), "{message}");
     }
 
     // Both kinds of answer.
@@ -555,13 +561,13 @@ fn a_stranger_gets_no_offer_through() -> eyre::Result<()> {
     let computer = known(&example.introduction, examples.service()?.public())?;
     let sent = computer.offer(&stranger, "sdp", None);
 
-    let refused = unchecked(&connection, sent.message())?.check(|key| *key == owner, None);
+    let refused = unchecked(&connection, sent.message())?.check(|key| *key == owner);
     expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
 
     // With the key of the known viewer in place of its own.
     let own = stranger.public().to_string();
     let claimed = sent.message().replace(&own, &owner.to_string());
-    let refused = unchecked(&connection, &claimed)?.check(|key| *key == owner, None);
+    let refused = unchecked(&connection, &claimed)?.check(|key| *key == owner);
     expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
     Ok(())
 }
@@ -577,7 +583,7 @@ fn whoever_relays_a_pairing_gains_nothing() -> eyre::Result<()> {
     let proven = next(exchange.read(&mut open, &proof.message)?)?;
     let own = proof.computer.offer(&KeyPair::generate(), "sdp", None);
     expect_that!(
-        proven.read(own.message(), None),
+        proven.read(own.message()),
         err(matches_pattern!(OfferError::NotKnown))
     );
     Ok(())
@@ -625,7 +631,7 @@ fn each_message_has_its_place() -> eyre::Result<()> {
                 Err(service::PairError::Message(MessageError::Order))
             ),
             matches!(
-                proven()?.read(message, None),
+                proven()?.read(message),
                 Err(OfferError::Message(MessageError::Order))
             ),
         ];
@@ -643,16 +649,21 @@ fn an_offer_counts_for_one_connection() -> eyre::Result<()> {
     let office = Arc::new(KeyPair::generate());
     let connect = |service: &Arc<KeyPair>| -> eyre::Result<service::Connection> {
         let name = Name::new("office")?;
-        Ok(service::Connection::new(Arc::clone(service), name, "1.0.0"))
+        Ok(service::Connection::new(
+            Arc::clone(service),
+            name,
+            "1.0.0",
+            None,
+        ))
     };
     let connection = connect(&office)?;
     let computer = known(connection.message(), office.public())?;
     let recorded = computer.offer(&KeyPair::generate(), "sdp", None);
-    unchecked(&connection, recorded.message())?.check(|_| true, None)?;
+    unchecked(&connection, recorded.message())?.check(|_| true)?;
 
     let elsewhere = Arc::new(KeyPair::generate());
     for connection in [connect(&office)?, connect(&elsewhere)?] {
-        let refused = unchecked(&connection, recorded.message())?.check(|_| true, None);
+        let refused = unchecked(&connection, recorded.message())?.check(|_| true);
         expect_that!(refused, err(matches_pattern!(OfferError::NotKnown)));
     }
     Ok(())
@@ -795,14 +806,14 @@ fn what_is_unknown_is_ignored() -> eyre::Result<()> {
         return Err(eyre::eyre!("the message is known"));
     };
     // Both go on.
-    let offer = unchecked(&connection, sent.message())?.check(|_| true, None);
+    let offer = unchecked(&connection, sent.message())?.check(|_| true);
     expect_that!(offer, ok(anything()));
 
     // A field beside the known ones, in the message and in what is signed.
     let wide = example
         .offer
         .replacen(r#""data":{"#, r#""data":{"more":[1],"#, 1);
-    let offer = unchecked(&connection, &wide)?.check(|_| true, None);
+    let offer = unchecked(&connection, &wide)?.check(|_| true);
     expect_that!(offer, ok(anything()));
     let answered: message::Answered = serde_json::from_str(r#"{"sdp":"v=0","more":true}"#)?;
     expect_that!(answered.sdp, some(eq("v=0")));
@@ -927,7 +938,7 @@ fn noise_is_never_taken_for_a_message() -> eyre::Result<()> {
 
         match connection.clone().read(&text) {
             Ok(Read::Next(service::Message::Offer(offer))) => {
-                if let Ok(Checked::Offer(offer)) = offer.check(|_| true, None) {
+                if let Ok(Checked::Offer(offer)) = offer.check(|_| true) {
                     expect_that!(offer.sdp(), eq(&example.viewer_sdp));
                 }
             }

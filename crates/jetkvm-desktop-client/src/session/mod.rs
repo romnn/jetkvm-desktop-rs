@@ -462,12 +462,12 @@ pub enum ConnectError {
     /// The computer has a password, and the viewer named none in [`Acquaintance::password`].
     #[error("the computer asks for a password")]
     ComputerPasswordRequired,
-    /// The computer has another password than [`Acquaintance::password`].
-    #[error("the password of the computer is wrong")]
+    /// The computer has another password than [`Acquaintance::password`], which is gone by then.
+    #[error("the password of the computer did not work")]
     WrongComputerPassword,
     /// The computer does not look at the password before this `wait` is over, as this viewer has sent too many
     /// wrong ones.
-    #[error("the computer takes the password again in {} s", .wait.as_secs())]
+    #[error("this viewer tried the password too often, and can try again in {} s", .wait.as_secs())]
     PasswordTooEarly {
         /// How long it is from now on.
         wait: Duration,
@@ -611,7 +611,7 @@ impl std::fmt::Debug for Command {
     }
 }
 
-/// The deadline of the setup step underway; each finished step gives the next a fresh one.
+/// The deadline of the setup, which is one for all steps up to the answer of a computer.
 struct Setup {
     deadline: Instant,
 }
@@ -627,25 +627,24 @@ impl Setup {
         self.deadline = Instant::now() + SETUP_STEP_TIMEOUT;
     }
 
-    /// Runs one step of the setup within its deadline.
+    /// Runs one step of the setup within the deadline, which stays as it is.
     async fn step<T>(
-        &mut self,
+        &self,
         step: impl Future<Output = Result<T, ConnectError>>,
     ) -> Result<T, ConnectError> {
-        let output = tokio::time::timeout_at(self.deadline.into(), step)
+        tokio::time::timeout_at(self.deadline.into(), step)
             .await
-            .map_err(|_| ConnectError::Timeout)??;
-        self.advance();
-        Ok(output)
+            .map_err(|_| ConnectError::Timeout)?
     }
 }
 
 impl Session {
     /// Connects to a device and starts the session's task on the current tokio runtime.
     ///
-    /// Each step of the setup, from finding the device to the HID handshake, must
-    /// finish within 10 seconds of the previous one.
-    /// The steps after the answer run in the session's task, which ends with
+    /// To find the device, to open signaling there and to get its answer may take 10 seconds each, and a
+    /// computer has to answer within 10 seconds of the connection.
+    /// Each step after the answer must finish within 10 seconds of the previous one.
+    /// Those steps run in the session's task, which ends with
     /// [`CloseReason::Disconnected`] when one stalls.
     ///
     /// Encoded video goes to `video` without ever blocking: when the queue is full, the
@@ -656,7 +655,7 @@ impl Session {
     ///
     /// What the attempt learns and uses up stays in the `options`, also after a failure: where any known
     /// computer would do, they expect the one that it was about from then on, they say where that has proved
-    /// its key, and the consent to replace somebody is gone.
+    /// its key, and the consent to replace somebody is gone, as is a password that did not work.
     ///
     /// # Errors
     ///
@@ -680,6 +679,9 @@ impl Session {
         };
         options.destination.expected = expected;
         options.acquaintance.proved_at = proved_at;
+        if matches!(joined, Err(ConnectError::WrongComputerPassword)) {
+            options.acquaintance.password = None;
+        }
         let Joined {
             socket,
             setup,
@@ -2191,6 +2193,7 @@ impl<'a> Candidates<'a> {
                     known.map(Some)
                 }
             };
+            let mut has_proved = false;
             let joined = match known {
                 Ok(known) => {
                     if let Some(known) = &known
@@ -2200,22 +2203,18 @@ impl<'a> Candidates<'a> {
                         // It was about somebody else.
                         self.failure = None;
                     }
-                    join(opened, known, options, &mut consent, audio.cloned()).await
+                    let audio = audio.cloned();
+                    join(opened, known, options, &mut consent, audio, &mut has_proved).await
                 }
                 Err(err) => Err(err),
             };
+            // The right computer is found, and another address of it could cost another try of the password.
+            if has_proved {
+                self.proved_at = Some(device.into());
+                return joined;
+            }
             match joined {
-                // Only the right computer signs what leads to these, and nothing else ends the search for it.
-                Ok(_)
-                | Err(
-                    ConnectError::Occupied(_)
-                    | ConnectError::ComputerPasswordRequired
-                    | ConnectError::WrongComputerPassword
-                    | ConnectError::PasswordTooEarly { .. },
-                ) => {
-                    self.proved_at = Some(device.into());
-                    return joined;
-                }
+                Ok(joined) => return Ok(joined),
                 Err(err) => self.pass_over(address, err),
             }
         }
@@ -2249,12 +2248,15 @@ struct Joined {
 
 /// Makes an offer to a device that has introduced itself, a computer that is `known`, and applies the
 /// answer.
+///
+/// `has_proved` is set once a computer has proved its key.
 async fn join(
     opened: Opened,
     known: Option<Known<'_>>,
     options: &SessionOptions,
     consent: &mut Option<Occupied>,
     audio: Option<Audio>,
+    has_proved: &mut bool,
 ) -> Result<Joined, ConnectError> {
     let Opened {
         mut socket,
@@ -2289,15 +2291,19 @@ async fn join(
     };
     let sdp = sdp.to_sdp_string();
     if let Some(known) = known {
-        let answer = known.answer(&mut setup, &mut socket, &sdp, consent).await?;
-        rtc.sdp_api().accept_answer(pending, answer)?;
+        // Its future is large and runs once, so it lives on the heap instead of in every caller's future.
+        let answer = Box::pin(known.answer(&setup, &mut socket, &sdp, consent, has_proved));
+        rtc.sdp_api().accept_answer(pending, answer.await?)?;
     } else {
+        // Only OS Services wants to be done ten seconds after the connection.
+        setup.advance();
         let offer = Message::text(signaling::encode_offer(&sdp));
         setup.step(async { Ok(socket.send(offer).await?) }).await?;
         setup
             .step(accept_answer(&mut socket, &mut rtc, pending))
             .await?;
     }
+    setup.advance();
     Ok(Joined {
         socket,
         setup,
@@ -2318,13 +2324,13 @@ async fn open_at(address: &DeviceAddress, login: Option<&Login>) -> Result<Opene
     // A login is only for the device that gave it, and another one may answer now.
     let login = login.filter(|login| login.device == device);
 
-    let mut setup = Setup::start();
     let resolved = async { Ok(http::resolve(&device).await?) };
-    let addresses = setup.step(resolved).await?;
+    let addresses = Setup::start().step(resolved).await?;
 
     // Signaling: the device speaks first.
     // The WebSocket handshake's future is large and runs once, so it lives on the heap
     // instead of in every caller's future.
+    let setup = Setup::start();
     let mut socket = setup
         .step(Box::pin(open_signaling(addresses, &device, login)))
         .await?;
@@ -2708,6 +2714,20 @@ mod tests {
         outcomes.into_iter().collect()
     }
 
+    /// A step that is done leaves the next one only the time that is left.
+    #[gtest]
+    #[tokio::test]
+    async fn the_steps_up_to_the_answer_share_their_time() -> googletest::Result<()> {
+        let setup = Setup {
+            deadline: Instant::now() + Duration::from_millis(50),
+        };
+        setup.step(async { Ok(()) }).await?;
+        let stalls = setup.step(std::future::pending::<Result<(), _>>());
+        let late = tokio::time::timeout(SETUP_STEP_TIMEOUT / 2, stalls).await?;
+        expect_that!(late, err(matches_pattern!(ConnectError::Timeout)));
+        Ok(())
+    }
+
     /// What a client offered a device.
     struct Offered {
         sdp: String,
@@ -2727,7 +2747,8 @@ mod tests {
             known: vec![key.public()],
             ..Acquaintance::default()
         };
-        let computer = Connection::new(key, Name::new("office")?, env!("CARGO_PKG_VERSION"));
+        let version = env!("CARGO_PKG_VERSION");
+        let computer = Connection::new(key, Name::new("office")?, version, None);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = format!("localhost:{}", listener.local_addr()?.port());
         let device = async move {
@@ -2752,7 +2773,7 @@ mod tests {
                     Read::Next(First::Offer(offer)) => Some(offer),
                     _ => None,
                 };
-                let offer = match offer.or_fail()?.check(|_| true, None)? {
+                let offer = match offer.or_fail()?.check(|_| true)? {
                     Checked::Offer(offer) => Some(offer),
                     _ => None,
                 };

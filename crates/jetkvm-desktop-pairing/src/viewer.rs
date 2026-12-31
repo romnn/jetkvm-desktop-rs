@@ -101,7 +101,6 @@ pub enum PairError {
 }
 
 /// An offer on its way.
-#[derive(Debug)]
 pub struct Offer {
     computer: Computer,
     viewer: PublicKey,
@@ -111,7 +110,6 @@ pub struct Offer {
 }
 
 /// How far the viewer is with proving that it knows the password.
-#[derive(Debug)]
 pub(crate) enum PasswordProof {
     /// It has said that it has none.
     NoPassword,
@@ -142,7 +140,7 @@ pub struct Challenge {
 ///
 /// It has proved its key by then, so the password is wrong at every address of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the password is wrong")]
+#[error("the password did not work")]
 pub struct WrongPassword;
 
 /// What a computer answered, and signed.
@@ -568,6 +566,16 @@ impl Challenge {
             message: message::encode(Kind::Password, message::Exchanged { message }),
             ..offer
         })
+    }
+}
+
+/// Shows whom it is for, and nothing of what is in it.
+impl fmt::Debug for Offer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Offer")
+            .field("computer", &self.computer)
+            .finish_non_exhaustive()
     }
 }
 

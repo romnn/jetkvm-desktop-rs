@@ -19,7 +19,10 @@ use crate::{Password, Read};
 /// Its text, from [`Self::to_text`], is what a program keeps in a file that only its user can read, as it
 /// allows guessing the password.
 #[derive(Clone)]
-pub struct PasswordRegistration(Registration);
+pub struct PasswordRegistration(
+    /// Boxed, as it is large and goes along with the steps of a connection.
+    Box<Registration>,
+);
 
 /// A text that is no [`PasswordRegistration`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -41,7 +44,9 @@ impl PasswordRegistration {
             clippy::expect_used,
             reason = "OPAQUE refuses only a password that is empty or longer than 64 KiB"
         )]
-        Self(registration.expect("a password has 1 to 1024 bytes"))
+        Self(Box::new(
+            registration.expect("a password has 1 to 1024 bytes"),
+        ))
     }
 
     /// The secret text for the key file, which [`str::parse`] reads again.
@@ -62,7 +67,7 @@ impl FromStr for PasswordRegistration {
             .filter(|(_, record)| record.len() == opaque::RECORD)
             .ok_or(PasswordRegistrationError)?;
         Registration::read(Profile::Password, setup, record)
-            .map(Self)
+            .map(|registration| Self(Box::new(registration)))
             .map_err(|_| PasswordRegistrationError)
     }
 }

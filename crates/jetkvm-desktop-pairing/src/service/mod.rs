@@ -1,6 +1,7 @@
 //! The part of OS Services.
 //!
-//! [`Connection::new`] begins each connection, and each step gives the next one:
+//! [`Connection::new`] begins each connection, with the password of the computer if it has one, and each
+//! step gives the next one:
 //!
 //! - A viewer that is known: [`Connection::read`], [`UncheckedOffer::check`].
 //! - One that pairs: [`Connection::read`], [`OpenCode::answer`], [`Exchange::read`],
@@ -48,6 +49,8 @@ pub struct Connection(Introduction);
 struct Introduction {
     service: Arc<KeyPair>,
     text: String,
+    /// What each viewer has to prove besides its key, until the check of its offer.
+    password: Option<PasswordRegistration>,
 }
 
 /// What a newcomer wants.
@@ -116,7 +119,6 @@ pub struct Proven {
 }
 
 /// An offer that anybody can have sent.
-#[derive(Debug)]
 pub struct UncheckedOffer {
     introduction: Introduction,
     viewer: PublicKey,
@@ -171,7 +173,6 @@ pub struct PasswordRequired {
 
 /// An offer that a known viewer made for this connection, on a computer without a password or with the right
 /// one.
-#[derive(Debug)]
 pub struct Offer {
     introduction: Introduction,
     viewer: PublicKey,
@@ -185,18 +186,26 @@ pub struct Offer {
 impl Connection {
     /// Introduces `service`, a computer called `name` whose program has this `version`.
     ///
+    /// Where it has a `password`, no viewer gets an [`Offer`] through without it.
+    ///
     /// # Panics
     ///
     /// Panics when the system has no random numbers.
     #[must_use]
-    pub fn new(service: Arc<KeyPair>, name: Name, version: &str) -> Self {
-        Self::with_challenge(service, name, version, OsRng.r#gen())
+    pub fn new(
+        service: Arc<KeyPair>,
+        name: Name,
+        version: &str,
+        password: Option<PasswordRegistration>,
+    ) -> Self {
+        Self::with_challenge(service, name, version, password, OsRng.r#gen())
     }
 
     pub(crate) fn with_challenge(
         service: Arc<KeyPair>,
         name: Name,
         version: &str,
+        password: Option<PasswordRegistration>,
         challenge: [u8; 32],
     ) -> Self {
         let text = message::encode(
@@ -209,7 +218,11 @@ impl Connection {
                 challenge: message::Bytes(challenge),
             },
         );
-        Self(Introduction { service, text })
+        Self(Introduction {
+            service,
+            text,
+            password,
+        })
     }
 
     /// What somebody without the key of the service sends who repeats its introduction `text`.
@@ -218,6 +231,7 @@ impl Connection {
         Self(Introduction {
             service: impostor,
             text,
+            password: None,
         })
     }
 
@@ -402,17 +416,13 @@ impl Proven {
     ///
     /// Whoever sits in between could otherwise let the pairing pass and offer with a key of their
     /// own.
-    /// On a computer that has a `password`, the pairing ends with [`Checked::PasswordRequired`].
+    /// On a computer that has a password, the pairing ends with [`Checked::PasswordRequired`].
     ///
     /// # Errors
     ///
     /// Returns [`OfferError::NotKnown`] when another key made the offer, or it is not signed for
     /// this connection, and [`OfferError::Outdated`] when the viewer can send no password but needs to.
-    pub fn read(
-        self,
-        text: &str,
-        password: Option<&PasswordRegistration>,
-    ) -> Result<Read<Checked, Self>, OfferError> {
+    pub fn read(self, text: &str) -> Result<Read<Checked, Self>, OfferError> {
         let incoming = Incoming::read(text)?;
         match incoming.kind {
             Kind::Offer => {}
@@ -433,21 +443,21 @@ impl Proven {
             return Err(MessageError::Order.into());
         }
         signed.offer.paired = Some(Paired { key, name });
-        Ok(Read::Next(signed.check(password)?))
+        Ok(Read::Next(signed.check()?))
     }
 }
 
 impl SignedOffer {
-    /// Goes on as the `password` of the computer asks, if it has one.
-    fn check(self, password: Option<&PasswordRegistration>) -> Result<Checked, OfferError> {
+    /// Goes on as the computer asks, which depends on whether it has a password.
+    fn check(self) -> Result<Checked, OfferError> {
         let Self {
-            offer,
-            password: offered,
+            mut offer,
+            password,
         } = self;
-        let Some(registration) = password else {
+        let Some(registration) = offer.introduction.password.take() else {
             return Ok(Checked::Offer(offer));
         };
-        let OfferedPassword { message } = offered.ok_or(OfferError::Outdated)?;
+        let OfferedPassword { message } = password.ok_or(OfferError::Outdated)?;
         let Some(message::Bytes(ke1)) = message else {
             let message = offer.sign(&message::Answered {
                 password_required: Some(true),
@@ -462,14 +472,14 @@ impl SignedOffer {
         Ok(Checked::Password(Box::new(PasswordRequest {
             offer,
             ke1,
-            registration: registration.clone(),
+            registration,
         })))
     }
 }
 
 impl UncheckedOffer {
     /// Checks that `is_known` knows the viewer, and that it signed this offer for this connection, and
-    /// then what it has of the `password`, if the computer has one.
+    /// then what it has of the password, if the computer has one.
     ///
     /// Nothing in the offer is read before the first two hold.
     ///
@@ -477,12 +487,8 @@ impl UncheckedOffer {
     ///
     /// Returns [`OfferError::NotKnown`] when one of these two does not hold, and
     /// [`OfferError::Outdated`] when the viewer can send no password but needs to.
-    pub fn check(
-        self,
-        is_known: impl FnOnce(&PublicKey) -> bool,
-        password: Option<&PasswordRegistration>,
-    ) -> Result<Checked, OfferError> {
-        self.verify(is_known)?.check(password)
+    pub fn check(self, is_known: impl FnOnce(&PublicKey) -> bool) -> Result<Checked, OfferError> {
+        self.verify(is_known)?.check()
     }
 
     fn verify(self, is_known: impl FnOnce(&PublicKey) -> bool) -> Result<SignedOffer, OfferError> {
@@ -567,7 +573,7 @@ impl Offer {
 
     pub(crate) fn sign(&self, answered: &message::Answered) -> String {
         let signed = message::json(answered);
-        let Introduction { service, text } = &self.introduction;
+        let Introduction { service, text, .. } = &self.introduction;
         let parts = [
             text.as_bytes(),
             self.viewer.as_bytes(),
@@ -613,6 +619,27 @@ impl fmt::Debug for Exchange {
             .debug_struct("Exchange")
             .field("viewer", &self.viewer)
             .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shows who made it, and nothing of what is in it.
+impl fmt::Debug for UncheckedOffer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UncheckedOffer")
+            .field("viewer", &self.viewer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shows who made it, and nothing of what is in it.
+impl fmt::Debug for Offer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Offer")
+            .field("viewer", &self.viewer)
+            .field("paired", &self.paired)
             .finish_non_exhaustive()
     }
 }

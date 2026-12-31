@@ -6,18 +6,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use color_eyre::eyre;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jetkvm_desktop_pairing::service::{
     Checked, Connection, Message as First, Offer, OfferError, OpenCode, PairError, PairRequest,
     PasswordRegistration, PasswordRequest, PasswordRequired, PasswordTries, TooEarly, UsedUp,
 };
-use jetkvm_desktop_pairing::{Code, KeyPair, Name, Paired, Password, PublicKey, Read};
+use jetkvm_desktop_pairing::{Code, KeyPair, Name, Paired, PublicKey, Read};
 use parking_lot::Mutex;
 use tokio::net::TcpStream;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{self, Message};
 
 /// The WebSocket close codes for a viewer that is not known, and for one without a valid code.
 const NOT_KNOWN: u16 = 4401;
@@ -35,7 +34,7 @@ pub struct Computer {
     /// The code that it shows as it starts.
     pub code: Option<Code>,
     /// What it asks each viewer for besides its key.
-    pub password: Option<Password>,
+    pub password: Option<PasswordRegistration>,
 }
 
 impl Default for Computer {
@@ -63,15 +62,19 @@ pub(crate) struct Gate {
     tries: Mutex<PasswordTries>,
 }
 
-/// Why the computer closes a connection: with this code and these words.
-pub(crate) struct Refusal {
-    pub(crate) code: CloseCode,
-    pub(crate) reason: String,
+/// Why a connection ends before the computer has an offer to answer.
+pub(crate) enum Ended {
+    /// The viewer left.
+    Left,
+    /// The computer closes it, with this code and these words.
+    Refused { code: CloseCode, reason: String },
+    /// A message could not be sent.
+    Failed(tungstenite::Error),
 }
 
-impl Refusal {
-    fn new(code: u16) -> Self {
-        Self {
+impl Ended {
+    fn refused(code: u16) -> Self {
+        Self::Refused {
             code: code.into(),
             reason: String::new(),
         }
@@ -79,16 +82,37 @@ impl Refusal {
 
     /// The viewer has already got a message that says why.
     fn answered() -> Self {
-        Self {
-            code: CloseCode::Normal,
-            reason: String::new(),
-        }
+        Self::refused(CloseCode::Normal.into())
     }
 
     fn broken(err: &impl ToString) -> Self {
-        Self {
+        Self::Refused {
             code: CloseCode::Error,
             reason: err.to_string(),
+        }
+    }
+}
+
+impl From<tungstenite::Error> for Ended {
+    fn from(err: tungstenite::Error) -> Self {
+        Self::Failed(err)
+    }
+}
+
+impl From<OfferError> for Ended {
+    fn from(err: OfferError) -> Self {
+        match err {
+            OfferError::NotKnown => Self::refused(NOT_KNOWN),
+            OfferError::Outdated | OfferError::Message(_) => Self::broken(&err),
+        }
+    }
+}
+
+impl From<PairError> for Ended {
+    fn from(err: PairError) -> Self {
+        match err {
+            PairError::NotValid => Self::refused(NO_CODE),
+            PairError::Message(_) => Self::broken(&err),
         }
     }
 }
@@ -107,7 +131,7 @@ impl Gate {
             name,
             viewers: Mutex::new(viewers),
             code: Mutex::new(code.as_ref().map(OpenCode::new)),
-            password: password.as_ref().map(PasswordRegistration::new),
+            password,
             tries: Mutex::default(),
         }
     }
@@ -122,53 +146,44 @@ impl Gate {
             .unwrap_or_else(|| Name::new(&viewer.to_string()).expect("a name"))
     }
 
-    /// Introduces the computer and returns the offer of a viewer that it knows by then, or `None` when
-    /// the viewer left.
+    /// Introduces the computer and returns the offer of a viewer that it knows by then.
     pub(crate) async fn admit(
         &self,
         signaling: &mut WebSocketStream<TcpStream>,
         version: &str,
-    ) -> eyre::Result<Option<Result<Offer, Refusal>>> {
-        let mut connection = Connection::new(Arc::clone(&self.key), self.name.clone(), version);
+    ) -> Result<Offer, Ended> {
+        let mut connection = Connection::new(
+            Arc::clone(&self.key),
+            self.name.clone(),
+            version,
+            self.password.clone(),
+        );
         send(signaling, connection.message()).await?;
         let first = loop {
-            let Some(text) = next(signaling).await else {
-                return Ok(None);
-            };
-            match connection.read(&text) {
-                Ok(Read::Next(first)) => break first,
-                Ok(Read::Unknown(same)) => connection = same,
-                Err(err) => return Ok(Some(Err(Refusal::broken(&err)))),
+            let text = next(signaling).await?;
+            match connection.read(&text).map_err(|err| Ended::broken(&err))? {
+                Read::Next(first) => break first,
+                Read::Unknown(same) => connection = same,
             }
         };
         let checked = match first {
-            First::Pair(request) => match self.pair(signaling, request).await? {
-                Some(Ok(checked)) => checked,
-                Some(Err(refusal)) => return Ok(Some(Err(refusal))),
-                None => return Ok(None),
-            },
-            First::Offer(offer) => {
-                let known = |key: &PublicKey| {
-                    let viewers = self.viewers.lock();
-                    viewers
-                        .as_ref()
-                        .is_none_or(|viewers| viewers.contains_key(key))
-                };
-                match offer.check(known, self.password.as_ref()) {
-                    Ok(checked) => checked,
-                    Err(err) => return Ok(Some(Err(refusal_of(&err)))),
-                }
-            }
+            First::Pair(request) => self.pair(signaling, request).await?,
+            First::Offer(offer) => offer.check(|key| {
+                let viewers = self.viewers.lock();
+                viewers
+                    .as_ref()
+                    .is_none_or(|viewers| viewers.contains_key(key))
+            })?,
         };
         match checked {
             Checked::Offer(offer) => {
                 self.save(offer.paired());
-                Ok(Some(Ok(offer)))
+                Ok(offer)
             }
             Checked::PasswordRequired(PasswordRequired { paired, message }) => {
                 self.save(paired.as_ref());
                 send(signaling, &message).await?;
-                Ok(Some(Err(Refusal::answered())))
+                Err(Ended::answered())
             }
             Checked::Password(request) => self.ask_for_password(signaling, *request).await,
         }
@@ -181,93 +196,74 @@ impl Gate {
         }
     }
 
-    /// Returns the offer of a known viewer that has the password, or `None` when the viewer left.
+    /// Returns the offer of a known viewer that has the password.
     async fn ask_for_password(
         &self,
         signaling: &mut WebSocketStream<TcpStream>,
         request: PasswordRequest,
-    ) -> eyre::Result<Option<Result<Offer, Refusal>>> {
+    ) -> Result<Offer, Ended> {
         let answered = request.answer(&mut self.tries.lock(), Instant::now());
         let mut waiting = match answered {
             Ok(exchange) => exchange,
             Err(TooEarly { message }) => {
                 send(signaling, &message).await?;
-                return Ok(Some(Err(Refusal::answered())));
+                return Err(Ended::answered());
             }
         };
         send(signaling, waiting.message()).await?;
         loop {
-            let Some(text) = next(signaling).await else {
-                return Ok(None);
-            };
-            match waiting.read(&mut self.tries.lock(), &text) {
-                Ok(Read::Next(offer)) => return Ok(Some(Ok(offer))),
-                Ok(Read::Unknown(same)) => waiting = same,
-                Err(err) => return Ok(Some(Err(Refusal::broken(&err)))),
+            let text = next(signaling).await?;
+            let read = waiting.read(&mut self.tries.lock(), &text);
+            match read.map_err(|err| Ended::broken(&err))? {
+                Read::Next(offer) => return Ok(offer),
+                Read::Unknown(same) => waiting = same,
             }
         }
     }
 
-    /// Pairs a viewer by the code, and returns what follows its offer, or `None` when the viewer left.
+    /// Pairs a viewer by the code, and returns what follows its offer.
     async fn pair(
         &self,
         signaling: &mut WebSocketStream<TcpStream>,
         request: PairRequest,
-    ) -> eyre::Result<Option<Result<Checked, Refusal>>> {
-        let exchange = match self.code.lock().as_mut().map(|code| code.answer(request)) {
+    ) -> Result<Checked, Ended> {
+        let mut waiting = match self.code.lock().as_mut().map(|code| code.answer(request)) {
             Some(Ok(exchange)) => exchange,
-            None | Some(Err(UsedUp)) => return Ok(Some(Err(Refusal::new(NO_CODE)))),
+            None | Some(Err(UsedUp)) => return Err(Ended::refused(NO_CODE)),
         };
-        send(signaling, exchange.message()).await?;
-
-        let mut waiting = exchange;
+        send(signaling, waiting.message()).await?;
         let mut proven = loop {
-            let Some(text) = next(signaling).await else {
-                return Ok(None);
-            };
+            let text = next(signaling).await?;
             let mut code = self.code.lock();
-            let Some(code) = code.as_mut() else {
-                return Ok(Some(Err(Refusal::new(NO_CODE))));
-            };
-            match waiting.read(code, &text) {
-                Ok(Read::Next(proven)) => break proven,
-                Ok(Read::Unknown(same)) => waiting = same,
-                Err(PairError::NotValid) => return Ok(Some(Err(Refusal::new(NO_CODE)))),
-                Err(PairError::Message(err)) => return Ok(Some(Err(Refusal::broken(&err)))),
+            let code = code.as_mut().ok_or(PairError::NotValid)?;
+            match waiting.read(code, &text)? {
+                Read::Next(proven) => break proven,
+                Read::Unknown(same) => waiting = same,
             }
         };
         loop {
-            let Some(text) = next(signaling).await else {
-                return Ok(None);
-            };
-            match proven.read(&text, self.password.as_ref()) {
-                Ok(Read::Next(checked)) => return Ok(Some(Ok(checked))),
-                Ok(Read::Unknown(same)) => proven = same,
-                Err(err) => return Ok(Some(Err(refusal_of(&err)))),
+            match proven.read(&next(signaling).await?)? {
+                Read::Next(checked) => return Ok(checked),
+                Read::Unknown(same) => proven = same,
             }
         }
     }
 }
 
-fn refusal_of(err: &OfferError) -> Refusal {
-    match err {
-        OfferError::NotKnown => Refusal::new(NOT_KNOWN),
-        OfferError::Outdated | OfferError::Message(_) => Refusal::broken(err),
-    }
+async fn send(
+    signaling: &mut WebSocketStream<TcpStream>,
+    text: &str,
+) -> Result<(), tungstenite::Error> {
+    signaling.send(Message::text(text)).await
 }
 
-async fn send(signaling: &mut WebSocketStream<TcpStream>, text: &str) -> eyre::Result<()> {
-    signaling.send(Message::text(text)).await?;
-    Ok(())
-}
-
-/// Returns the next text of the viewer, or `None` once it left.
-async fn next(signaling: &mut WebSocketStream<TcpStream>) -> Option<String> {
+/// Returns the next text of the viewer.
+async fn next(signaling: &mut WebSocketStream<TcpStream>) -> Result<String, Ended> {
     loop {
-        match signaling.next().await? {
-            Ok(Message::Text(text)) => return Some(text.to_string()),
-            Ok(Message::Close(_)) | Err(_) => return None,
-            Ok(_) => {}
+        match signaling.next().await {
+            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+            Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(Ended::Left),
+            Some(Ok(_)) => {}
         }
     }
 }
