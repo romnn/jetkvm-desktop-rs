@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **On a TV with AirPlay, the sound no longer lags behind the picture.** It was planned 70 ms later on an Apple TV and most others, and more on a busy computer. ([#346](https://github.com/romnn/jetkvm-desktop-rs/pull/346))
+- **On a TV with AirPlay, the sound is closer to the picture.** The viewer had it play 70 ms later on an Apple TV and most others, and later still on a busy computer. ([#346](https://github.com/romnn/jetkvm-desktop-rs/pull/346))
 - **Breaking: stream to a TV with a button instead of a setting.** It is beside the latency in **Metrics**, and on macOS also **View → Stream to a TV…**. The viewer looks for TVs with AirPlay or Google Cast while the list is open, and one that you turn on meanwhile appears within seconds. Moonlight finds the viewer only while the list is open or a TV plays. The `tv` key in the settings file is ignored. ([#343](https://github.com/romnn/jetkvm-desktop-rs/pull/343))
 - **See why 4K changes nothing.** **Settings → Direct connection** greys out **4K** and **1440p** where they would look the same as a smaller one, and says how large the other computer's display is. After a change, a small circle turns until the picture has another size, for about five seconds at most. ([#340](https://github.com/romnn/jetkvm-desktop-rs/pull/340))
 - **Full screen always shows the way out.** The black bar that was empty now says that Ctrl+Esc leaves full screen, for as long as it lasts. Beside the camera of a MacBook, it still says so for the first five seconds. ([#337](https://github.com/romnn/jetkvm-desktop-rs/pull/337))

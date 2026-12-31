@@ -77,7 +77,7 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   [standalone receiver](https://chromium.googlesource.com/openscreen).
 - The delay is larger than with Moonlight: the picture and the sound are scheduled 170 ms ahead on an Apple TV
   and 300 ms ahead on any other TV.
-  Both get the same, and both count from when they arrived, so that they belong together.
+  Both get the same, and both count from when they arrived, so that neither is put behind the other here.
   By itself, tvpipe schedules the picture 100 ms and the sound 170 ms ahead with AirPlay, and both 300 ms on an
   LG TV, which its list of the TVs does not tell from others.
   With 100 ms its authors measured about a quarter of a second from screen to screen.
