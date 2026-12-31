@@ -19,8 +19,9 @@ A check connects to port 8081, and each line is one message as JSON:
     {"key": {"name": "a", "pressed": true}}      a key went down or up
     {"button": {"pressed": true, "x": 9, "y": 9}}
                                                  the mouse button went down or up on this pixel
-    {"copy": "a text"}                           a request to put this on the clipboard
-    {"copied": "a text"}                         somebody put this on the clipboard, this window included
+    {"copy": {"text": "a text", "html": "<b>a text</b>"}}
+                                                 a request to put this on the clipboard
+    {"copied": {"text": "a text", "html": null}}  somebody put this on the clipboard, this window included
 """
 
 import json
@@ -52,6 +53,7 @@ class Scene(Gtk.ApplicationWindow):
         self.add_controller(click)
         self.get_clipboard().connect("changed", self.on_copy)
         self.check = self.number = None
+        self.copies = 0
         self.reported = ""
         self.ticked, self.paused = time.monotonic(), 0
         self.show_number(START)
@@ -123,17 +125,43 @@ class Scene(Gtk.ApplicationWindow):
         self.tell({"button": {"pressed": pressed, "x": self.pixels(x), "y": self.pixels(y)}})
 
     def on_copy(self, clipboard):
-        clipboard.read_text_async(None, self.on_copied)
+        self.copies += 1
+        clipboard.read_text_async(None, self.on_text, self.copies)
 
-    def on_copied(self, clipboard, result):
+    def on_text(self, clipboard, result, copy):
         try:
-            self.tell({"copied": clipboard.read_text_finish(result)})
+            text = clipboard.read_text_finish(result)
         except GLib.Error as error:
             print(f"no text on the clipboard: {error.message}", flush=True)
+            return
+        if clipboard.get_formats().contain_mime_type("text/html"):
+            clipboard.read_async(["text/html"], GLib.PRIORITY_DEFAULT, None, self.on_html, copy, text)
+        else:
+            self.report_copy(copy, text, None)
+
+    def on_html(self, clipboard, result, copy, text):
+        try:
+            stream, _type = clipboard.read_finish(result)
+        except GLib.Error as error:
+            print(f"no formatting on the clipboard: {error.message}", flush=True)
+            return
+        whole = Gio.MemoryOutputStream.new_resizable()
+        flags = Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET
+        whole.splice_async(stream, flags, GLib.PRIORITY_DEFAULT, None, self.on_whole, copy, text)
+
+    def on_whole(self, whole, result, copy, text):
+        whole.splice_finish(result)
+        html = whole.steal_as_bytes().get_data().decode()
+        self.report_copy(copy, text, html)
+
+    def report_copy(self, copy, text, html):
+        # Otherwise its parts can be of two copies, and the later one is read by itself.
+        if copy == self.copies:
+            self.tell({"copied": {"text": text, "html": html}})
 
     def tell(self, message):
         line = json.dumps(message)
-        print(line, flush=True)
+        print(line[:200], flush=True)
         try:
             if self.check:
                 self.check.get_output_stream().write_all(line.encode() + b"\n")
@@ -159,8 +187,15 @@ class Scene(Gtk.ApplicationWindow):
             match json.loads(line):
                 case {"show": number}:
                     self.show_number(number)
-                case {"copy": text}:
-                    self.get_clipboard().set(text)
+                case {"copy": {"text": text, "html": html}}:
+                    offers = [
+                        Gdk.ContentProvider.new_for_bytes(kind, GLib.Bytes.new(content.encode()))
+                        for kind, content in [("text/html", html), ("text/plain;charset=utf-8", text)]
+                        if content is not None
+                    ]
+                    if not self.get_clipboard().set_content(Gdk.ContentProvider.new_union(offers)):
+                        print("the desktop takes no clipboard from the scene", flush=True)
+                        self.get_application().quit()
             self.read(requests)
 
 
