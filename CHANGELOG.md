@@ -10,6 +10,8 @@
 - **Full screen always shows the way out.** The black bar that was empty now says that Ctrl+Esc leaves full screen, for as long as it lasts. Beside the camera of a MacBook, it still says so for the first five seconds. ([#337](https://github.com/romnn/jetkvm-desktop-rs/pull/337))
 - **The windows open in the middle and at a comfortable size.** The viewer takes 1600 by 900 points, or less on a smaller screen so that the side window fits beside it. Under X11 it was 800 by 600 pixels, which is tiny on a screen with a high resolution. On Wayland, it takes 1024 by 576 points, and the desktop decides where it opens. ([#336](https://github.com/romnn/jetkvm-desktop-rs/pull/336))
 - **Both versions at a glance.** **Settings** in the side window and the HUD (`--hud`) show the version of the viewer and that of OS Services on the other computer, directly and through a JetKVM. ([#334](https://github.com/romnn/jetkvm-desktop-rs/pull/334))
+- **Paste a picture from one computer on the next one** when you switch computers in the viewer. Pasting there brought what that computer had copied before. ([#350](https://github.com/romnn/jetkvm-desktop-rs/pull/350))
+- **A picture that could not come over when you left the viewer,** as while files were copied, comes the next time you leave it. ([#350](https://github.com/romnn/jetkvm-desktop-rs/pull/350))
 
 ## v1.1.0
 

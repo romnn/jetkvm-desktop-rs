@@ -998,7 +998,7 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
         let needs_primary =
             shortcut == PasteShortcut::ShiftInsert && target.allows.os != GuestOs::Windows;
         if copy.held != Held::Missing && needs_primary {
-            if matches!(copy.held, Held::Picture | Held::ReceivedPicture) {
+            if copy.held == Held::Picture {
                 // The picture goes for the regular shortcut, which this one is not.
                 let _unasked = self.begin(copy, local, target, moot, false).await;
                 return Err(Message::NOT_PASTED_PRIMARY);
@@ -1143,7 +1143,7 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
             }
             (Held::Other | Held::Picture, None) => return Sent::Stays(Message::NOT_PASTED_KIND),
             (Held::Kept, None) => return Sent::Stays(Message::NOT_PASTED_PRIVATE),
-            (Held::Nothing | Held::ReceivedPicture | Held::Unknown | Held::Missing, None) => {
+            (Held::Nothing | Held::Unknown | Held::Missing, None) => {
                 return Sent::Settled;
             }
         };
@@ -1252,6 +1252,7 @@ impl<T: Clipboard + Clone + PartialEq + Send + Sync + 'static> Exchange<T> {
                 self.problem = Some(NOT_FETCHED);
                 false
             }
+            Held::Picture if whole.is_some() => false,
             Held::TooLarge => {
                 self.problem = Some(TOO_LONG_THERE);
                 true
@@ -1864,6 +1865,9 @@ mod tests {
         async fn read_whole(&self, kind: Kind, count: u64) -> Option<Vec<u8>> {
             self.transferring.notify_one();
             let _waiting = self.transfer.lock().await;
+            if self.refuses.load(Ordering::Relaxed) {
+                return None;
+            }
             self.whole_at(kind, count)
         }
 
@@ -2790,6 +2794,42 @@ mod tests {
         shared.set(false, true).await;
         until(|| shared.local.get().as_deref() == Some("newer")).await;
         assert_eq!(shared.target.get().as_deref(), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn a_picture_from_one_computer_can_be_pasted_on_the_next() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        shared.set(true, true).await;
+        shared.target.copy_image(b"screenshot", false);
+        shared.set(false, true).await;
+        until(|| shared.local.png.lock().is_some()).await;
+
+        let mut shared = shared.switch("on the next one", false);
+        shared.target.direct = true;
+        shared.set(true, true).await;
+        assert_eq!(shared.paste().await, None);
+        let arrived = shared.target.png.lock().clone();
+        assert_eq!(arrived.as_deref(), Some(b"screenshot".as_slice()));
+    }
+
+    /// Its channel is refused while files are copied, for example.
+    #[tokio::test]
+    async fn a_picture_that_did_not_come_back_comes_the_next_time() {
+        let mut shared = Shared::new("here", "there");
+        shared.target.direct = true;
+        shared.set(true, true).await;
+        shared.target.copy_image(b"screenshot", false);
+        shared.target.refuses.store(true, Ordering::Relaxed);
+        shared.set(false, true).await;
+        shared.target.transferring.notified().await;
+        shared.settle().await;
+        assert!(shared.local.png.lock().is_none());
+
+        shared.target.refuses.store(false, Ordering::Relaxed);
+        shared.set(true, true).await;
+        shared.set(false, true).await;
+        until(|| shared.local.png.lock().is_some()).await;
     }
 
     #[tokio::test]

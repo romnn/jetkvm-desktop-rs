@@ -24,8 +24,6 @@ pub enum Held {
     Other,
     /// An unmarked picture at the snapshot's count.
     Picture,
-    /// A picture received from another computer.
-    ReceivedPicture,
     /// The two clipboard calls carry only plain text.
     Text(String),
     /// A text that has formatting too.
@@ -105,14 +103,8 @@ pub struct LocalClipboard<S = Desktop> {
 struct Kept<S> {
     system: S,
     content: Option<String>,
-    /// Where a copy that is known only by its count is from.
-    whole: Option<(u64, Origin)>,
-}
-
-#[derive(Clone, Copy)]
-enum Origin {
-    Prompt,
-    Remote,
+    /// The count of a picture or long text that was copied for a question, which stays here too.
+    whole: Option<u64>,
 }
 
 /// What the next look at the clipboard has to know.
@@ -237,7 +229,6 @@ impl<S: System> LocalClipboard<S> {
             Held::Nothing
             | Held::Other
             | Held::Picture
-            | Held::ReceivedPicture
             | Held::Kept
             | Held::TooLarge
             | Held::Withheld => None,
@@ -250,9 +241,9 @@ impl<S: System> LocalClipboard<S> {
         let whole = if matches!(held, Held::Picture | Held::TooLarge) {
             if keeps == Keeps::Everything || questions > 0 {
                 // The first read can open the desktop clipboard and establish its count.
-                Some(((self.count)(), Origin::Prompt))
+                Some((self.count)())
             } else {
-                kept.whole.filter(|(count, _)| *count == copy)
+                kept.whole.filter(|count| *count == copy)
             }
         } else {
             None
@@ -267,11 +258,7 @@ impl<S: System> LocalClipboard<S> {
         });
         match held {
             Held::Text(_) | Held::Formatted(_) | Held::Secret(_) if stays => Held::Kept,
-            Held::Picture | Held::TooLarge => match whole.map(|(_, origin)| origin) {
-                Some(Origin::Prompt) => Held::Kept,
-                Some(Origin::Remote) => Held::ReceivedPicture,
-                None => held,
-            },
+            Held::Picture | Held::TooLarge if whole.is_some() => Held::Kept,
             Held::Secret(_) if secrets => held,
             Held::Secret(_) => Held::Withheld,
             held => held,
@@ -337,7 +324,7 @@ impl<S: System> Share<S> {
         let mut questions = self.questions();
         let capture = {
             let kept = self.clipboard.kept.lock().await;
-            if questions.stand() || kept.whole.is_some_and(|(copy, _)| copy == count) {
+            if questions.stand() || kept.whole == Some(count) {
                 return Err(Unsent::Gone);
             }
             kept.system.whole_reader(kind)
@@ -380,11 +367,7 @@ impl<S: System> Share<S> {
         if questions.has_changed() {
             return Ok(None);
         }
-        let written = kept.system.put_whole(copy, count)?;
-        kept.whole = written
-            .filter(|_| kind == Kind::Picture)
-            .map(|written| (written, Origin::Remote));
-        Ok(written)
+        kept.system.put_whole(copy, count)
     }
 
     pub async fn changed_since(&self, count: u64) {
