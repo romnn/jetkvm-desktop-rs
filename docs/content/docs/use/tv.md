@@ -34,7 +34,7 @@ With both ways:
 
 What to know:
 
-- **The picture is late:** about a quarter of a second over AirPlay ([measured by the authors of tvpipe](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0024-tvs-without-an-app-through-tvpipe.md#consequences), the library behind this), and about 0.3 seconds with Google Cast.
+- **The picture is late,** together with its sound: some tenths of a second, less on an Apple TV than on others.
 - **These TVs take only H.264.**
   If the viewer gets H.265, it connects once more, which interrupts the picture for a moment and ends file transfers.
 - **A TV with an AirPlay password** does not work.

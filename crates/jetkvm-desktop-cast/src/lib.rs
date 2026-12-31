@@ -86,6 +86,8 @@ pub struct Sound {
     pub samples: Vec<f32>,
     /// How many there are per second: 8000, 12000, 16000, 24000 or 48000.
     pub rate: u32,
+    /// When its packet arrived.
+    pub received: Instant,
 }
 
 /// A TV's question for the PIN it shows, by its number among all there ever were, so that none is
@@ -462,6 +464,7 @@ mod tests {
         let silence = |(), _, _| Sound {
             samples: Vec::new(),
             rate: 48_000,
+            received: Instant::now(),
         };
         let (busy, is_busy) = std::sync::mpsc::channel();
         let (cast, _feed) = Cast::start(options, silence, move |_| {
@@ -499,6 +502,7 @@ mod tests {
         let silence = |(), _, _| Sound {
             samples: Vec::new(),
             rate: 48_000,
+            received: Instant::now(),
         };
         let (told, events) = std::sync::mpsc::channel();
         let tell = move |event| {

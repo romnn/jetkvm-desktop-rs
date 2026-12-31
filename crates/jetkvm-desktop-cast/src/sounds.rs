@@ -102,6 +102,7 @@ mod tests {
         let decode = |(), follows, _| Sound {
             samples: Vec::new(),
             rate: u32::from(follows),
+            received: std::time::Instant::now(),
         };
         let mut sounds = Sounds {
             fed: received,

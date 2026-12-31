@@ -38,6 +38,14 @@ const SEARCH_PAUSE: Duration = Duration::from_secs(1);
 /// How long a TV stays on the list after it answered last, as an answer can get lost.
 const REMEMBERED: Duration = Duration::from_secs(30);
 
+/// How far ahead tvpipe schedules the picture and the sound on a TV.
+///
+/// Left to itself, it schedules the picture 70 ms before the sound with AirPlay, except on an LG TV.
+/// The shorter lead is the one it gives the sound of an Apple TV, and the longer one what an LG TV and
+/// Google Cast get for both; any other TV gets that too, as tvpipe does not tell which ones are from LG.
+const APPLE_TV_DELAY: Duration = Duration::from_millis(170);
+const DELAY: Duration = Duration::from_millis(300);
+
 /// The rate of the sound each protocol takes.
 const AIRPLAY_RATE: u32 = 44_100;
 const CAST_RATE: u32 = 48_000;
@@ -50,6 +58,7 @@ pub(crate) struct Receiver {
     target: String,
     /// The rate of the sound it takes.
     rate: u32,
+    delay: Duration,
     /// Whether it wants a PIN before anything else: it shows one, and is not paired.
     wants_pin: bool,
 }
@@ -72,12 +81,15 @@ impl Receiver {
                 },
                 target: format!("cast:{address}"),
                 rate: CAST_RATE,
+                delay: DELAY,
                 wants_pin: false,
             });
         }
         // Those with AirPlay have no name twice, and prove by their pairing who they are.
         let airplay = device.airplay.as_ref();
         let airplay = airplay.filter(|airplay| airplay.mirroring)?;
+        let model = airplay.model.as_deref();
+        let is_apple_tv = model.is_some_and(|model| model.starts_with("AppleTV"));
         Some(Self {
             target: format!("airplay:{name}"),
             tv: Tv {
@@ -85,6 +97,7 @@ impl Receiver {
                 name,
             },
             rate: AIRPLAY_RATE,
+            delay: if is_apple_tv { APPLE_TV_DELAY } else { DELAY },
             wants_pin: airplay.pin && airplay.paired != Some(true),
         })
     }
@@ -163,6 +176,7 @@ impl Found {
                 tv: tv.clone(),
                 target: format!("airplay:{name}"),
                 rate: AIRPLAY_RATE,
+                delay: DELAY,
                 wants_pin: false,
             },
         });
@@ -308,6 +322,7 @@ mod tests {
         assert_that!(receiver.target, eq("cast:[2001:db8::7]:8009"));
         assert_that!(receiver.tv.id, eq("Chromecast-1234._googlecast._tcp.local"));
         assert_that!(receiver.wants_pin, eq(false));
+        assert_that!(receiver.delay, eq(DELAY));
 
         let airplay = |paired: &str| {
             Device::from_json(
@@ -327,6 +342,7 @@ mod tests {
                         "host": "living-room.local",
                         "port": 7000,
                         "address": "192.0.2.8",
+                        "model": "AppleTV14,1",
                         "mirroring": true,
                         "pin": true,
                         "paired": PAIRED
@@ -340,6 +356,7 @@ mod tests {
         assert_that!(receiver.target, eq("airplay:Living Room"));
         assert_that!(receiver.tv.id, eq("Living Room._airplay._tcp.local"));
         assert_that!(receiver.wants_pin, eq(true));
+        assert_that!(receiver.delay, eq(APPLE_TV_DELAY));
         let receiver = Receiver::new(&airplay("true")?).or_fail()?;
         assert_that!(receiver.wants_pin, eq(false));
         Ok(())
