@@ -588,16 +588,11 @@ impl App {
             full_screen_bars,
             cipher,
             always_on_top,
-            tv,
             share_clipboard_passwords,
             send_all_keys,
             follow_mouse,
             keep_shortcuts,
         } = preferences;
-        let mut streaming = Tv::new(proxy.clone());
-        if tv {
-            streaming.switch(true);
-        }
         Self {
             machine: Machine::default(),
             keys: Keys::default(),
@@ -613,6 +608,7 @@ impl App {
             writer: resources.writer,
             saving: Saving::default(),
             microphone: Microphone::new(proxy.clone()),
+            tv: Tv::new(proxy.clone()),
             inquiry: Inquiry::new(proxy.clone()),
             tasks,
             devices: resources.devices,
@@ -655,7 +651,6 @@ impl App {
             resolution_change: None,
             side_on_top: always_on_top,
             offers_buttons: false,
-            tv: streaming,
             drag: Drag::default(),
             touches: Touches::default(),
             pointer_source: PointerSource::Mouse,
@@ -1122,7 +1117,7 @@ impl App {
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
             hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
-            tv_on: self.tv.is_switched_on(),
+            tvs_shown: self.tv.is_shown(),
             tv: self.tv.state().clone(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
             settings_unsaved: self.saving.problem().cloned(),
@@ -1195,6 +1190,15 @@ impl App {
         }
     }
 
+    /// Shows the TVs in the side window, opening it if needed.
+    pub fn show_tvs(&mut self, event_loop: &ActiveEventLoop) {
+        self.show_side(event_loop);
+        if self.has_side() {
+            self.tv.show(true);
+            self.update_side();
+        }
+    }
+
     fn open_side(&mut self, event_loop: &ActiveEventLoop) {
         let (None, Some(view)) = (&self.side, &self.view) else {
             return;
@@ -1226,10 +1230,11 @@ impl App {
         }
     }
 
-    /// Closes the side window, and with it the microphone and a confirmation that waits there.
+    /// Closes the side window, and with it the microphone, a confirmation that waits there and the TVs' panel.
     fn close_side(&mut self) {
         self.machine.cancel();
         self.end_microphone();
+        self.tv.show(false);
         self.side = None;
         self.update_side();
     }
@@ -2394,10 +2399,6 @@ impl App {
                 self.keep_side_on_top();
                 settings.always_on_top = Some(on);
             }
-            Setting::Tv(on) => {
-                self.tv.switch(on);
-                settings.tv = Some(on);
-            }
             Setting::OpenAtLaunch(open) => {
                 self.target.settings.side_window = Some(open);
                 settings.side_window = Some(open);
@@ -2575,6 +2576,7 @@ impl App {
                 self.hold.manual = on;
                 self.hold.active &= on || self.hold.remote;
             }
+            Action::ShowTvs(shown) => self.tv.show(shown),
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),

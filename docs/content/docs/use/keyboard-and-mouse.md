@@ -100,7 +100,7 @@ Choose **Settings → Window → Full screen bars** in the side window, or set `
   Bad values turn red.
   The buttons beside the latency switch [your microphone and the sound]({{< ref "/docs/use/sound-and-microphone.md" >}}).
 - **Power** lets you [restart, put to sleep or wake a Linux computer directly]({{< ref "/docs/use/power.md" >}}) or [use the controls of a JetKVM]({{< ref "/docs/jetkvm/power.md" >}}).
-- **Settings** shows the video's format, the decoder, the files that you send and receive and the connection, and changes the display, the sound, the microphone, the scaling and the TV.
+- **Settings** shows the video's format, the decoder, the files that you send and receive and the connection, and changes the display, the sound, the microphone and the scaling.
   When something does not work, it also says why.
   At the end, it has the [versions]({{< ref "/docs/run/update.md#versions" >}}) of the viewer and of OS Services.
   Most changes [are saved]({{< ref "/docs/settings/file.md#what-the-side-window-saves" >}}).

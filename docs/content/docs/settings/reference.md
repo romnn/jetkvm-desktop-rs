@@ -26,7 +26,6 @@ OS Services on the other computer has [a few of its own]({{< ref "/docs/settings
 | `side-window` | `true` | opens the side window at the start |
 | `menu-bar-icon` | `true` | shows the macOS menu bar icon for the open viewer, with latency and power actions |
 | `full-screen-bars` | `"quiet"` | [what to show beside the picture in full screen]({{< ref "/docs/use/keyboard-and-mouse.md#the-bars-beside-the-picture" >}}) |
-| `tv` | `false` | lets [a TV]({{< ref "/docs/use/tv.md" >}}) play the stream |
 | `share-clipboard-passwords` | `false` | allows a paste shortcut to send [marked passwords]({{< ref "/docs/use/clipboard-and-files.md#what-is-not-shared" >}}) when the other computer reports its operating system |
 | `software-decoding` | `false` | [decodes the video on the CPU]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
 | `tearing` | `true` | `false` waits for the display, [without a tear in fast motion]({{< ref "/docs/settings/picture.md#a-tear-in-fast-motion" >}}) |

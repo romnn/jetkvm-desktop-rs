@@ -476,6 +476,7 @@ impl Stages<'_> {
                 viewer.app.change_audio(event_loop, change);
             }
             (Some(Picked::SideWindow), Stage::View(viewer)) => viewer.app.show_side(event_loop),
+            (Some(Picked::Tvs), Stage::View(viewer)) => viewer.app.show_tvs(event_loop),
             _ => {}
         }
     }

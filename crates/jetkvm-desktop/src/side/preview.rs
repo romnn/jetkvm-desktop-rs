@@ -410,7 +410,7 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         is_full: false,
         send_all_keys: false,
         hold_mouse: None,
-        tv_on: true,
+        tvs_shown: false,
         tv: tv::State::On(TvStatus {
             pairing: Some(PinRequest(1)),
             moonlight: None,
@@ -522,7 +522,6 @@ pub fn draw_frame(
 fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
     let mut snapshot = normal.clone();
     snapshot.tv = tv::State::Off;
-    snapshot.tv_on = false;
     snapshot.audio.light = light;
     snapshot.audio.microphone =
         Control::microphone(Switch::Offered(MicrophoneId::default()), light);
@@ -621,7 +620,6 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
 fn next_launch(normal: &Snapshot) -> Snapshot {
     Snapshot {
         tv: tv::State::Off,
-        tv_on: false,
         software_decoding: Some(true),
         open_at_launch: false,
         uses_password_file: true,
@@ -695,6 +693,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             playing.stage = Stage::Streaming;
         }
     });
+    let looks = on_tv(|status| *status = TvStatus::default());
     let mut fails = on_tv(|status| {
         status.playing = None;
         let long = tv("The TV With a Name That Is Too Long for Its Row");
@@ -713,7 +712,6 @@ fn draw_the_side_window() -> eyre::Result<()> {
     );
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
-    computer.tv_on = false;
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
@@ -753,8 +751,18 @@ fn draw_the_side_window() -> eyre::Result<()> {
             let refused = without_direct(&normal, problem.reason);
             write("settings-ways-no-input", &[settings], &refused)?;
         }
-        write("settings-playing", &[settings], &plays)?;
-        write("settings-failed", &[settings], &fails)?;
+        write("playing", &[], &plays)?;
+        for (what, tvs) in [
+            ("pin", &normal),
+            ("playing", &plays),
+            ("failed", &fails),
+            ("looking", &looks),
+        ] {
+            let mut tvs = tvs.clone();
+            tvs.tvs_shown = true;
+            write(&format!("tvs-{what}"), &[], &tvs)?;
+            write_at(LEAST_SIZE, &format!("tvs-{what}-smallest"), &[], &tvs)?;
+        }
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
         write("settings-files", &[settings], &with_files(&normal))?;
         write("confirmation", &[], &with_question(&computer))?;
@@ -838,7 +846,6 @@ fn draw_the_displays() -> eyre::Result<()> {
     let start = Instant::now();
     let mut computer = snapshot(State::WithoutJetkvm, start);
     computer.tv = tv::State::Off;
-    computer.tv_on = false;
     let several = with_displays(&computer, None);
     let missing = with_displays(&computer, Some("Studio Display"));
     let settings = below_header(215.0, 22.0);

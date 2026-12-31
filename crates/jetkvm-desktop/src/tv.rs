@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use jetkvm_desktop_cast::{
-    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Sound, Stage, Status, Tv as Device,
+    Cast, Codec, Event, Feed, Options, Picture, PinRequest, Playing, Sound, Stage, Status,
+    Tv as Device,
 };
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
@@ -37,13 +38,23 @@ pub enum State {
 }
 
 impl State {
+    /// The TV that plays the stream, or is about to.
+    pub fn playing(&self) -> Option<&Playing> {
+        match self {
+            Self::On(status) => status.playing.as_ref(),
+            Self::Off | Self::Waiting(_) | Self::Failed(_) => None,
+        }
+    }
+
     /// Whether a TV plays the stream.
     pub fn plays(&self) -> bool {
-        let Self::On(status) = self else {
-            return false;
-        };
-        let stage = status.playing.as_ref().map(|playing| playing.stage);
-        stage == Some(Stage::Streaming)
+        self.playing()
+            .is_some_and(|playing| playing.stage == Stage::Streaming)
+    }
+
+    /// Whether a TV asks for its PIN, or could not play.
+    fn needs_user(&self) -> bool {
+        matches!(self, Self::On(status) if status.pairing.is_some() || status.failure.is_some())
     }
 }
 
@@ -58,10 +69,12 @@ pub struct Link {
 /// Streaming to TVs, on or off.
 pub struct Tv {
     outlet: Arc<Outlet>,
-    /// Started the first time it is switched on.
+    /// Started the first time it is needed.
     cast: Option<Cast>,
-    /// Whether the user wants it on, which only the user changes.
-    wanted: bool,
+    /// Whether it was switched on last.
+    on: bool,
+    /// Whether the panel with the TVs is open.
+    shown: bool,
     /// How it is doing, which only the thread of the [`Cast`] tells.
     state: State,
     /// What that thread told last, until the window has looked at it.
@@ -78,7 +91,8 @@ impl Tv {
         Self {
             outlet: Arc::default(),
             cast: None,
-            wanted: false,
+            on: false,
+            shown: false,
             state: State::Off,
             news: Arc::default(),
             unforgotten: None,
@@ -104,15 +118,24 @@ impl Tv {
         matches!(&self.state, State::On(status) if status.pairing.is_some())
     }
 
-    /// Whether its switch is on: the user wants it, and it has not failed since.
-    ///
-    /// After a failure, switching it on tries again.
-    pub fn is_switched_on(&self) -> bool {
-        self.wanted && !matches!(self.state, State::Failed(_))
+    /// Whether the panel with the TVs is open.
+    pub fn is_shown(&self) -> bool {
+        self.shown
     }
 
-    pub fn switch(&mut self, on: bool) {
-        self.wanted = on;
+    /// Opens the panel with the TVs, or closes it.
+    pub fn show(&mut self, shown: bool) {
+        self.shown = shown;
+        self.switch();
+    }
+
+    /// Lets the TVs find and play the stream while the panel is open or one of them plays.
+    fn switch(&mut self) {
+        let on = self.shown || self.state.playing().is_some();
+        if on == self.on {
+            return;
+        }
+        self.on = on;
         if on && self.cast.is_none() {
             match self.start() {
                 Ok(cast) => self.cast = Some(cast),
@@ -157,15 +180,16 @@ impl Tv {
 
     /// Looks at what the thread told last.
     pub fn take_news(&mut self) {
-        if let Some(state) = self.news.lock().take() {
-            let playing = match &state {
-                State::On(status) => status.playing.as_ref(),
-                State::Off | State::Waiting(_) | State::Failed(_) => None,
-            };
+        let news = self.news.lock().take();
+        if let Some(state) = news {
+            let playing = state.playing();
             self.outlet.watched.send_replace(playing.is_some());
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);
+            // The panel comes back for a PIN and for what went wrong, and the user can close it again.
+            self.shown |= state.needs_user() && !self.state.needs_user();
             self.state = state;
+            self.switch();
         }
     }
 
@@ -362,8 +386,48 @@ fn mono([left, right]: [f32; 2]) -> f32 {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_cast::{Failure, TvError};
     use jetkvm_desktop_client::audio::AudioCodec;
     use std::time::Instant;
+
+    /// A TV that plays goes on without the panel, which comes back when the TV fails.
+    #[gtest]
+    fn tvs_are_served_only_while_somebody_wants_them() {
+        let window = WindowProxy::new(|_| Ok(()));
+        let mut tv = Tv {
+            // As if it had been started, which takes the network.
+            on: true,
+            shown: true,
+            ..Tv::new(window)
+        };
+        let tell = |tv: &mut Tv, change: fn(&mut Status)| {
+            let mut status = Status::default();
+            change(&mut status);
+            *tv.news.lock() = Some(State::On(status));
+            tv.take_news();
+        };
+        tell(&mut tv, |status| {
+            status.playing = Some(Playing {
+                tv: Device {
+                    id: "1".into(),
+                    name: "Kitchen".into(),
+                },
+                stage: Stage::Connecting,
+                needs_h264: false,
+            });
+        });
+        tv.show(false);
+        expect_that!(tv.on, eq(true));
+        tell(&mut tv, |status| {
+            status.failure = Some(Failure {
+                tv: "Kitchen".into(),
+                reason: TvError::Gone,
+            });
+        });
+        expect_that!((tv.on, tv.is_shown()), eq((true, true)));
+        tv.show(false);
+        expect_that!((tv.on, tv.is_shown()), eq((false, false)));
+    }
 
     /// G.722 predicts each packet from the one before, so a packet the TV gets after others
     /// were left out is decoded as the first of a stream is.

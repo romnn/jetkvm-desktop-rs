@@ -17,6 +17,7 @@ use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
 use super::snapshot::{Action, Picture, Snapshot, Stream};
 use super::theme::{self, Face, Palette, ink_on, mix};
+use super::tvs;
 use super::view::{
     MARGIN, SMALL, TEXT, announce, focus_ring, read, write, write_dotted, write_job, write_number,
 };
@@ -354,7 +355,7 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
-        let edge = audio_buttons(frame, pos2(right, rect.top() + 8.0), snapshot, actions);
+        let edge = buttons(frame, pos2(right, rect.top() + 8.0), snapshot, actions);
         let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
@@ -742,7 +743,7 @@ impl Metrics {
 }
 
 /// Draws the switches and returns the right edge available to the headline.
-fn audio_buttons(
+fn buttons(
     frame: &Frame<'_>,
     top_right: Pos2,
     snapshot: &Snapshot,
@@ -752,8 +753,10 @@ fn audio_buttons(
     const GAP: f32 = 8.0;
     let Frame { ui, palette, .. } = frame;
     let audio = &snapshot.audio;
-    let sound = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let tvs = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let sound = tvs.translate(vec2(-SIZE - GAP, 0.0));
     let microphone = sound.translate(vec2(-SIZE - GAP, 0.0));
+    tvs::show(ui, tvs, snapshot, palette, actions);
     let icon = |rect: Rect, glyph, ink| {
         write(
             ui,
@@ -772,7 +775,7 @@ fn audio_buttons(
             read(ui, sound, "microphone light", || status);
             return sound.left() - GAP;
         }
-        return top_right.x;
+        return tvs.left() - GAP;
     }
 
     let mut button = |rect, name, control: Control, plain, crossed, light| {

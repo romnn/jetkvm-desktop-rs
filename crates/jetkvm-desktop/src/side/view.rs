@@ -51,6 +51,8 @@ const TABS_WITHOUT_POWER: [(Tab, &str); 2] =
 pub struct View {
     tab: Tab,
     metrics: Metrics,
+    /// Whether the panel with the TVs was open in the last frame.
+    tvs_shown: bool,
 }
 
 impl View {
@@ -58,6 +60,7 @@ impl View {
         Self {
             tab: Tab::Metrics,
             metrics: Metrics::default(),
+            tvs_shown: false,
         }
     }
 
@@ -82,6 +85,10 @@ impl View {
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
+        if !std::mem::replace(&mut self.tvs_shown, snapshot.tvs_shown) && snapshot.tvs_shown {
+            // The button that has the panel is there.
+            self.tab = Tab::Metrics;
+        }
         let has_power = snapshot.has_jetkvm || snapshot.machine.direct.is_some();
         self.tabs(ui, tabs, has_power, &palette);
         let is_metrics = self.tab == Tab::Metrics;
@@ -585,10 +592,76 @@ mod tests {
         check("Pairing code", |ui| {
             question.show(ui.ctx(), Id::unique("question"), "Computer", &palette);
         })?;
-        let snapshot = preview::snapshot(State::Normal, Instant::now());
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        snapshot.tvs_shown = true;
+        let mut view = View::new();
         check("PIN on the TV", |ui| {
-            settings::show(ui, &snapshot, &palette, &mut Vec::new());
+            view.show(ui, &snapshot, now);
         })
+    }
+
+    /// The menu bar opens the panel too, whichever tab is open.
+    #[gtest]
+    fn the_tvs_open_in_metrics_and_close_with_escape() -> googletest::Result<()> {
+        let context = egui::Context::default();
+        crate::side::theme::dress(&context);
+        let now = Instant::now();
+        let mut snapshot = preview::snapshot(State::Normal, now);
+        let mut view = View {
+            tab: Tab::Settings,
+            ..View::new()
+        };
+        let mut actions = Vec::new();
+        let mut draw = |snapshot: &Snapshot, events| {
+            let update = tree(&context, events, |ui| {
+                actions = view.show(ui, snapshot, now);
+            });
+            (update, std::mem::take(&mut actions))
+        };
+        let (update, _) = draw(&snapshot, vec![]);
+        let is_tv = |node: &egui::accesskit::Node| node.label() == Some("Play on Bedroom");
+        let has_tv = |update: Option<TreeUpdate>| {
+            update.is_some_and(|update| update.nodes.iter().any(|(_, node)| is_tv(node)))
+        };
+        expect_that!(has_tv(update), eq(false));
+
+        snapshot.tvs_shown = true;
+        let (_, actions) = draw(&snapshot, vec![]);
+        expect_that!(
+            actions,
+            elements_are![matches_pattern!(Action::LookAtMetrics(eq(&true)))]
+        );
+        // egui measures the panel before showing its rows.
+        let (update, _) = draw(&snapshot, vec![]);
+        expect_that!(has_tv(update), eq(true));
+
+        let escape = crate::picker::preview::press(Key::Escape);
+        let (_, actions) = draw(&snapshot, vec![escape]);
+        expect_that!(
+            actions,
+            elements_are![matches_pattern!(Action::ShowTvs(eq(&false)))]
+        );
+
+        snapshot.tvs_shown = false;
+        let (update, _) = draw(&snapshot, vec![]);
+        let update = update.or_fail()?;
+        let mut nodes = update.nodes.iter();
+        let (button, _) = nodes
+            .find(|(_, node)| node.label() == Some(crate::side::TVS))
+            .or_fail()?;
+        let click = Event::AccessKitActionRequest(ActionRequest {
+            action: Request::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *button,
+            data: None,
+        });
+        let (_, actions) = draw(&snapshot, vec![click]);
+        expect_that!(
+            actions,
+            elements_are![matches_pattern!(Action::ShowTvs(eq(&true)))]
+        );
+        Ok(())
     }
 
     #[gtest]

@@ -7,7 +7,8 @@ description: "Play the other computer's picture and sound on a TV, with AirPlay 
 # Stream to a TV
 
 A TV can play the other computer's picture and sound.
-Turn on **Stream to a TV** in the settings of the side window, and choose one of two ways:
+Choose the screen with the waves beside the latency in **Metrics**, or **View → Stream to a TV…** on a Mac.
+There are two ways:
 
 - **[Without an app on the TV](#without-an-app-on-the-tv),** on an Apple TV, a Chromecast, or a TV with Google TV or AirPlay built in
 - **[With the Moonlight app](#with-the-moonlight-app),** which has less delay
@@ -21,13 +22,15 @@ With both ways:
 - **Keep the viewer open,** as the picture passes through it.
   You can minimize it.
 - **One TV plays at a time,** and the last one to start takes over.
-- **<kbd>Forget</kbd>** in the settings unpairs all TVs.
+- **The button has a color** while a TV plays, and <kbd>Stop</kbd> beside the TV ends it.
+- **Your TV can still be off** when you open the list, as it appears there soon after you turn it on.
+- **<kbd>Forget</kbd>** in the list unpairs all TVs.
 
 ## Without an app on the TV
 
-1. Wait until the TV appears in the settings.
+1. Wait until the TV appears in the list.
 2. Choose <kbd>Play</kbd> beside it.
-3. If the TV shows a PIN, enter it in the settings.
+3. If the TV shows a PIN, enter it below the list.
 
 What to know:
 
@@ -54,10 +57,12 @@ cargo install --locked --features fairplay \
 
 The free [Moonlight](https://moonlight-stream.org) app is available for Apple TV, Google TV, and Fire TV devices that run Android.
 
-1. Install Moonlight on the TV, and open it on the same network.
-2. Choose **jetkvm-desktop**, which appears by itself.
-3. The first time, the TV shows a PIN.
-   Enter it in the settings of the side window.
+1. Open the list of TVs in the viewer, and leave it open until the TV plays.
+   Moonlight finds the viewer only while the list is open or a TV plays.
+2. Install Moonlight on the TV, and open it on the same network.
+3. Choose **jetkvm-desktop**, which appears by itself.
+4. The first time, the TV shows a PIN.
+   Enter it below the list.
 
 What to know:
 
@@ -73,4 +78,4 @@ What to know:
 - **If the TV does not find the viewer,** the firewall of this computer may be in the way.
   It has to let these ports in: TCP 47984, 47989 and 48010, and UDP 5353 and 47998 to 48000.
 - **[Sunshine](https://github.com/SunshineStream/Sunshine)** uses the same ports, so only one of the two can run on this computer.
-  The settings name a port that another program has.
+  The list names a port that another program has.

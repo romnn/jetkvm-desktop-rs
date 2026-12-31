@@ -490,7 +490,6 @@ mod tests {
         expect_that!(mic.toggled(), some(eq(Toggled::False)));
         expect_that!(mic.supports_action(accesskit::Action::Click), eq(false));
         named(&settings, Role::ComboBox, "Scaling").or_fail()?;
-        named(&settings, Role::PasswordInput, "PIN on the TV").or_fail()?;
         let power = draw(vec![click(Role::Tab, "Power")?]).or_fail()?;
         let (_, reset) = named(&power, Role::Button, "Reset").or_fail()?;
         expect_that!(reset.is_disabled(), eq(true));
@@ -756,7 +755,7 @@ mod tests {
     fn metrics_only_offer_the_changes_of_this_connection() {
         let mut drawn = Drawn::new();
         let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
-        let mic = pos2(231.0, f32::from(HEADER) + 106.0);
+        let mic = pos2(189.0, f32::from(HEADER) + 106.0);
         let sound = mic + egui::vec2(42.0, 0.0);
         let mut click = |snapshot: &Snapshot, at| {
             drawn.inbox.put_snapshot(snapshot.clone());

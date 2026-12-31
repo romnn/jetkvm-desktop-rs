@@ -31,8 +31,10 @@ use crate::{FAREWELL, Failure, Playing, Stage, Tv, TvError};
 pub(crate) use pairings::Pairings;
 
 /// How long the TVs have to answer each time they are looked for, and the pause after that.
-const SEARCH: Duration = Duration::from_secs(3);
-const SEARCH_PAUSE: Duration = Duration::from_secs(5);
+///
+/// The user may turn one on while they look at the list, so it has to appear soon.
+const SEARCH: Duration = Duration::from_secs(2);
+const SEARCH_PAUSE: Duration = Duration::from_secs(1);
 /// How long a TV stays on the list after it answered last, as an answer can get lost.
 const REMEMBERED: Duration = Duration::from_secs(30);
 
