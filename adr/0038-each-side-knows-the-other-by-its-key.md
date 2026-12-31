@@ -1,8 +1,9 @@
 # 38. Each side knows the other by its key, and a code or a settings file makes the key known
 
 **Status:** proposed, extended by [ADR 45](0045-the-sign-in-screen-of-a-linux-computer-comes-from-the-users-own-service.md),
-[ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md) and
-[ADR 56](0056-what-lets-somebody-in-is-off-at-first.md) · **Date:** 2026-12-28
+[ADR 54](0054-a-name-or-an-address-means-one-machine-or-none.md),
+[ADR 56](0056-what-lets-somebody-in-is-off-at-first.md),
+[ADR 90](0090-a-password-besides-the-key.md) and [ADR 91](0091-a-password-for-the-viewer.md) · **Date:** 2026-12-28
 
 Extends [ADR 26](0026-one-way-to-the-target-is-in-use.md) with asking before one viewer replaces another,
 [ADR 28](0028-machines-are-found-by-asking.md) with what a computer says about itself, and
@@ -449,7 +450,8 @@ It cannot make the service store anything but lines in its log, or show a dialog
 - **Somebody in between can end or prevent any connection,** and forge the closing codes and message 1.
   That can show a wrong reason to the user, and gives no access.
   Who only claims the key of a computer at an address of their own does not keep the viewer from it.
-- **A stolen or copied key file is that device** until its key is removed.
+- **A stolen or copied key file is that device** until its key is removed, unless a password of the computer or of
+  the viewer stands before it.
   A viewer that had the input or a terminal can have copied the service's own key.
   Whoever removes it for that reason deletes the service's key file as well, and pairs the others anew.
 - **Whoever controls the user's account** on either computer has its keys, its lists and the code.
@@ -485,9 +487,10 @@ key was compared or that knows the code, and take over only from somebody it was
 - **Hiding names from listeners.**
   It would take a second encrypted channel, for what a computer's DHCP request tells the same network.
 - **Accounts, certificates of an authority, and rights for single viewers.**
-- **A password that lasts,** and a field for other ways to pair.
+- **A password in place of a key,** and a field for other ways to pair.
   Declared keys do the same without a secret, and nobody can go on guessing at them.
   Another way would be a message of its own.
+  Besides the key, a computer can ask for a password ([ADR 90](0090-a-password-besides-the-key.md)).
 - **Another algorithm to choose from.**
   A new one is a new major version.
 

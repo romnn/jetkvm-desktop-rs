@@ -26,6 +26,8 @@ The three numbers of the viewer's version each say one thing:
   The viewer and OS Services have the same major version, and any two releases with the same one work
   together.
   It moves only for a change that an older release of either cannot take part in, and then in both.
+  What an owner turns on can still keep older releases out, such as a password
+  ([ADR 90](0090-a-password-besides-the-key.md)), if they are told to update.
 - **Minor: a change that breaks something for users.**
   That is the command line, the environment variables, the settings file, or a behaviour or default
   that they rely on.
