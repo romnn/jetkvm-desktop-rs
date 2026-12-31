@@ -144,8 +144,8 @@ It is not the one that another computer asks for.
 - **"The password did not open the key":** type it once more.
   If it is certainly right, the key file is damaged, and only a backup of it helps.
   Nobody can recover a password that you forgot, but you can [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
-- **"This key asks for more memory than the viewer allows":** another program encrypted the file, or a newer version of the viewer.
-  Do not delete it, as it is not damaged.
+- **"This key asks for more memory than the viewer allows":** another program encrypted the file, or a newer version of the viewer, or it is damaged.
+  Keep it until you know which.
   Use the newer version, or decrypt the file with [age](https://age-encryption.org) and set the password with `jetkvm-desktop --set-password`.
 - **"The viewer on this computer has a password, which this command asks for on a terminal":** the command cannot run unattended while there is one.
 

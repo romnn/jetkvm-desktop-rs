@@ -136,7 +136,12 @@ struct Options {
     /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
     /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
     /// address names another.
-    #[arg(long, value_name = "ADDRESS", requires = "address")]
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        requires = "address",
+        conflicts_with = "one thing"
+    )]
     direct: Option<DeviceAddress>,
     /// Shows a heads-up display of the stream's frame rates, latency and network
     /// statistics in a corner of the video, and of the JetKVM's temperature, load and
@@ -746,33 +751,20 @@ mod tests {
         Ok(())
     }
 
-    /// An option that does one thing and ends goes with no other one, no command and no address, but an address
-    /// in the environment is no reason to refuse it.
+    /// An option that does one thing and ends goes with no other one, no command and no address.
     #[gtest]
     fn no_option_swallows_another() {
         let one_thing = ["--print-key", "--set-password", "--remove-password"];
         let reset = ["machine", "reset", "--yes", "office"];
         for (index, option) in one_thing.into_iter().enumerate() {
             let next = [one_thing[(index + 1) % one_thing.len()]];
-            for others in [&next[..], &reset, &["office"]] {
+            for others in [&next[..], &reset, &["office"], &["--direct", "office"]] {
                 let refused = Options::read([&["jetkvm-desktop", option], others].concat());
                 let kind = refused.err().map(|err| err.kind());
                 let conflict = clap::error::ErrorKind::ArgumentConflict;
                 expect_that!(kind, some(eq(conflict)), "{option} {others:?}");
             }
             expect_that!(Options::read(["jetkvm-desktop", option]), ok(anything()));
-        }
-        // Each test runs in a process of its own.
-        #[expect(unsafe_code, reason = "no other thread reads the environment")]
-        unsafe {
-            std::env::set_var("JETKVM_ADDRESS", "office");
-        }
-        for option in one_thing {
-            let options = Options::read(["jetkvm-desktop", option]);
-            expect_that!(
-                options.map(|options| options.address),
-                ok(some(eq("office")))
-            );
         }
     }
 

@@ -249,6 +249,10 @@ mod tests {
     use jetkvm_desktop_client::pairing::PublicKey;
     use std::io::Write as _;
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// How long a change of the file has to show.
+    const PATIENCE: Duration = Duration::from_secs(10);
 
     /// Returns the public key that a viewer with this folder starts with.
     fn started(folder: &Folder) -> eyre::Result<PublicKey> {
@@ -427,7 +431,7 @@ mod tests {
         let plain = folder.key_file()?;
         std::thread::scope(|scope| {
             // It ends once nobody listens, and what it says ends with the first reading that fails.
-            let (tell, readings) = mpsc::channel();
+            let (tell, readings) = mpsc::sync_channel(0);
             scope.spawn(|| {
                 let tell = tell;
                 while let Ok(Some(file)) = folder.key_file() {
@@ -437,7 +441,9 @@ mod tests {
                 }
             });
             let wait_for = |encrypted: bool| -> eyre::Result<KeyFile> {
-                for file in &readings {
+                let begun = Instant::now();
+                while begun.elapsed() < PATIENCE {
+                    let file = readings.recv_timeout(PATIENCE)?;
                     if let KeyFile::Plain(read) = &file {
                         expect_that!(read.public(), eq(pair.public()));
                     }
@@ -445,7 +451,7 @@ mod tests {
                         return Ok(file);
                     }
                 }
-                Err(eyre::eyre!("the file could not be read meanwhile"))
+                Err(eyre::eyre!("the change does not arrive"))
             };
             wait_for(false)?;
             folder.save_key(plain.as_ref(), &pair, Some("tulip"))?;
@@ -457,6 +463,7 @@ mod tests {
             );
             folder.save_key(Some(&encrypted), &pair, None)?;
             wait_for(false)?;
+            drop(readings);
             let KeyFile::Encrypted(key) = encrypted else {
                 return Err(eyre::eyre!("it is not encrypted"));
             };
