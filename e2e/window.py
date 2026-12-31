@@ -48,6 +48,10 @@ class Expired(Failed):
     """Something did not happen in time, which is the programs' fault only if the desktops worked."""
 
 
+class Unsaid(Expired):
+    """The viewer did not say something, for which the desktop of the computer does not matter."""
+
+
 class Desktop:
     """The scene on one of the two desktops, and what the clipboard there has to hold."""
 
@@ -243,14 +247,17 @@ def check():
     except Expired as error:
         if (code := laptop.program.poll()) is not None:
             raise Failed(f"the viewer ended with {code}") from None
-        # The scene on the computer draws nothing while its monitor sleeps.
-        awake = POWER.read_text() == "On\n"
-        for desktop in (laptop.scene, computer) if awake else (laptop.scene,):
+        desktops = [laptop.scene]
+        if not isinstance(error, Unsaid):
+            if not computer.can_have_input():
+                raise Inconclusive(f"the scene of the computer is without the focus: {error}") from None
+            # It draws nothing while its monitor sleeps.
+            if POWER.read_text() == "On\n":
+                desktops.append(computer)
+        for desktop in desktops:
             paused = desktop.show(desktop.number)
             if paused > PAUSED:
                 raise Inconclusive(f"{desktop.name} stood still for {paused:.1f} s: {error}") from None
-        if awake and not computer.can_have_input():
-            raise Inconclusive(f"the scene of the computer is without the focus: {error}") from None
         raise
     finally:
         laptop.save_screen()
@@ -342,7 +349,7 @@ def switch_user(laptop, computer):
 
 
 def wait_until_it_says(laptop, text):
-    wait_until(lambda: laptop.says(text), f"the viewer does not say: {text}", Expired)
+    wait_until(lambda: laptop.says(text), f"the viewer does not say: {text}", Unsaid)
 
 
 def a_key_arrives(laptop, computer):
