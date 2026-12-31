@@ -7,7 +7,6 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState as Modifiers, NamedKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
 
 /// The key of each letter, from A on.
 const LETTERS: [KeyCode; 26] = [
@@ -114,14 +113,15 @@ const NAMES: [(&str, KeyCode); 71] = [
     ("<", KeyCode::IntlBackslash),
 ];
 
-/// A letter follows the local layout and every other key its position.
-pub fn meant(code: KeyCode, event: &KeyEvent) -> KeyCode {
-    if let Key::Character(text) = event.key_without_modifiers()
-        && let Some(key) = text.chars().next().and_then(letter)
-    {
-        return key;
+/// Returns the key that a shortcut means where the key at `code` types this.
+///
+/// A Latin letter follows the local layout and every other key its position, as with a Cyrillic
+/// layout.
+pub fn meant(code: KeyCode, typed: &Key) -> KeyCode {
+    match typed {
+        Key::Character(text) => text.chars().next().and_then(letter).unwrap_or(code),
+        _ => code,
     }
-    code
 }
 
 pub fn letter(letter: char) -> Option<KeyCode> {
