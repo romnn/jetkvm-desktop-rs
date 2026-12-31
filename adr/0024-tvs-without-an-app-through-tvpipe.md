@@ -27,9 +27,9 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   last one to start wins.
   It takes two kinds of orders: a stream that a TV launched with Moonlight, and a TV the user picked.
 - **Both ways are there together, and neither depends on the other.**
-  The search for TVs runs only meanwhile, every three seconds, as somebody may turn a TV on while they look
-  at the list.
-  A TV that has not answered for 30 seconds leaves it.
+  The search for TVs repeats every three seconds while the panel is open or a TV plays, as somebody may turn a
+  TV on while they look at the list.
+  A TV that has not answered for 30 seconds leaves the list.
   Moonlight needs fixed ports, which another program may have, or a connection the system happened to
   give one of them; it tries again until they are free, while the TVs that need none play.
 - **One copy of the app has the TVs at a time**, which a file lock settles; another window says so and

@@ -1117,8 +1117,9 @@ impl App {
             is_full: self.is_full(),
             send_all_keys: self.send_all_keys,
             hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
-            tvs_shown: self.tv.is_shown(),
+            looks_for_tvs: self.tv.is_looked_at(),
             tv: self.tv.state().clone(),
+            tv_failure: self.tv.failure().cloned(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
             settings_unsaved: self.saving.problem().cloned(),
         }
@@ -1193,9 +1194,8 @@ impl App {
     /// Shows the TVs in the side window, opening it if needed.
     pub fn show_tvs(&mut self, event_loop: &ActiveEventLoop) {
         self.show_side(event_loop);
-        if self.has_side() {
-            self.tv.show(true);
-            self.update_side();
+        if let Some(side) = &self.side {
+            side.show_tvs();
         }
     }
 
@@ -1234,7 +1234,7 @@ impl App {
     fn close_side(&mut self) {
         self.machine.cancel();
         self.end_microphone();
-        self.tv.show(false);
+        self.tv.look(false);
         self.side = None;
         self.update_side();
     }
@@ -2576,7 +2576,7 @@ impl App {
                 self.hold.manual = on;
                 self.hold.active &= on || self.hold.remote;
             }
-            Action::ShowTvs(shown) => self.tv.show(shown),
+            Action::LookForTvs(looks) => self.tv.look(looks),
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
             Action::PlayOnTv(tv) => self.tv.play(tv),
             Action::StopTv => self.tv.stop(),
@@ -3346,7 +3346,12 @@ impl App {
             self.side.as_ref().filter(|side| side.id() == window)?;
             return self.act_on_side(event_loop, action);
         }
+        let asked = self.tv.asks_pin();
         self.take(event);
+        if self.tv.asks_pin() && !asked {
+            // The user enters the PIN there.
+            self.open_side(event_loop);
+        }
         None
     }
 
@@ -3458,6 +3463,13 @@ impl App {
                 self.tv.take_news();
                 self.share_clipboard();
                 return self.update_side();
+            }
+            UserEvent::TvFailed(failure) => {
+                if !self.tv.is_looked_at() {
+                    self.notices
+                        .say(Message::tv_failed(&failure.tv), Instant::now());
+                }
+                self.tv.on_failure(failure);
             }
             UserEvent::TvNeedsKeyframe => return self.request_keyframe(),
         }

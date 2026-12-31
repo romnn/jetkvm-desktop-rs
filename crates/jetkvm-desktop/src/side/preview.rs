@@ -26,7 +26,7 @@ use super::view::View;
 use crate::audio::controls::{self, By, Change, Control};
 use crate::audio::microphone::{Light, MicrophoneId, Switch};
 use crate::computers::Computers;
-use crate::guest::{Delivery, Services, TOO_LONG_THERE, Transfer, input_problem};
+use crate::guest::{Delivery, Services, Transfer, input_problem};
 use crate::machine::{Controls, Direct, Machine, Offer};
 use crate::measure::{Latency, Part};
 use crate::press::{KeyboardId, Shortcuts};
@@ -410,18 +410,9 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         is_full: false,
         send_all_keys: false,
         hold_mouse: None,
-        tvs_shown: false,
-        tv: tv::State::On(TvStatus {
-            pairing: Some(PinRequest(1)),
-            moonlight: None,
-            found: vec![tv("Bedroom"), tv("Living Room")],
-            playing: Some(Playing {
-                tv: tv("Living Room"),
-                stage: Stage::Connecting,
-                needs_h264: false,
-            }),
-            failure: None,
-        }),
+        looks_for_tvs: false,
+        tv: tv::State::Off,
+        tv_failure: None,
         tvs_unforgotten: None,
         settings_unsaved: None,
     }
@@ -518,10 +509,27 @@ pub fn draw_frame(
     Ok(())
 }
 
-/// The window without a TV, and with its microphone in this state.
-fn without_tv(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
+/// The window with two TVs, one of which asks for its PIN.
+pub fn with_tvs(normal: &Snapshot) -> Snapshot {
+    Snapshot {
+        looks_for_tvs: true,
+        tv: tv::State::On(TvStatus {
+            pairing: Some(PinRequest(1)),
+            moonlight: None,
+            found: vec![tv("Bedroom"), tv("Living Room")],
+            playing: Some(Playing {
+                tv: tv("Living Room"),
+                stage: Stage::Connecting,
+                needs_h264: false,
+            }),
+        }),
+        ..normal.clone()
+    }
+}
+
+/// The window with its microphone in this state.
+fn with_microphone(normal: &Snapshot, light: Light, note: Option<&str>) -> Snapshot {
     let mut snapshot = normal.clone();
-    snapshot.tv = tv::State::Off;
     snapshot.audio.light = light;
     snapshot.audio.microphone =
         Control::microphone(Switch::Offered(MicrophoneId::default()), light);
@@ -577,7 +585,7 @@ fn with_files(normal: &Snapshot) -> Snapshot {
         progress: Progress { sent, size: 100 },
         outcome,
     };
-    let mut snapshot = without_tv(normal, Light::Off, None);
+    let mut snapshot = with_microphone(normal, Light::Off, None);
     snapshot.input_problem = input_problem(GuestInput::default()).map(|problem| problem.reason);
     snapshot.transfers = vec![
         file(0, "photos.zip", 42, None),
@@ -599,7 +607,7 @@ fn with_files(normal: &Snapshot) -> Snapshot {
 
 /// The window after the direct connection was given up for this `reason`, and the JetKVM took over.
 fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
-    let mut snapshot = without_tv(normal, Light::Off, None);
+    let mut snapshot = with_microphone(normal, Light::Off, None);
     snapshot.shortcuts = shortcuts(State::ThroughJetkvm);
     snapshot.ways = Some(Ways {
         preference: Preference::Automatic,
@@ -619,7 +627,6 @@ fn without_direct(normal: &Snapshot, reason: &str) -> Snapshot {
 
 fn next_launch(normal: &Snapshot) -> Snapshot {
     Snapshot {
-        tv: tv::State::Off,
         software_decoding: Some(true),
         open_at_launch: false,
         uses_password_file: true,
@@ -640,14 +647,14 @@ fn draw_audio(
 ) -> eyre::Result<()> {
     let records =
         "This computer records Built-in Audio Analog Stereo and sends it to the computer.";
-    let records = without_tv(normal, Light::On, Some(records));
-    let ending = without_tv(normal, Light::Stopping, None);
+    let records = with_microphone(normal, Light::On, Some(records));
+    let ending = with_microphone(normal, Light::Stopping, None);
     let mut muted = normal.clone();
     muted.audio.sound = Control::Off(Change::Mute(false));
     let mut denied = normal.clone();
     denied.audio.microphone = Control::Denied(By::Viewer);
     denied.audio.sound = Control::Denied(By::Computer);
-    let mut blocked = without_tv(
+    let mut blocked = with_microphone(
         normal,
         Light::Off,
         Some("The JetKVM's USB microphone is off. It can be turned on in its web interface."),
@@ -662,7 +669,7 @@ fn draw_audio(
     write("settings-microphone-ending", &[settings], &ending)?;
     write("microphone-ending", &[], &ending)?;
     for (what, state) in [("late", State::Late), ("disconnected", State::Disconnected)] {
-        let shown = without_tv(&snapshot(state, start), Light::Stopping, None);
+        let shown = with_microphone(&snapshot(state, start), Light::Stopping, None);
         write(&format!("microphone-{what}"), &[], &shown)?;
     }
     write("settings-microphone-blocked", &[settings], &blocked)?;
@@ -681,7 +688,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
     let (power, settings) = (tab(156.0), tab(250.0));
     let normal = snapshot(State::Normal, start);
     let on_tv = |change: fn(&mut TvStatus)| {
-        let mut snapshot = normal.clone();
+        let mut snapshot = with_tvs(&normal);
         if let tv::State::On(status) = &mut snapshot.tv {
             status.pairing = None;
             change(status);
@@ -694,24 +701,21 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
     });
     let looks = on_tv(|status| *status = TvStatus::default());
-    let mut fails = on_tv(|status| {
-        status.playing = None;
-        let long = tv("The TV With a Name That Is Too Long for Its Row");
-        let tv = long.name.clone();
-        status.found.push(long);
-        status.failure = Some(Failure {
-            tv,
-            reason: TvError::PinExpired,
-        });
+    let long = "The TV With a Name That Is Too Long for Its Row";
+    let mut fails = on_tv(|status| status.playing = None);
+    if let tv::State::On(status) = &mut fails.tv {
+        status.found.push(tv(long));
+    }
+    fails.tv_failure = Some(Failure {
+        tv: long.into(),
+        reason: TvError::PinExpired,
     });
-    fails.clipboard_problem = Some(TOO_LONG_THERE.reason);
     fails.tvs_unforgotten = Some("another window of this app has the TVs".into());
     let mut unsaved = normal.clone();
     unsaved.settings_unsaved = Some(
         "/home/max/.config/jetkvm-desktop/config.toml: Permission denied (os error 13)".into(),
     );
-    let mut computer = snapshot(State::WithoutJetkvm, start);
-    computer.tv = tv::State::Off;
+    let computer = snapshot(State::WithoutJetkvm, start);
     for (theme, name) in [(egui::Theme::Light, "light"), (egui::Theme::Dark, "dark")] {
         let write_at = |size, what: &str, clicks: &[Pos2], snapshot: &Snapshot| {
             let file = directory.join(format!("{name}-{what}.png"));
@@ -753,15 +757,19 @@ fn draw_the_side_window() -> eyre::Result<()> {
         }
         write("playing", &[], &plays)?;
         for (what, tvs) in [
-            ("pin", &normal),
+            ("pin", &with_tvs(&normal)),
             ("playing", &plays),
             ("failed", &fails),
             ("looking", &looks),
         ] {
-            let mut tvs = tvs.clone();
-            tvs.tvs_shown = true;
-            write(&format!("tvs-{what}"), &[], &tvs)?;
-            write_at(LEAST_SIZE, &format!("tvs-{what}-smallest"), &[], &tvs)?;
+            let on_the_button = [below_header(273.0, 106.0)];
+            write(&format!("tvs-{what}"), &on_the_button, tvs)?;
+            write_at(
+                LEAST_SIZE,
+                &format!("tvs-{what}-smallest"),
+                &on_the_button,
+                tvs,
+            )?;
         }
         write_at(LEAST_SIZE, "settings-unsaved", &[settings], &unsaved)?;
         write("settings-files", &[settings], &with_files(&normal))?;
@@ -844,8 +852,7 @@ fn draw_the_displays() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let mut computer = snapshot(State::WithoutJetkvm, start);
-    computer.tv = tv::State::Off;
+    let computer = snapshot(State::WithoutJetkvm, start);
     let several = with_displays(&computer, None);
     let missing = with_displays(&computer, Some("Studio Display"));
     let settings = below_header(215.0, 22.0);

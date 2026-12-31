@@ -50,6 +50,11 @@ pub(crate) async fn play<P>(
 ) -> Option<Order> {
     // The TV is refused when one of them is missing.
     let Stream { launch, format } = &stream;
+    let tv = Tv {
+        id: launch.tv.to_string(),
+        name: launch.tv.to_string(),
+    };
+    report.connect(&tv);
     let mut control = Channel::new(stream.bind(CONTROL_PORT).await?, launch)?;
     let video = Port::open(&stream, VIDEO_PORT, launch.video_ping).await?;
     let audio = Port::open(&stream, AUDIO_PORT, launch.audio_ping).await?;
@@ -60,17 +65,11 @@ pub(crate) async fn play<P>(
         if control.join().await {
             tracing::info!(tv = %launch.tv, ?format, "a TV plays the stream");
             let playing = Playing {
-                tv: Tv {
-                    id: launch.tv.to_string(),
-                    name: launch.tv.to_string(),
-                },
+                tv,
                 stage: Stage::Streaming,
                 needs_h264: false,
             };
-            report.change(|status| {
-                status.playing = Some(playing);
-                status.failure = None;
-            });
+            report.change(|status| status.playing = Some(playing));
             control.listen(&refresh).await;
         }
     };

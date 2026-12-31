@@ -17,7 +17,7 @@ use super::history::{History, Metric, Values};
 use super::path::{Cable, Encoder, Flow, Jetkvm, Link, Path};
 use super::snapshot::{Action, Picture, Snapshot, Stream};
 use super::theme::{self, Face, Palette, ink_on, mix};
-use super::tvs;
+use super::tvs::Tvs;
 use super::view::{
     MARGIN, SMALL, TEXT, announce, focus_ring, read, write, write_dotted, write_job, write_number,
 };
@@ -199,6 +199,7 @@ impl Metrics {
         ui: &mut Ui,
         visible: f32,
         snapshot: &Snapshot,
+        tvs: &mut Tvs,
         palette: &Palette,
         now: Instant,
         actions: &mut Vec<Action>,
@@ -233,7 +234,7 @@ impl Metrics {
         };
 
         self.measure(&frame, &sections);
-        self.hero(&frame, row(HERO), snapshot, actions);
+        self.hero(&frame, row(HERO), snapshot, tvs, actions);
         let path = row(PATH);
         let path = Rect::from_min_size(
             path.min + vec2(MARGIN, 26.0),
@@ -335,7 +336,14 @@ impl Metrics {
     }
 
     /// The latency in large, what the viewer shows, and whether all is well.
-    fn hero(&self, frame: &Frame<'_>, rect: Rect, snapshot: &Snapshot, actions: &mut Vec<Action>) {
+    fn hero(
+        &self,
+        frame: &Frame<'_>,
+        rect: Rect,
+        snapshot: &Snapshot,
+        tvs: &mut Tvs,
+        actions: &mut Vec<Action>,
+    ) {
         let Frame { ui, palette, .. } = frame;
         let rect = rect.shrink2(vec2(MARGIN, 0.0));
         let (left, right) = (rect.left(), rect.right());
@@ -355,7 +363,7 @@ impl Metrics {
             Some(_) | None => "Latency",
         };
         line(rect.top() + 8.0, name, palette.quiet);
-        let edge = buttons(frame, pos2(right, rect.top() + 8.0), snapshot, actions);
+        let edge = buttons(frame, pos2(right, rect.top() + 8.0), snapshot, tvs, actions);
         let below = rect.top() + 92.0;
         match &snapshot.stream {
             Stream::Picture(picture) => {
@@ -747,16 +755,17 @@ fn buttons(
     frame: &Frame<'_>,
     top_right: Pos2,
     snapshot: &Snapshot,
+    tvs: &mut Tvs,
     actions: &mut Vec<Action>,
 ) -> f32 {
     const SIZE: f32 = 34.0;
     const GAP: f32 = 8.0;
     let Frame { ui, palette, .. } = frame;
     let audio = &snapshot.audio;
-    let tvs = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
-    let sound = tvs.translate(vec2(-SIZE - GAP, 0.0));
+    let tv = Rect::from_min_size(top_right + vec2(-SIZE, 36.0), vec2(SIZE, SIZE));
+    let sound = tv.translate(vec2(-SIZE - GAP, 0.0));
     let microphone = sound.translate(vec2(-SIZE - GAP, 0.0));
-    tvs::show(ui, tvs, snapshot, palette, actions);
+    tvs.show(ui, tv, snapshot, palette, actions);
     let icon = |rect: Rect, glyph, ink| {
         write(
             ui,
@@ -775,7 +784,7 @@ fn buttons(
             read(ui, sound, "microphone light", || status);
             return sound.left() - GAP;
         }
-        return tvs.left() - GAP;
+        return tv.left() - GAP;
     }
 
     let mut button = |rect, name, control: Control, plain, crossed, light| {

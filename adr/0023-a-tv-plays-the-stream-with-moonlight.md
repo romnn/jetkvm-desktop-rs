@@ -47,9 +47,12 @@ The app connects it to the sessions, in `tv.rs`, and to the side window.
   A gap in what the JetKVM sent is the decoder's to ask for, not the TV's too.
 - **Streaming is something one does, and no setting.**
   A button in Metrics opens a panel with the TVs, and so does **View → Stream to a TV…** on macOS.
-  The app serves TVs while that panel is open or one of them plays, and saves nothing of it.
-  So a TV with Moonlight that stopped needs the panel once more before it can play again.
-  The panel comes back by itself when a TV asks for its PIN or could not play.
+  The side window alone decides whether the panel is open, and tells the thread when that changes.
+  The thread alone decides when it is done: once nobody looks and no TV plays or is about to.
+  Nothing of this is saved, and a TV with Moonlight that stopped needs the panel once more before it can play
+  again.
+  A TV that asks for its PIN opens the side window and the panel.
+  While the panel is closed, the viewer says over the picture that a TV does not play.
 - **Only paired TVs, and only encrypted.**
   It answers only private networks.
   The ports of the stream itself are open only while a TV plays, on the address of this computer the
@@ -70,15 +73,16 @@ The app connects it to the sessions, in `tv.rs`, and to the side window.
   It opens all ports before it tells the TV that it plays, and closes all of them before the next
   stream begins.
   A stream ends when its TV leaves the control channel or does not come to it, when the pictures
-  change their codec, when the next stream starts, and when streaming is switched off.
+  change their codec, when the next stream starts, and when the user stops it.
   None of these names a stream, so nothing of an earlier stream can end or disturb the next.
   A TV's request to cancel is answered and changes nothing, as nothing runs here beyond a stream.
 - **What belongs to the TVs ends as one.**
   The connections, the pairing, what a TV launched and the stream are parts of one task, which begins
-  when streaming is switched on, and ends as a whole before the thread reports that it is off.
-  The thread does what the window tells it in that order, on, off and forgetting the TVs alike.
+  when somebody opens the panel, and ends as a whole before the thread reports that it is over.
+  The thread does what the window tells it in that order.
+  So a TV that was picked plays also when the panel closes right after.
 - **Only the thread knows how it is doing.**
-  It reports on or off, what the TVs do, and what keeps Moonlight from playing, whenever that changed.
+  It reports whether it is there for the TVs, what they do, and what keeps Moonlight from playing, whenever that changed.
   The panel shows the last report.
   A TV's request for a PIN has a number, so a PIN is typed and entered for that request alone.
 - **The protocol follows [moonshine](https://github.com/hgaiser/moonshine)**, a host in Rust under the

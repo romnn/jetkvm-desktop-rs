@@ -35,6 +35,8 @@ struct Waiting {
     reader: Option<bool>,
     snapshot: Arc<Snapshot>,
     input: RawInput,
+    /// Whether the menu bar asked for the panel with the TVs.
+    shows_tvs: bool,
     /// What is on the screen that a click must not be meant for by mistake, once anything of the viewer is
     /// there.
     shown: Option<Shown>,
@@ -45,6 +47,7 @@ struct Content {
     reader: Option<bool>,
     snapshot: Arc<Snapshot>,
     input: RawInput,
+    shows_tvs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +68,7 @@ impl Inbox {
                 reader: Some(gate.has_reader()),
                 snapshot: Arc::new(snapshot),
                 input: RawInput::default(),
+                shows_tvs: false,
                 shown: None,
             }),
             gate,
@@ -82,6 +86,11 @@ impl Inbox {
 
     pub fn put_snapshot(&self, snapshot: Snapshot) {
         self.waiting.lock().snapshot = Arc::new(snapshot);
+        self.gate.wake();
+    }
+
+    pub fn show_tvs(&self) {
+        self.waiting.lock().shows_tvs = true;
         self.gate.wake();
     }
 
@@ -116,6 +125,7 @@ impl Inbox {
             reader: waiting.reader.take(),
             snapshot: Arc::clone(&waiting.snapshot),
             input,
+            shows_tvs: std::mem::take(&mut waiting.shows_tvs),
         }
     }
 
@@ -260,7 +270,11 @@ impl drawing::Artist for Artist {
             reader,
             snapshot,
             mut input,
+            shows_tvs,
         } = inbox.take();
+        if shows_tvs {
+            view.show_tvs();
+        }
         if let Some(enabled) = reader {
             *last_tree = None;
             if enabled {

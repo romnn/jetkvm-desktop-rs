@@ -139,6 +139,11 @@ impl SideWindow {
         self.inbox.lock().put_snapshot(snapshot);
     }
 
+    /// Opens the panel with the TVs.
+    pub fn show_tvs(&self) {
+        self.inbox.lock().show_tvs();
+    }
+
     /// Brings the window to the front, for a click in the `viewer` or its menu.
     pub fn focus(&self, viewer: &Window) {
         graphics::bring_to_front(&self.drawing.window, viewer);

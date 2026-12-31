@@ -1,7 +1,6 @@
 //! The Settings tab: what is streamed and how it is shown.
 
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Ui, Vec2, pos2, vec2};
-use jetkvm_desktop_cast::PinRequest;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::{self, GuestDisplay};
 use jetkvm_desktop_client::guest::Progress;
@@ -12,7 +11,7 @@ use strum::VariantArray as _;
 
 use super::snapshot::{Action, Setting, Snapshot, Stream};
 use super::theme::{self, Face, Palette, mix};
-use super::view::{INSET, TEXT, list, menu, read, write, write_short};
+use super::view::{INSET, TEXT, input, link, list, menu, note, read, write, write_short};
 use crate::VERSION;
 use crate::audio::controls::{Change, Control};
 use crate::guest::{Delivery, Services, video_rate_name};
@@ -20,17 +19,14 @@ use crate::pairing::ChosenDisplay;
 use crate::ways::{Preference, Way};
 
 const CHOICE_MIN_WIDTH: f32 = 84.0;
-/// The field for a TV's PIN, and how many digits that has.
-const PIN: &str = "pin";
-const PIN_DIGITS: usize = 4;
 
 /// One line of a group: its name, and what stands at its right edge.
-pub(super) struct Row<'a> {
-    pub(super) name: &'a str,
-    pub(super) value: Value<'a>,
+struct Row<'a> {
+    name: &'a str,
+    value: Value<'a>,
 }
 
-pub(super) enum Value<'a> {
+enum Value<'a> {
     Text(&'a str),
     Field(Field, &'a str),
     Switch {
@@ -48,12 +44,10 @@ pub(super) enum Value<'a> {
         label: &'static str,
         action: Action,
     },
-    /// Where the user enters the PIN the TV of this request shows.
-    Pin(PinRequest),
 }
 
 /// One of several values on offer, and what picking it does.
-pub(super) struct Choice {
+struct Choice {
     name: String,
     current: bool,
     /// A disabled choice has no action.
@@ -582,7 +576,7 @@ fn capitalized(text: &str) -> String {
     })
 }
 
-pub(super) fn group(
+fn group(
     ui: &mut Ui,
     title: &str,
     rows: Vec<Row<'_>>,
@@ -640,16 +634,13 @@ pub(super) fn group(
                 );
             }
             Value::Button { id, label, action } => {
-                let response = button(ui, row, id, label, palette);
+                let response = link(ui, row, id, label, palette);
                 ui.ctx().accesskit_node_builder(id, |node| {
                     node.set_role(egui::Role::Button);
                     node.set_label(match action {
                         Action::Press(_) => format!("Send {name}"),
                         Action::Paste(_) => label.to_owned(),
                         Action::StopPaste(_) => "Stop receiving files".to_owned(),
-                        Action::PlayOnTv(_) => format!("Play on {name}"),
-                        Action::StopTv => format!("{label} streaming to {name}"),
-                        Action::ForgetTvs => "Forget paired TVs".to_owned(),
                         _ => format!("{name}, {label}"),
                     });
                 });
@@ -657,31 +648,12 @@ pub(super) fn group(
                     actions.push(action);
                 }
             }
-            Value::Pin(request) => {
-                if let Some(pin) = pin(ui, row, name, request, palette) {
-                    actions.push(Action::EnterPin { request, pin });
-                }
-            }
         }
     }
 }
 
-/// Draws `label` at the right edge of `row`.
-fn button(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> egui::Response {
-    let response = ui.interact(row, id, Sense::click());
-    // Its color tells it from the plain text of other rows.
-    let ink = if response.hovered() {
-        palette.ink
-    } else {
-        palette.accent
-    };
-    let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
-    write(ui, at, align, label, Face::Regular, TEXT, ink);
-    response
-}
-
 #[derive(Debug, Clone, Copy, Hash)]
-pub(super) enum Field {
+enum Field {
     Address,
     Broker,
 }
@@ -761,70 +733,6 @@ impl Field {
         }
         problem.map_or(Ok(None), Err)
     }
-}
-
-/// The rows lie where the layout has already been.
-fn input(
-    ui: &mut Ui,
-    row: Rect,
-    name: &str,
-    field: egui::TextEdit<'_>,
-    palette: &Palette,
-) -> egui::Response {
-    let rect = Rect::from_center_size(row.center(), vec2(row.width(), 26.0));
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(6),
-        mix(palette.raised, palette.ink, 0.08),
-    );
-    let response = ui.place(rect.shrink2(vec2(6.0, 4.0)), field);
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_label(name));
-    response
-}
-
-/// The digits the user has typed of a PIN, and the request they are for.
-#[derive(Clone)]
-struct Typed {
-    request: PinRequest,
-    digits: String,
-}
-
-/// Draws a field for the PIN of `request` at the right edge of `row`, which takes the keyboard
-/// as it appears; returns the PIN once it is complete.
-fn pin(
-    ui: &mut Ui,
-    row: Rect,
-    name: &str,
-    request: PinRequest,
-    palette: &Palette,
-) -> Option<String> {
-    let id = Id::unique(PIN);
-    // What was typed for another request is not this one's.
-    let typed = ui.data(|data| data.get_temp::<Typed>(id));
-    let typed = typed.filter(|typed| typed.request == request);
-    let appeared = typed.is_none();
-    let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
-    let field = egui::TextEdit::singleline(&mut digits)
-        .password(true)
-        .id(id)
-        .frame(egui::Frame::NONE)
-        .font(egui::FontId::monospace(TEXT))
-        .text_color(palette.ink)
-        .align(egui::Align2::CENTER_CENTER);
-    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
-    let response = input(ui, rect, name, field, palette);
-    if appeared {
-        response.request_focus();
-    }
-    digits.retain(|character| character.is_ascii_digit());
-    digits.truncate(PIN_DIGITS);
-    if digits.len() == PIN_DIGITS {
-        ui.data_mut(|data| data.remove::<Typed>(id));
-        return Some(digits);
-    }
-    ui.data_mut(|data| data.insert_temp(id, Typed { request, digits }));
-    None
 }
 
 fn switch(
@@ -962,23 +870,6 @@ fn choose(
             }
         }
     });
-}
-
-pub(super) fn note(ui: &mut Ui, text: &str, palette: &Palette) {
-    egui::Frame::new()
-        .inner_margin(egui::Margin {
-            left: 30,
-            right: 30,
-            top: 8,
-            bottom: 0,
-        })
-        .show(ui, |ui| {
-            let job = egui::text::LayoutJob::single_section(
-                text.to_owned(),
-                Face::Regular.format(12.0, palette.quiet),
-            );
-            ui.add(egui::Label::new(job).selectable(false).wrap());
-        });
 }
 
 #[cfg(test)]

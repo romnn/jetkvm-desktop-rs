@@ -203,6 +203,13 @@ impl Message {
         }
     }
 
+    pub fn tv_failed(tv: &str) -> Self {
+        Self {
+            line: format!("{tv} does not play").into(),
+            quiet: Some("The list of the TVs says why"),
+        }
+    }
+
     pub const NO_MOUSE: Self = Self {
         line: Cow::Borrowed("The mouse does not work on this display"),
         quiet: Some("Settings says why"),

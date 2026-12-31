@@ -247,8 +247,7 @@ fn draw_the_hero() -> eyre::Result<()> {
     std::fs::create_dir_all(&directory)?;
     let gpu = Gpu::new(wgpu::Features::empty())?;
     let start = Instant::now();
-    let mut snapshot = snapshot(State::Normal, start);
-    snapshot.tv = crate::tv::State::Off;
+    let snapshot = snapshot(State::Normal, start);
     let viewer = Rect::from_min_size(pos2(16.0, 118.0), vec2(1200.0, 750.0 + TITLE_BAR));
     let side = Rect::from_min_size(pos2(1000.0, 16.0), vec2(312.0, 988.0));
     for (theme, desktop, name) in [

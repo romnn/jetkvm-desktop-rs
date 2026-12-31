@@ -93,7 +93,7 @@ pub struct Sound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PinRequest(pub u64);
 
-/// What the TVs do with a [`Cast`] that is switched on.
+/// What the TVs do with a [`Cast`] that is there for them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     /// The TV that waits for its PIN, for [`Cast::enter_pin`].
@@ -104,8 +104,6 @@ pub struct Status {
     pub found: Vec<Tv>,
     /// The TV that plays the stream, or is about to.
     pub playing: Option<Playing>,
-    /// Why the TV that was to play last does not.
-    pub failure: Option<Failure>,
 }
 
 /// Why a copy of the program cannot have the TVs, which only one of them can at a time.
@@ -133,7 +131,7 @@ pub enum MoonlightError {
     /// The file with this computer's identity and its paired TVs cannot be read, written or
     /// used, in the words of what failed.
     ///
-    /// It is tried again when the TVs are forgotten, and when streaming is switched on.
+    /// It is tried again when the TVs are forgotten, and when somebody looks at them again.
     #[error("{0}")]
     Identity(String),
 }
@@ -218,12 +216,14 @@ pub enum TvError {
 /// doing.
 #[derive(Debug)]
 pub enum Event {
-    /// It is switched on, or what the TVs do with it changed.
+    /// It is there for the TVs, or what they do with it changed.
     On(Status),
-    /// It is switched on, but cannot have the TVs yet, which it tries again meanwhile.
+    /// It is to be there for the TVs, but cannot have them yet, which it tries again meanwhile.
     Waiting(ClaimError),
-    /// It is switched off.
+    /// Nothing is there for the TVs any more.
     Off,
+    /// A TV does not play the stream it was to play.
+    Failed(Failure),
     /// The TVs were to be forgotten, and are, or why some may still be paired.
     Forgot(Result<(), String>),
     /// A TV needs a keyframe to start or go on.
@@ -251,14 +251,14 @@ pub struct Options {
 
 /// What the thread is told, which it does in this order.
 enum Command {
-    Switch(bool),
+    Look(bool),
     EnterPin { request: PinRequest, pin: String },
     Play(Tv),
     Stop,
     ForgetTvs,
 }
 
-/// A computer the TVs on the network can play the stream of, while it is switched on.
+/// A computer the TVs on the network can play the stream of, while somebody looks at them or one plays.
 ///
 /// Its thread alone knows how it is doing, and tells with an [`Event`].
 /// Dropping it waits a moment for the TV that plays the stream to hear that it ended.
@@ -317,7 +317,7 @@ pub struct Feed<P> {
 }
 
 impl<P> Feed<P> {
-    /// Hands over the next picture, or drops it while the thread is behind or switched off;
+    /// Hands over the next picture, or drops it while the thread is behind or no TV plays;
     /// never waits.
     pub fn picture(&self, picture: Picture) {
         self.pictures.put(picture);
@@ -330,7 +330,7 @@ impl<P> Feed<P> {
 }
 
 impl Cast {
-    /// Starts the thread, still switched off, which reports to `events`; returns also where the
+    /// Starts the thread, not there for the TVs yet, which reports to `events`; returns also where the
     /// pictures and the sound go.
     ///
     /// `decode` turns a packet of sound that was fed into samples, on the thread and only while
@@ -391,11 +391,12 @@ impl Cast {
         Ok((cast, Feed { pictures, sounds }))
     }
 
-    /// Lets the TVs on the network play the stream, or ends that; never waits.
+    /// Looks for the TVs on the network and lets them play the stream, or stops that once none plays any
+    /// more; never waits.
     ///
     /// The thread tells with [`Event::On`] or [`Event::Off`] what became of it.
-    pub fn switch(&self, on: bool) {
-        self.send(Command::Switch(on));
+    pub fn look(&self, looks: bool) {
+        self.send(Command::Look(looks));
     }
 
     /// Enters the PIN that the TV of `request` shows, the one of [`Status::pairing`].
@@ -468,7 +469,7 @@ mod tests {
             std::thread::sleep(10 * QUIT);
         })?;
         // It reports that it is off, which keeps it busy.
-        cast.switch(false);
+        cast.look(false);
         is_busy.recv()?;
 
         let dropped = Instant::now();
@@ -477,9 +478,9 @@ mod tests {
         Ok(())
     }
 
-    /// The TVs are forgotten over both ways to one, also while it is switched off.
+    /// The TVs are forgotten over both ways to one, also while nobody looks at them.
     #[test]
-    fn forgetting_needs_nothing_switched_on() -> googletest::Result<()> {
+    fn forgetting_needs_nobody_to_look() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
         let options = Options {
             name: "JetKVM".into(),

@@ -267,6 +267,8 @@ pub enum UserEvent {
     Read(u64, Result<Arc<Config>, String>),
     /// Streaming to TVs has news, which wait where the window looks for them.
     TvNews,
+    /// A TV does not play the stream it was to play.
+    TvFailed(jetkvm_desktop_cast::Failure),
     /// The TV that plays needs a keyframe to start or go on.
     TvNeedsKeyframe,
     /// The paired TVs are forgotten, or why they are not.

@@ -11,6 +11,7 @@ use super::history::SPAN;
 use super::metrics::Metrics;
 use super::snapshot::{Action, Snapshot};
 use super::theme::{Face, Palette, mix};
+use super::tvs::Tvs;
 use super::{computers, power, settings};
 use crate::machine::Question;
 
@@ -51,8 +52,7 @@ const TABS_WITHOUT_POWER: [(Tab, &str); 2] =
 pub struct View {
     tab: Tab,
     metrics: Metrics,
-    /// Whether the panel with the TVs was open in the last frame.
-    tvs_shown: bool,
+    tvs: Tvs,
 }
 
 impl View {
@@ -60,7 +60,7 @@ impl View {
         Self {
             tab: Tab::Metrics,
             metrics: Metrics::default(),
-            tvs_shown: false,
+            tvs: Tvs::default(),
         }
     }
 
@@ -85,9 +85,8 @@ impl View {
             vec2(window.width() - 2.0 * INSET, TABS_HEIGHT),
         );
         let was_metrics = self.tab == Tab::Metrics;
-        if !std::mem::replace(&mut self.tvs_shown, snapshot.tvs_shown) && snapshot.tvs_shown {
-            // The button that has the panel is there.
-            self.tab = Tab::Metrics;
+        if self.tvs.asks(snapshot) {
+            self.show_tvs();
         }
         let has_power = snapshot.has_jetkvm || snapshot.machine.direct.is_some();
         self.tabs(ui, tabs, has_power, &palette);
@@ -110,8 +109,15 @@ impl View {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| match self.tab {
                     Tab::Metrics => {
-                        self.metrics
-                            .show(ui, page.height(), snapshot, &palette, now, &mut actions);
+                        self.metrics.show(
+                            ui,
+                            page.height(),
+                            snapshot,
+                            &mut self.tvs,
+                            &palette,
+                            now,
+                            &mut actions,
+                        );
                     }
                     Tab::Power => power::show(ui, snapshot, &palette, &mut actions),
                     Tab::Settings => settings::show(ui, snapshot, &palette, &mut actions),
@@ -124,6 +130,7 @@ impl View {
                 .request_repaint_after(SPAN.div_f32(pixels.max(1.0)));
         }
 
+        actions.extend(self.tvs.news(snapshot));
         if let Some(question) = &snapshot.machine.question
             && let Some(send) = confirmation(ui.ctx(), question, &palette)
         {
@@ -135,9 +142,16 @@ impl View {
         actions
     }
 
+    /// Opens the panel with the TVs, whichever tab is open.
+    pub fn show_tvs(&mut self) {
+        self.select(Tab::Metrics);
+        self.tvs.open();
+    }
+
     fn select(&mut self, tab: Tab) {
         if self.tab == Tab::Metrics && tab != Tab::Metrics {
             self.metrics.clear_counters();
+            self.tvs.close();
         }
         self.tab = tab;
     }
@@ -292,9 +306,8 @@ pub fn write_job(ui: &Ui, position: egui::Pos2, anchor: Align2, job: LayoutJob) 
     rect
 }
 
-/// Draws `title` and below it one background for `count` rows; returns where each row's content
-/// goes, from the first to the last.
-pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Rect> {
+/// Draws the `title` of a list.
+pub(super) fn heading(ui: &mut Ui, title: &str, palette: &Palette) {
     let (heading, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, title));
@@ -307,6 +320,18 @@ pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Re
         12.0,
         palette.quiet,
     );
+}
+
+/// Draws `title` and below it one background for `count` rows; returns where each row's content
+/// goes, from the first to the last.
+pub fn list(ui: &mut Ui, title: &str, count: usize, palette: &Palette) -> Vec<Rect> {
+    heading(ui, title, palette);
+    rows(ui, count, palette)
+}
+
+/// Draws one background for `count` rows; returns where each row's content goes, from the first to the
+/// last.
+pub(super) fn rows(ui: &mut Ui, count: usize, palette: &Palette) -> Vec<Rect> {
     let mut top = ui.cursor().top();
     let height = f32::from(u16::try_from(count).unwrap_or(u16::MAX)) * ROW_HEIGHT;
     let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -383,6 +408,58 @@ pub fn button(
         focus_ring(ui, rect, radius, palette);
     }
     response
+}
+
+/// A button without a background: its `label` at the right edge of `row`.
+pub(super) fn link(ui: &Ui, row: Rect, id: Id, label: &str, palette: &Palette) -> Response {
+    let response = ui.interact(row, id, Sense::click());
+    // Its color tells it from the plain text of other rows.
+    let ink = if response.hovered() {
+        palette.ink
+    } else {
+        palette.accent
+    };
+    let (at, align) = (row.right_center(), Align2::RIGHT_CENTER);
+    write(ui, at, align, label, Face::Regular, TEXT, ink);
+    response
+}
+
+/// A text field in `row`, which lies where the layout has already been.
+pub(super) fn input(
+    ui: &mut Ui,
+    row: Rect,
+    name: &str,
+    field: egui::TextEdit<'_>,
+    palette: &Palette,
+) -> Response {
+    let rect = Rect::from_center_size(row.center(), vec2(row.width(), 26.0));
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(6),
+        mix(palette.raised, palette.ink, 0.08),
+    );
+    let response = ui.place(rect.shrink2(vec2(6.0, 4.0)), field);
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
+/// Writes a quiet text of several lines below a list.
+pub(super) fn note(ui: &mut Ui, text: &str, palette: &Palette) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 30,
+            right: 30,
+            top: 8,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            let job = egui::text::LayoutJob::single_section(
+                text.to_owned(),
+                Face::Regular.format(12.0, palette.quiet),
+            );
+            ui.add(egui::Label::new(job).selectable(false).wrap());
+        });
 }
 
 /// `color`, weaker unless `enabled`.
@@ -593,17 +670,17 @@ mod tests {
             question.show(ui.ctx(), Id::unique("question"), "Computer", &palette);
         })?;
         let now = Instant::now();
-        let mut snapshot = preview::snapshot(State::Normal, now);
-        snapshot.tvs_shown = true;
+        // The question opens the panel by itself.
+        let snapshot = preview::with_tvs(&preview::snapshot(State::Normal, now));
         let mut view = View::new();
         check("PIN on the TV", |ui| {
             view.show(ui, &snapshot, now);
         })
     }
 
-    /// The menu bar opens the panel too, whichever tab is open.
+    /// The viewer looks for TVs from when the panel opens until it closes, whatever closes it.
     #[gtest]
-    fn the_tvs_open_in_metrics_and_close_with_escape() -> googletest::Result<()> {
+    fn the_viewer_looks_for_tvs_while_their_panel_is_open() -> googletest::Result<()> {
         let context = egui::Context::default();
         crate::side::theme::dress(&context);
         let now = Instant::now();
@@ -612,55 +689,55 @@ mod tests {
             tab: Tab::Settings,
             ..View::new()
         };
-        let mut actions = Vec::new();
-        let mut draw = |snapshot: &Snapshot, events| {
-            let update = tree(&context, events, |ui| {
-                actions = view.show(ui, snapshot, now);
-            });
-            (update, std::mem::take(&mut actions))
+        // Draws until nothing changes any more, as the viewer hears of each change.
+        let mut draw = |view: &mut View, mut events: Vec<Event>| {
+            let mut last = None;
+            for _ in 0..3 {
+                last = tree(&context, std::mem::take(&mut events), |ui| {
+                    for action in view.show(ui, &snapshot, now) {
+                        if let Action::LookForTvs(looks) = action {
+                            snapshot.looks_for_tvs = looks;
+                        }
+                    }
+                });
+            }
+            let nodes = last.map(|tree| tree.nodes).unwrap_or_default();
+            let is_shown = nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("Looking for TVs"));
+            (nodes, is_shown, snapshot.looks_for_tvs)
         };
-        let (update, _) = draw(&snapshot, vec![]);
-        let is_tv = |node: &egui::accesskit::Node| node.label() == Some("Play on Bedroom");
-        let has_tv = |update: Option<TreeUpdate>| {
-            update.is_some_and(|update| update.nodes.iter().any(|(_, node)| is_tv(node)))
+        let click = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name| {
+            let named = nodes.iter().find(|(_, node)| node.label() == Some(name));
+            named.map(|(id, _)| {
+                Event::AccessKitActionRequest(ActionRequest {
+                    action: Request::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: *id,
+                    data: None,
+                })
+            })
         };
-        expect_that!(has_tv(update), eq(false));
 
-        snapshot.tvs_shown = true;
-        let (_, actions) = draw(&snapshot, vec![]);
-        expect_that!(
-            actions,
-            elements_are![matches_pattern!(Action::LookAtMetrics(eq(&true)))]
-        );
-        // egui measures the panel before showing its rows.
-        let (update, _) = draw(&snapshot, vec![]);
-        expect_that!(has_tv(update), eq(true));
-
+        // The menu bar opens it whichever tab is open, and again after another tab closed it.
+        for _ in 0..2 {
+            view.show_tvs();
+            let (nodes, is_shown, looks) = draw(&mut view, vec![]);
+            expect_that!((is_shown, looks), eq((true, true)));
+            let settings = click(&nodes, "Settings").or_fail()?;
+            let (_, is_shown, looks) = draw(&mut view, vec![settings]);
+            expect_that!((is_shown, looks), eq((false, false)));
+        }
+        let (nodes, ..) = draw(&mut view, vec![]);
+        let metrics = click(&nodes, "Metrics").or_fail()?;
+        let (nodes, _, looks) = draw(&mut view, vec![metrics]);
+        expect_that!(looks, eq(false));
+        let button = click(&nodes, crate::side::TVS).or_fail()?;
+        let (_, is_shown, looks) = draw(&mut view, vec![button]);
+        expect_that!((is_shown, looks), eq((true, true)));
         let escape = crate::picker::preview::press(Key::Escape);
-        let (_, actions) = draw(&snapshot, vec![escape]);
-        expect_that!(
-            actions,
-            elements_are![matches_pattern!(Action::ShowTvs(eq(&false)))]
-        );
-
-        snapshot.tvs_shown = false;
-        let (update, _) = draw(&snapshot, vec![]);
-        let update = update.or_fail()?;
-        let mut nodes = update.nodes.iter();
-        let (button, _) = nodes
-            .find(|(_, node)| node.label() == Some(crate::side::TVS))
-            .or_fail()?;
-        let click = Event::AccessKitActionRequest(ActionRequest {
-            action: Request::Click,
-            target_tree: TreeId::ROOT,
-            target_node: *button,
-            data: None,
-        });
-        let (_, actions) = draw(&snapshot, vec![click]);
-        expect_that!(
-            actions,
-            elements_are![matches_pattern!(Action::ShowTvs(eq(&true)))]
-        );
+        let (_, is_shown, looks) = draw(&mut view, vec![escape]);
+        expect_that!((is_shown, looks), eq((false, false)));
         Ok(())
     }
 

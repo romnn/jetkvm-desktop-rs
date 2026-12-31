@@ -1,168 +1,272 @@
 //! The button in Metrics that streams to a TV, and the panel with the TVs that it opens.
 
-use egui::{Align2, Id, Popup, PopupCloseBehavior, Rect, RectAlign, Ui};
-use jetkvm_desktop_cast::{Failure, Playing, Stage, Status};
+use egui::{Align2, Id, Popup, PopupCloseBehavior, Rect, RectAlign, Ui, vec2};
+use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status, Tv};
 
 use super::TVS;
-use super::settings::{Row, Value, group, note};
 use super::snapshot::{Action, Snapshot};
 use super::theme::{self, Face, Palette};
-use super::view::{button, floating, write};
+use super::view::{
+    TEXT, button, floating, heading, input, link, note, read, rows, write, write_short,
+};
 use crate::{NAME, tv};
 
 /// Leaves the same space at the left edge of the window as the tabs do.
 const WIDTH: f32 = 274.0;
 const GAP: f32 = 6.0;
 
-/// Draws the button in `rect`, and the panel while it is open.
-pub fn show(
-    ui: &Ui,
-    rect: Rect,
-    snapshot: &Snapshot,
-    palette: &Palette,
-    actions: &mut Vec<Action>,
-) {
-    let playing = snapshot.tv.playing();
-    let response = button(ui, rect, Id::unique("tvs"), TVS, 10, true, palette);
-    ui.ctx().accesskit_node_builder(response.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Dialog);
-        node.set_expanded(snapshot.tvs_shown);
-        if let Some(playing) = playing {
-            node.set_description(format!("Playing on {}", playing.tv.name));
-        }
-    });
-    let ink = if playing.is_some() {
-        palette.accent
-    } else {
-        palette.ink
-    };
-    write(
-        ui,
-        rect.center(),
-        Align2::CENTER_CENTER,
-        theme::TV,
-        Face::Icon,
-        19.0,
-        ink,
-    );
+/// The name of the field for a TV's PIN, and how many digits that has.
+const PIN: &str = "PIN on the TV";
+const PIN_DIGITS: usize = 4;
 
-    let mut open = snapshot.tvs_shown;
-    let room = ui.ctx().content_rect().bottom() - rect.bottom();
-    Popup::from_response(&response)
-        .open_bool(&mut open)
-        .align(RectAlign::BOTTOM_END)
-        .gap(GAP)
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .frame(floating(palette).corner_radius(14))
-        .show(|ui| {
-            ui.set_width(WIDTH);
-            egui::ScrollArea::vertical()
-                .max_height(room - 40.0)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    panel(ui, snapshot, &palette.on_floating(), actions);
-                });
-        });
-    if response.clicked() {
-        open = !snapshot.tvs_shown;
+/// The panel with the TVs, which the side window opens and closes.
+#[derive(Default)]
+pub struct Tvs {
+    is_open: bool,
+    /// The TV's question for a PIN that opened the panel last.
+    asked: Option<PinRequest>,
+}
+
+impl Tvs {
+    pub fn open(&mut self) {
+        self.is_open = true;
     }
-    if open != snapshot.tvs_shown {
-        actions.push(Action::ShowTvs(open));
+
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+
+    /// Whether a TV asks for a PIN that it did not ask for in the last frame.
+    pub fn asks(&mut self, snapshot: &Snapshot) -> bool {
+        let request = match &snapshot.tv {
+            tv::State::On(status) => status.pairing,
+            _ => None,
+        };
+        std::mem::replace(&mut self.asked, request) != request && request.is_some()
+    }
+
+    /// What the viewer has to do as the panel was opened or closed, until it does.
+    pub fn news(&self, snapshot: &Snapshot) -> Option<Action> {
+        (self.is_open != snapshot.looks_for_tvs).then_some(Action::LookForTvs(self.is_open))
+    }
+
+    /// Draws the button in `rect`, and the panel while it is open.
+    pub fn show(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        snapshot: &Snapshot,
+        palette: &Palette,
+        actions: &mut Vec<Action>,
+    ) {
+        let playing = snapshot.tv.playing();
+        let response = button(ui, rect, Id::unique("tvs"), TVS, 10, true, palette);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_has_popup(egui::accesskit::HasPopup::Dialog);
+            node.set_expanded(self.is_open);
+            if let Some(playing) = playing {
+                node.set_description(format!("Playing on {}", playing.tv.name));
+            }
+        });
+        let ink = if playing.is_some() {
+            palette.accent
+        } else {
+            palette.ink
+        };
+        let middle = Align2::CENTER_CENTER;
+        write(ui, rect.center(), middle, theme::TV, Face::Icon, 19.0, ink);
+
+        let was_open = self.is_open;
+        let room = ui.ctx().content_rect().bottom() - rect.bottom();
+        Popup::from_response(&response)
+            .open_bool(&mut self.is_open)
+            .align(RectAlign::BOTTOM_END)
+            .gap(GAP)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .frame(floating(palette).corner_radius(14))
+            .show(|ui| {
+                ui.set_width(WIDTH);
+                egui::ScrollArea::vertical()
+                    .max_height(room - 40.0)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        panel(ui, snapshot, &palette.on_floating(), actions);
+                    });
+            });
+        if response.clicked() {
+            self.is_open = !was_open;
+        }
     }
 }
 
-/// Shows the TVs there are, and what one needs from the user.
+/// One line of the panel.
+enum Line<'a> {
+    /// Where the user enters the PIN that the TV of this request shows.
+    Pin(PinRequest),
+    /// A TV, and how far it is if it is the one that plays.
+    Tv(&'a Tv, Option<Stage>),
+    Looking,
+    Forget,
+}
+
+/// Shows what is to be known and the PIN to enter before the TVs, as those can be many.
 fn panel(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<Action>) {
-    let (rows, hint) = match &snapshot.tv {
-        tv::State::Off => (vec![looking()], None),
-        tv::State::Failed(reason) => (vec![], Some(reason.clone())),
-        tv::State::Waiting(reason) => (vec![], Some(format!("No TV can play yet: {reason}."))),
-        tv::State::On(status) => (rows(status), hint(status)),
-    };
-    group(ui, TVS, rows, palette, actions);
-    // Whatever the TVs do meanwhile, until forgetting them works.
+    heading(ui, TVS, palette);
     let unforgotten = snapshot.tvs_unforgotten.as_ref();
     let unforgotten = unforgotten.map(|reason| format!("The TVs are still paired: {reason}."));
+    let (lines, hint) = match &snapshot.tv {
+        tv::State::Off => (vec![Line::Looking], None),
+        tv::State::Failed(reason) => (vec![], Some(reason.clone())),
+        tv::State::Waiting(reason) => (vec![], Some(format!("No TV can play yet: {reason}."))),
+        tv::State::On(status) => (lines(status), hint(status, snapshot.tv_failure.as_ref())),
+    };
     for text in unforgotten.into_iter().chain(hint) {
         note(ui, &text, palette);
+        ui.add_space(8.0);
+    }
+    let places = rows(ui, lines.len(), palette);
+    for (line, row) in lines.into_iter().zip(places) {
+        match line {
+            Line::Pin(request) => {
+                name(ui, row, PIN, palette);
+                if let Some(pin) = pin(ui, row, request, palette) {
+                    actions.push(Action::EnterPin { request, pin });
+                }
+            }
+            Line::Tv(tv, stage) => {
+                let (label, action) = match stage {
+                    Some(Stage::Connecting) => ("Cancel", Action::StopTv),
+                    Some(Stage::Streaming) => ("Stop", Action::StopTv),
+                    None => ("Play", Action::PlayOnTv(tv.clone())),
+                };
+                name(ui, row, &tv.name, palette);
+                let id = Id::unique(("tv", &tv.id, label));
+                if offer(
+                    ui,
+                    row,
+                    id,
+                    label,
+                    &format!("{label}, {}", tv.name),
+                    palette,
+                ) {
+                    actions.push(action);
+                }
+            }
+            Line::Looking => {
+                name(ui, row, "Looking for TVs…", palette);
+                read(ui, row, "looking for TVs", || "Looking for TVs");
+            }
+            Line::Forget => {
+                name(ui, row, "Paired TVs", palette);
+                let id = Id::unique("forget");
+                if offer(ui, row, id, "Forget", "Forget paired TVs", palette) {
+                    actions.push(Action::ForgetTvs);
+                }
+            }
+        }
     }
     ui.add_space(16.0);
 }
 
-fn looking() -> Row<'static> {
-    Row {
-        name: "Looking for TVs…",
-        value: Value::Text(""),
-    }
+fn name(ui: &Ui, row: Rect, name: &str, palette: &Palette) {
+    let (at, align) = (row.left_center(), Align2::LEFT_CENTER);
+    write_short(ui, at, align, name, row.width() * 0.7, palette.ink);
 }
 
-fn rows(status: &Status) -> Vec<Row<'_>> {
+/// Draws a button at the right edge of `row`, which a screen reader calls `spoken`, and returns whether it
+/// was clicked.
+fn offer(ui: &Ui, row: Rect, id: Id, label: &str, spoken: &str, palette: &Palette) -> bool {
+    let response = link(ui, row, id, label, palette);
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::Role::Button);
+        node.set_label(spoken);
+    });
+    response.clicked()
+}
+
+fn lines(status: &Status) -> Vec<Line<'_>> {
     let playing = status.playing.as_ref();
     // One that came with Moonlight, or has not answered the search for a while
     let other = playing.map(|playing| &playing.tv);
     let other = other.filter(|tv| status.found.iter().all(|found| found.id != tv.id));
-    let tvs = status.found.iter().chain(other);
-    let mut rows: Vec<_> = tvs
-        .map(|tv| {
-            let (label, action) = match playing.filter(|playing| playing.tv.id == tv.id) {
-                Some(Playing { stage, .. }) => match stage {
-                    Stage::Connecting => ("Cancel", Action::StopTv),
-                    Stage::Streaming => ("Stop", Action::StopTv),
-                },
-                None => ("Play", Action::PlayOnTv(tv.clone())),
-            };
-            Row {
-                name: &tv.name,
-                value: Value::Button {
-                    id: Id::unique(("tv", &tv.id, label)),
-                    label,
-                    action,
-                },
-            }
-        })
-        .collect();
-    if rows.is_empty() {
-        rows.push(looking());
-    }
-    if let Some(request) = status.pairing {
-        rows.push(Row {
-            name: "PIN on the TV",
-            value: Value::Pin(request),
-        });
-    }
-    rows.push(Row {
-        name: "Paired TVs",
-        value: Value::Button {
-            id: Id::unique("forget"),
-            label: "Forget",
-            action: Action::ForgetTvs,
-        },
+    let tvs = status.found.iter().chain(other).map(|tv| {
+        let playing = playing.filter(|playing| playing.tv.id == tv.id);
+        Line::Tv(tv, playing.map(|playing| playing.stage))
     });
-    rows
+    let mut lines: Vec<_> = status.pairing.map(Line::Pin).into_iter().collect();
+    lines.extend(tvs);
+    if status.found.is_empty() && playing.is_none() {
+        lines.push(Line::Looking);
+    }
+    lines.push(Line::Forget);
+    lines
 }
 
 /// Says what the TV is doing, what went wrong, or what the user can do.
-fn hint(status: &Status) -> Option<String> {
+fn hint(status: &Status, failure: Option<&Failure>) -> Option<String> {
     if status.pairing.is_some() {
         return None;
     }
-    if let Some(playing) = &status.playing {
-        let name = &playing.tv.name;
-        return match playing.stage {
-            Stage::Connecting if playing.needs_h264 => Some(format!(
+    if let Some(Playing {
+        tv,
+        stage,
+        needs_h264,
+    }) = &status.playing
+    {
+        let name = &tv.name;
+        return match stage {
+            Stage::Connecting if *needs_h264 => Some(format!(
                 "{name} takes only H.264, so the stream begins anew."
             )),
             Stage::Connecting => Some(format!("Connecting to {name}…")),
             Stage::Streaming => None,
         };
     }
-    if let Some(Failure { tv, reason }) = &status.failure {
+    if let Some(Failure { tv, reason }) = failure {
         return Some(format!("{tv} does not play: {reason}."));
     }
     Some(match &status.moonlight {
         Some(err) => format!("Play on a TV here. The Moonlight app cannot: {err}."),
         None => format!("Play on a TV here, or open the Moonlight app on one and choose {NAME}."),
     })
+}
+
+/// The digits the user has typed of a PIN, and the request they are for.
+#[derive(Clone)]
+struct Typed {
+    request: PinRequest,
+    digits: String,
+}
+
+/// Draws a field for the PIN of `request` at the right edge of `row`, which takes the keyboard as it
+/// appears; returns the PIN once it is complete.
+fn pin(ui: &mut Ui, row: Rect, request: PinRequest, palette: &Palette) -> Option<String> {
+    let id = Id::unique("pin");
+    // What was typed for another request is not this one's.
+    let typed = ui.data(|data| data.get_temp::<Typed>(id));
+    let typed = typed.filter(|typed| typed.request == request);
+    let appeared = typed.is_none();
+    let mut digits = typed.map(|typed| typed.digits).unwrap_or_default();
+    let field = egui::TextEdit::singleline(&mut digits)
+        .password(true)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(egui::FontId::monospace(TEXT))
+        .text_color(palette.ink)
+        .align(egui::Align2::CENTER_CENTER);
+    let rect = Align2::RIGHT_CENTER.anchor_size(row.right_center(), vec2(64.0, 26.0));
+    let response = input(ui, rect, PIN, field, palette);
+    if appeared {
+        response.request_focus();
+    }
+    digits.retain(|character| character.is_ascii_digit());
+    digits.truncate(PIN_DIGITS);
+    if digits.len() == PIN_DIGITS {
+        ui.data_mut(|data| data.remove::<Typed>(id));
+        return Some(digits);
+    }
+    ui.data_mut(|data| data.insert_temp(id, Typed { request, digits }));
+    None
 }
 
 #[cfg(test)]
@@ -177,7 +281,8 @@ mod tests {
     /// Draws the panel while a TV waits for the PIN of its request of this `number` and the user
     /// types `text`; returns the PINs which that completes.
     fn typed(context: &egui::Context, number: u64, text: &str) -> Vec<String> {
-        let mut snapshot = preview::snapshot(preview::State::Normal, Instant::now());
+        let mut snapshot =
+            preview::with_tvs(&preview::snapshot(preview::State::Normal, Instant::now()));
         if let tv::State::On(status) = &mut snapshot.tv
             && let Some(request) = &mut status.pairing
         {

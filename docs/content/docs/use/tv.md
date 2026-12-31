@@ -23,14 +23,14 @@ With both ways:
   You can minimize it.
 - **One TV plays at a time,** and the last one to start takes over.
 - **The button has a color** while a TV plays, and <kbd>Stop</kbd> beside the TV ends it.
-- **Your TV can still be off** when you open the list, as it appears there soon after you turn it on.
 - **<kbd>Forget</kbd>** in the list unpairs all TVs.
 
 ## Without an app on the TV
 
 1. Wait until the TV appears in the list.
+   You can turn it on now, as the viewer keeps looking for TVs.
 2. Choose <kbd>Play</kbd> beside it.
-3. If the TV shows a PIN, enter it below the list.
+3. If the TV shows a PIN, enter it above the list.
 
 What to know:
 
@@ -62,7 +62,7 @@ The free [Moonlight](https://moonlight-stream.org) app is available for Apple TV
 2. Install Moonlight on the TV, and open it on the same network.
 3. Choose **jetkvm-desktop**, which appears by itself.
 4. The first time, the TV shows a PIN.
-   Enter it below the list.
+   Enter it above the list.
 
 What to know:
 

@@ -37,14 +37,14 @@ impl<P> Worker<P> {
             match command {
                 // Forgetting the TVs ends everything there is of them, and begins anew without
                 // them.
-                Command::Switch(true) => while self.serve_tvs().await {},
-                Command::Switch(false) => {}
-                // It was switched off just before.
+                Command::Look(true) => while self.serve_tvs().await {},
+                Command::Look(false) => {}
+                // Nothing was there for them any more just before.
                 Command::ForgetTvs => {
                     let forgotten = forget(&mut self.claim, &self.identity, &self.pairings);
                     (self.events)(Event::Forgot(forgotten));
                 }
-                // Nothing is there for them while it is switched off.
+                // Nothing is there for them while nobody looks.
                 Command::EnterPin { .. } | Command::Play(_) | Command::Stop => continue,
             }
             self.pairings.end_accesses();
@@ -53,8 +53,8 @@ impl<P> Worker<P> {
         }
     }
 
-    /// Is there for the paired TVs, and those that pair, until it is switched off or the user
-    /// forgets them; returns whether they did, which is done by then.
+    /// Is there for the paired TVs, and those that pair, until nobody looks and none plays, or the
+    /// user forgets them; returns whether they did, which is done by then.
     async fn serve_tvs(&mut self) -> bool {
         let events = &self.events;
         let report = Report::new(events);
@@ -114,16 +114,23 @@ fn forget(claim: &mut Claim, identity: &Path, pairings: &Pairings) -> Result<(),
     moonlight::forget(identity).and(others)
 }
 
-/// Follows the commands until the TVs are not to be served any more; returns whether that is
-/// because the user forgets them.
+/// Follows the commands until the TVs are not to be served any more, as nobody looks at them and none
+/// plays; returns whether it is because the user forgets them.
 async fn follow(
     report: &Report<'_>,
     found: &Found,
     orders: mpsc::UnboundedSender<Order>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
+    let mut looks = true;
     loop {
-        let order = match commands.recv().await {
+        let command = tokio::select! {
+            // First, so that a TV the user picked just before is not left out.
+            biased;
+            command = commands.recv() => command,
+            () = report.none_plays(), if !looks => return false,
+        };
+        let order = match command {
             Some(Command::EnterPin { request, pin }) => {
                 report.enter_pin(request, pin);
                 continue;
@@ -134,13 +141,17 @@ async fn follow(
                     tracing::debug!(tv = tv.name, "the TV to play on is not there any more");
                     continue;
                 };
+                // From here on, so that nothing takes it for idle until the stream begins.
+                report.connect(&tv);
                 Order::Found(receiver)
             }
             Some(Command::Stop) => Order::Stop,
             Some(Command::ForgetTvs) => return true,
-            // It is on already.
-            Some(Command::Switch(true)) => continue,
-            Some(Command::Switch(false)) | None => return false,
+            Some(Command::Look(now)) => {
+                looks = now;
+                continue;
+            }
+            None => return false,
         };
         if orders.send(order).is_err() {
             tracing::error!("nothing plays the streams any more");
@@ -176,6 +187,33 @@ mod tests {
         );
         assert_that!(ordered.recv().await, some(pat!(Order::Stop)));
         assert_that!(ordered.recv().await, none());
+        Ok(())
+    }
+
+    /// Whoever picks a TV and looks away at once still gets the stream there, which goes on until it ends.
+    #[tokio::test]
+    async fn a_picked_tv_plays_on_when_nobody_looks() -> googletest::Result<()> {
+        use std::future::Future as _;
+        use std::task::{Context, Poll, Waker};
+
+        let events = |_| ();
+        let report = Report::new(&events);
+        let found = Found::default();
+        let tv = found.add_for_test("Kitchen");
+        let (orders, mut ordered) = mpsc::unbounded_channel();
+        let (commands, mut received) = mpsc::unbounded_channel();
+        commands.send(Command::Play(tv)).or_fail()?;
+        commands.send(Command::Look(false)).or_fail()?;
+
+        let mut following = std::pin::pin!(follow(&report, &found, orders, &mut received));
+        let mut context = Context::from_waker(Waker::noop());
+        assert_that!(following.as_mut().poll(&mut context), eq(Poll::Pending));
+        assert_that!(ordered.recv().await, some(pat!(Order::Found(_))));
+        report.change(|status| status.playing = None);
+        assert_that!(
+            following.as_mut().poll(&mut context),
+            eq(Poll::Ready(false))
+        );
         Ok(())
     }
 }
