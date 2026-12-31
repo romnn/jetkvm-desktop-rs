@@ -55,6 +55,7 @@ fn main() -> eyre::Result<()> {
             Some(rate) => at_rate(&samples, rate),
             None => samples,
         },
+        received: Instant::now(),
     };
     let (cast, feed) = Cast::start(options, decode, {
         let restart = Arc::clone(&restart);

@@ -344,7 +344,11 @@ impl Decoding {
         let own = codec.sample_rate();
         let Some(rate) = rate.filter(|&rate| rate != own) else {
             let samples = frames.into_iter().map(mono).collect();
-            return Sound { samples, rate: own };
+            return Sound {
+                samples,
+                rate: own,
+                received: packet.received,
+            };
         };
         let rates = Rates {
             codec: own,
@@ -353,6 +357,7 @@ impl Decoding {
         Sound {
             samples: self.resample(&frames, rates),
             rate,
+            received: packet.received,
         }
     }
 

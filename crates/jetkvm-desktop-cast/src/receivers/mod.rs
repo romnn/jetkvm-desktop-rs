@@ -38,11 +38,11 @@ const SEARCH_PAUSE: Duration = Duration::from_secs(1);
 /// How long a TV stays on the list after it answered last, as an answer can get lost.
 const REMEMBERED: Duration = Duration::from_secs(30);
 
-/// How long after it was sent a TV shows a picture, and plays the sound that belongs to it.
+/// How far ahead tvpipe schedules the picture and the sound on a TV.
 ///
-/// Left to itself, tvpipe has most TVs with AirPlay show the picture 70 ms before its sound.
-/// It gives the sound on an Apple TV this long, as that crackled with less, and an LG TV and Google Cast
-/// the longer time for both.
+/// Left to itself, it schedules the picture 70 ms before the sound with AirPlay, except on an LG TV.
+/// The shorter lead is the one it gives the sound of an Apple TV, and the longer one what an LG TV and
+/// Google Cast get for both; any other TV gets that too, as tvpipe does not tell which ones are from LG.
 const APPLE_TV_DELAY: Duration = Duration::from_millis(170);
 const DELAY: Duration = Duration::from_millis(300);
 

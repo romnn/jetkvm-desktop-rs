@@ -261,9 +261,12 @@ impl Sent<'_> {
         if self.format.is_none() {
             return Ok(());
         }
-        let Sound { samples, .. } = sounds.decode(packet, Some(self.rate));
+        let Sound {
+            samples, received, ..
+        } = sounds.decode(packet, Some(self.rate));
         let stereo: Vec<_> = samples.iter().flat_map(|&sample| [sample; 2]).collect();
-        let written = self.stream.write_audio_f32(&stereo, self.started.elapsed());
+        let at = received.saturating_duration_since(self.started);
+        let written = self.stream.write_audio_f32(&stereo, at);
         written.map_err(|err| TvError::new(&err))
     }
 
