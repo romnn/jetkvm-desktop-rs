@@ -1,6 +1,8 @@
 # shellcheck shell=sh disable=SC2034
 # Xorg with a plain window manager.
 type=x11
+# The sound server, which starts with the first program that uses it.
+export SOUND=pulseaudio
 export DISPLAY=:0
 
 # Says which window has the focus, as the X server has it.
@@ -23,15 +25,43 @@ desktop() {
         xprop -root -format E2E 8s -set E2E ready
         exec /opt/e2e/programs.sh
     ) &
+    echo on | sudo tee /sys/class/drm/card*-Virtual-2/status
     # No screen saver, and no second press of a key that a busy computer releases late.
     exec xinit /usr/bin/xfwm4 --compositor=off -- /usr/bin/Xorg :0 vt1 -keeptty -s 0 -dpms -r
 }
 
-check() {
+# Has the X server arrange its monitors, of which there are `$1`, the second one by these options of xrandr.
+arrange() {
+    count=$1
+    shift
+    timeout 60 xrandr --output Virtual-1 --primary --mode 1280x720 --output Virtual-2 "$@" >&2 || {
+        echo "xrandr refuses: $*"
+        return 3
+    }
+    monitors=$(timeout 60 xrandr --listactivemonitors)
+    case $monitors in
+    "Monitors: $count"*) ;;
+    *)
+        echo "Xorg has not $count monitors but $(echo "$monitors" | tr "\n" " ")"
+        return 3
+        ;;
+    esac
+}
+
+session() {
     /opt/e2e/session Virtual-1 && return
     code=$?
     # For a session whose scene had no focus.
     echo "the focus is on $(focus) of these windows:" >&2
     xwininfo -root -tree >&2
     return $code
+}
+
+check() {
+    arrange 1 --off || return
+    session || return
+    # OS Services shows the primary monitor, also beside a second one.
+    # That one is on the right, as the scene's window stays where it is when its monitor moves.
+    arrange 2 --mode 1024x768 --right-of Virtual-1 || return
+    session
 }

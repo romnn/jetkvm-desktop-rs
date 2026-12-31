@@ -113,6 +113,8 @@ def session(guest):
     write_settings(guest, f'allow-terminal = true\n\n[viewers]\ncheck = "{viewer}"\n')
     guest.sign_in("--serve 127.0.0.1:8080")
     keys = f"export VIEWER_KEY=~/.local/share/jetkvm-desktop/key COMPUTER_KEY={computer}"
+    # This login has no session of its own, and the desktop's sound is in that of the user.
+    keys += " XDG_RUNTIME_DIR=/run/user/$(id --user)"
     # No recipe has more than four sessions.
     return guest.run(f"{as_test(f'{keys} && . /opt/e2e/desktop.sh && check')} {LOG}", 4 * LIMIT)
 

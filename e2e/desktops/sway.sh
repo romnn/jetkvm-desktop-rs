@@ -1,6 +1,8 @@
 # shellcheck shell=sh disable=SC2034
 # sway, as a small desktop on Wayland, and with a second monitor.
 type=wayland
+# The sound server, which starts with the first program that uses it.
+export SOUND=pipewire
 export SWAYSOCK=/tmp/sway.sock
 
 desktop() {

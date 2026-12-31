@@ -1,1 +1,1 @@
-gnome-shell xwayland
+gnome-shell xwayland pipewire-pulse wireplumber pulseaudio-utils

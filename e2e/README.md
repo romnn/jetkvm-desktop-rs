@@ -53,8 +53,10 @@ Older images can go.
 
 It is two files in `desktops` and an entry in the workflow's list.
 The `.packages` go into its image.
-The `.sh` names the type of its session, starts the desktop with `programs.sh` in it, and runs
-`session <monitor>` for each arrangement of monitors.
+The `.sh` names the type of its session and its sound server, starts the desktop with `programs.sh` in it, and
+runs `session <monitor>` for each arrangement of monitors.
+The viewer hears a tone under each, and speaks one only where `SOUND` is `pipewire`, as OS Services has a
+microphone only there.
 A step of the desktop that goes wrong there says what and ends with 3, and what `session` ends with stays as
 it is.
 
