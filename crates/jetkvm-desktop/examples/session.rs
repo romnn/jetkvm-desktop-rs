@@ -335,7 +335,11 @@ fn record() -> Result<(), Verdict> {
         match pieces.recv_timeout(left) {
             Ok(piece) if is_tone(&piece, SPOKEN) => return Ok(()),
             Ok(_) => {}
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => break,
+            // Its output ends before it does.
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Inconclusive("parec stopped recording".into()));
+            }
         }
     }
     let reason = "the desktop does not record what the viewer speaks";

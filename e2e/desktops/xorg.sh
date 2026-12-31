@@ -34,11 +34,11 @@ desktop() {
 arrange() {
     count=$1
     shift
-    xrandr --output Virtual-1 --primary --mode 1280x720 --output Virtual-2 "$@" >&2 || {
+    timeout 60 xrandr --output Virtual-1 --primary --mode 1280x720 --output Virtual-2 "$@" >&2 || {
         echo "xrandr refuses: $*"
         return 3
     }
-    monitors=$(xrandr --listactivemonitors)
+    monitors=$(timeout 60 xrandr --listactivemonitors)
     case $monitors in
     "Monitors: $count"*) ;;
     *)
