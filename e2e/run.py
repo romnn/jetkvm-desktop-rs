@@ -3,6 +3,7 @@
 `SERVICE=<AppImage of OS Services> task e2e` says that the check passed, that it failed, or that it was
 inconclusive, and leaves what explains that in a folder under `target/e2e`.
 `CHECK=pairing` lets viewers in by a code instead, as people do.
+`CHECK=window` uses the viewer with its window.
 """
 
 import hashlib
@@ -84,17 +85,20 @@ def run(folder):
         if verdict not in NAMES or not sessions:
             raise Inconclusive(f"the check ended with {verdict}: {reason or 'no session'} {done.stderr}")
         # The programs cannot show what the desktop does not.
+        # What is about a picture names its monitor first.
+        monitor = sessions[-1].partition(":")[0]
         if (
-            CHECK == "session"
-            and verdict == FAILED
-            and not guest.shows(last_number(folder), sessions[-1].partition(":")[0])
+            verdict == FAILED
+            and monitor.startswith("Virtual-")
+            and not guest.shows(last_number(folder), monitor)
         ):
             raise Inconclusive(f"the scene was not on the screen: {reason}")
         return verdict, reason
 
 
 def install(guest, service):
-    guest.copy(HERE / "programs.sh", HERE / "scene.py", HERE / "pairing.py", "guest:/opt/e2e/")
+    scripts = [HERE / name for name in ("programs.sh", "scene.py", "pairing.py", "window.py")]
+    guest.copy(*scripts, "guest:/opt/e2e/")
     guest.copy(HERE / f"desktops/{DESKTOP}.sh", "guest:/opt/e2e/desktop.sh")
     guest.copy(service, "guest:/opt/e2e/os-services.AppImage")
     programs = HERE.parent / "target/e2e-bin"
@@ -126,7 +130,15 @@ def pairing(guest):
     return guest.run(f"/opt/e2e/pairing.py {LOG}", 4 * LIMIT)
 
 
-CHECKS = {"session": session, "pairing": pairing}
+def window(guest):
+    """The window of the viewer on another desktop, as `window.py` describes it."""
+    # Otherwise a monitor that sleeps wakes as soon as the viewer connects.
+    write_settings(guest, "keep-awake = false\n")
+    guest.sign_in("--install-service --serve")
+    return guest.run(f". /opt/e2e/desktop.sh && /opt/e2e/window.py {LOG}", 4 * LIMIT)
+
+
+CHECKS = {"session": session, "pairing": pairing, "window": window}
 
 
 def as_test(command):

@@ -126,17 +126,17 @@ class Viewer(Elsewhere):
         return run(*self.command("/opt/e2e/jetkvm-desktop", *arguments), check=False)
 
 
-class Shell:
-    """A shell on the computer, in a terminal of the viewer."""
+class Terminal:
+    """A program in a terminal, in which somebody types."""
 
-    def __init__(self, viewer, *options, at=COMPUTER):
-        self.viewer, self.said, self.asked = viewer, "", 0
+    def __init__(self, name, *command):
+        self.name, self.said = name, ""
         self.terminal, theirs = pty.openpty()
         termios.tcsetwinsize(theirs, (24, 80))
-        command = viewer.command("/opt/e2e/jetkvm-desktop", "machine", "terminal", *options, at)
-        log(f"{viewer.name} opens a shell at {at} {options}")
+        log(f"{name}: {shlex.join(command)}")
+        # The terminal becomes that of the program, where it asks for a password.
         self.program = subprocess.Popen(
-            command, stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True
+            ("setsid", "--ctty", "--wait", *command), stdin=theirs, stdout=theirs, stderr=theirs
         )
         os.close(theirs)
 
@@ -152,39 +152,61 @@ class Shell:
         self.said += said.decode(errors="replace")
         return bool(said)
 
-    def works(self):
-        """Has the shell work something out, which it can do only on the computer that shows it."""
-        self.asked += 1
-        answer = f"{os.uname().nodename} has {1000 + self.asked}"
-        deadline = time.monotonic() + LIMIT
-        # What is typed before the shell is there can get lost.
-        self.wait_for(re.escape(os.uname().nodename), deadline)
-        os.write(self.terminal, f'echo "$(hostname) has $((1000 + {self.asked}))"\r'.encode())
-        self.wait_for(re.escape(answer), deadline)
+    def type(self, line):
+        os.write(self.terminal, f"{line}\r".encode())
 
-    def wait_for(self, wanted, deadline):
-        while not re.search(wanted, self.said):
+    def wait_for(self, wanted):
+        deadline = time.monotonic() + LIMIT
+        while wanted not in self.said:
             if not self.read(deadline):
                 self.log()
-                raise Failed(f"the shell of {self.viewer.name} ended")
+                raise Failed(f"{self.name} ended without saying {wanted!r}")
             if time.monotonic() > deadline:
                 self.log()
-                raise Failed(f"the shell of {self.viewer.name} does not answer")
+                raise Failed(f"{self.name} does not say {wanted!r}")
 
-    def ends(self, reason):
-        """Waits until the program ends with an error that has these words."""
+    def enter(self, question, password):
+        """Types a password where the program asks for one, which has to hide it."""
+        self.wait_for(question)
+        # A program asks first, and hides what is typed from a moment later on.
+        wait_until(self.hides, f"{self.name} shows what is typed")
+        self.type(password)
+
+    def hides(self):
+        return not termios.tcgetattr(self.terminal)[3] & termios.ECHO
+
+    def ends(self, reason, well=False):
+        """Waits until the program ends with these words, and with an error unless it ends `well`."""
         deadline = time.monotonic() + LIMIT
         while self.read(deadline):
             if time.monotonic() > deadline:
                 self.log()
-                raise Failed(f"{self.viewer.name} still runs, without saying {reason!r}")
+                raise Failed(f"{self.name} still runs, without saying {reason!r}")
         code = self.program.wait(LIMIT)
         self.log()
-        if code == 0 or reason not in self.said:
-            raise Failed(f"{self.viewer.name} ended with {code}, without saying {reason!r}")
+        if (code == 0) != well or reason not in self.said:
+            raise Failed(f"{self.name} ended with {code}, without saying {reason!r}")
 
     def log(self):
-        log(f"the terminal of {self.viewer.name} has:\n{self.said}")
+        log(f"the terminal of {self.name} has:\n{self.said}")
+
+
+class Shell(Terminal):
+    """A shell on the computer, in a terminal of the viewer."""
+
+    def __init__(self, viewer, *options, at=COMPUTER):
+        self.asked = 0
+        command = viewer.command("/opt/e2e/jetkvm-desktop", "machine", "terminal", *options, at)
+        super().__init__(f"the shell of {viewer.name}", *command)
+
+    def works(self):
+        """Has the shell work something out, which it can do only on the computer that shows it."""
+        self.asked += 1
+        name = os.uname().nodename
+        # What is typed before the shell is there can get lost.
+        self.wait_for(name)
+        self.type(f'echo "$(hostname) has $((1000 + {self.asked}))"')
+        self.wait_for(f"{name} has {1000 + self.asked}")
 
 
 def log(text):
@@ -205,11 +227,11 @@ def run(*command, check=True):
     return done
 
 
-def wait_until(happened, otherwise):
+def wait_until(happened, otherwise, error=Failed):
     deadline = time.monotonic() + LIMIT
     while not (result := happened()):
         if time.monotonic() > deadline:
-            raise Failed(f"{otherwise} within {LIMIT} s")
+            raise error(f"{otherwise} within {LIMIT} s")
         time.sleep(0.1)
     return result
 
@@ -227,9 +249,12 @@ class Computer:
         self.code, self.shown = code_in(SETUP.read_text()), SETUP.stat().st_mtime
         wait_until_it_listens(COMPUTER)
 
+    def command(self, command):
+        """The program with this in a shell of the user, as the setup says it, with the terminal that it has."""
+        return ("runuser", "--login", "test", "--session-command", f"{self.program} {command}")
+
     def ask(self, command):
-        """Runs the program with this in a shell of the user, as the setup says it."""
-        done = run("runuser", "--login", "test", "--command", f"{self.program} {command}", check=False)
+        done = run(*self.command(command), check=False)
         if done.returncode != 0:
             raise Failed(f"{command} ended with {done.returncode}: {done.stderr.strip()}")
         return done.stdout
@@ -259,6 +284,12 @@ class Computer:
         if known != {(viewer.name, viewer.key) for viewer in viewers}:
             names = " and ".join(viewer.name for viewer in viewers) or "nobody"
             raise Failed(f"OS Services does not know {names} alone: {said}")
+
+    def set_password(self, password):
+        terminal = Terminal("--set-password", *self.command("--set-password"))
+        terminal.enter("New password for viewers: ", password)
+        terminal.enter("The same again: ", password)
+        terminal.ends("The password is saved.", well=True)
 
     def allow_the_local_network(self):
         with SETTINGS.open("a") as settings:
@@ -346,10 +377,31 @@ def check():
     laptop.write_settings(
         "jetkvm-desktop", f'[connections.desk]\ndirect = {json.dumps(addresses)}\nkey = "{key}"\n'
     )
-    Shell(laptop, at="desk").works()
+    fourth = Shell(laptop, at="desk")
+    fourth.works()
+
+    # A password that somebody sets counts at once, besides the key.
+    computer.set_password("open sesame")
+    fourth.ends("new password")
+    question = "Password for viewers of desk: "
+    fifth = Shell(laptop, at="desk")
+    fifth.enter(question, "open barley")
+    fifth.ends("the password of the computer did not work")
+    computer.restart()
+    sixth = Shell(laptop, at="desk")
+    sixth.enter(question, "open sesame")
+    sixth.works()
+
+    # Without it, the key is enough again, and whoever is connected stays.
+    computer.ask("--remove-password")
+    # OS Services looks at the file each second.
+    time.sleep(3)
+    sixth.works()
+    Shell(laptop, "--take-over", at="desk").works()
 
 
-def main():
+def main(check):
+    """Makes the network, runs `check` in it, and ends with the verdict."""
     clock = Clock()
     try:
         # Before the viewers, OS Services waits for an interface of Tailscale.
@@ -369,4 +421,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(check)
