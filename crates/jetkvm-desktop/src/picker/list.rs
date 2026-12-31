@@ -125,7 +125,7 @@ impl View {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     if let Some(report) = &self.report {
-                        trouble(ui, "Unfinished work", &report.text, &palette);
+                        trouble(ui, "Unfinished work", report.text(), &palette);
                     }
                     // What is wrong with the address scrolls with the list, as it can take many lines.
                     if let Some(problem) = &self.problem {

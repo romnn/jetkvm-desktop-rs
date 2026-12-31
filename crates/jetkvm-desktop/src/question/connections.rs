@@ -97,7 +97,9 @@ impl Connections {
                 })
             }
             Status::Connecting { failure: None } if is_shown && self.password.is_checking() => {
-                Some(Gate::Checking)
+                Some(Gate::Checking {
+                    meanwhile: "Connecting…",
+                })
             }
             _ => None,
         }

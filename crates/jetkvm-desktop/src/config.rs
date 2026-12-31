@@ -28,7 +28,7 @@ use toml_edit::{Document, DocumentMut, Item, RawString, Table};
 
 use crate::connection::brief;
 use crate::pairing::{
-    Before, ChosenDisplay, Folder, Keyring, KnownBy, KnownKey, PairedComputer, Partner,
+    Before, ChosenDisplay, Keyring, KnownBy, KnownKey, PairedComputer, Partner, Unlocked,
 };
 use crate::password_file::PasswordFile;
 use crate::route::{Goal, Route, Whom};
@@ -458,8 +458,6 @@ pub struct Config {
     contents: Contents,
     /// What the command line says, which counts first however often the file is read.
     command_line: Settings,
-    /// Where this program keeps its own files.
-    folder: Folder,
     /// The list of the paired computers, read together with the settings, or why it cannot be read.
     ///
     /// Whoever looks something up goes by both as they were then, and nothing waits for the disk.
@@ -702,28 +700,33 @@ impl Config {
     #[cfg(test)]
     pub fn for_test(text: &str, data: &Path) -> eyre::Result<Self> {
         let contents = Contents::parse(text)?;
-        let folder = Folder::for_test(data);
         let nothing = Settings::default();
         Ok(Self::new(
             "config.toml".into(),
             false,
             contents,
-            folder,
+            Unlocked::for_test(data),
             nothing,
         ))
+    }
+
+    /// Returns the folder in which a test changes the paired computers.
+    #[cfg(test)]
+    fn folder(&self) -> &crate::pairing::Folder {
+        self.keyring.unlocked().folder()
     }
 
     /// Reads the list of the paired computers again after a test has changed it.
     #[cfg(test)]
     fn pairings_changed(&mut self) {
-        self.paired = self.folder.paired();
+        self.paired = self.folder().paired();
     }
 
     fn new(
         path: PathBuf,
         found_locally: bool,
         contents: Contents,
-        folder: Folder,
+        unlocked: Unlocked,
         command_line: Settings,
     ) -> Self {
         let connections = contents.connections.values();
@@ -737,13 +740,12 @@ impl Config {
             declared.clear();
         }
         Self {
-            keyring: Keyring::new(folder.clone(), declared, &path),
+            paired: unlocked.folder().paired(),
+            keyring: Keyring::new(unlocked, declared, &path),
             path,
             found_locally,
             contents: contents.after(&command_line),
             command_line,
-            paired: folder.paired(),
-            folder,
         }
     }
 
@@ -785,7 +787,7 @@ impl Config {
     /// home directory to look for it.
     pub fn read(
         named: Option<PathBuf>,
-        folder: Folder,
+        unlocked: Unlocked,
         command_line: Settings,
     ) -> eyre::Result<Self> {
         let local = PathBuf::from(LOCAL_FILE);
@@ -808,7 +810,7 @@ impl Config {
             path,
             found_locally,
             contents,
-            folder,
+            unlocked,
             command_line,
         ))
     }
@@ -844,7 +846,7 @@ impl Config {
             self.path.clone(),
             self.found_locally,
             contents,
-            self.folder.clone(),
+            self.keyring.unlocked().clone(),
             self.command_line.clone(),
         )))
     }
@@ -2019,7 +2021,7 @@ mod tests {
                 key: KeyPair::generate().public(),
                 addresses: vec![address.parse()?],
             };
-            config.folder.save(computer, None)?;
+            config.folder().save(computer, None)?;
         }
         config.pairings_changed();
         let names = listed(&config).into_iter().map(|(name, _)| name);
@@ -2066,7 +2068,7 @@ mod tests {
                 key,
                 addresses: vec![address.parse()?],
             };
-            config.folder.save(computer, None)?;
+            config.folder().save(computer, None)?;
         }
         config.pairings_changed();
 
@@ -2147,7 +2149,7 @@ mod tests {
             direct = "attic"
         "#};
         let mut config = Config::for_test(&text, data.path())?;
-        config.folder.break_list()?;
+        config.folder().break_list()?;
         config.pairings_changed();
 
         let known = config.connections();
@@ -2206,7 +2208,7 @@ mod tests {
                 key,
                 addresses: vec![address.parse()?],
             };
-            config.folder.save(computer, None)?;
+            config.folder().save(computer, None)?;
             config.pairings_changed();
             Ok(key)
         };
@@ -2247,7 +2249,7 @@ mod tests {
         }
 
         // One of them alone had both addresses in the end.
-        config.folder.remember(&desk, &"192.0.2.30".parse()?)?;
+        config.folder().remember(&desk, &"192.0.2.30".parse()?)?;
         config.pairings_changed();
         expect_that!(whom(&config)?, eq(&Whom::Computer(Some(by_code(desk)))));
         expect_that!(config.connections().paired, container_eq([desk, couch]));
@@ -2315,7 +2317,7 @@ mod tests {
             key: couch,
             addresses: vec!["192.0.2.32".parse()?],
         };
-        config.folder.save(paired, None)?;
+        config.folder().save(paired, None)?;
         config.pairings_changed();
 
         let found = [
@@ -2423,9 +2425,9 @@ mod tests {
                 key,
                 addresses: vec![address.parse()?],
             };
-            config.folder.save(paired, None)?;
+            config.folder().save(paired, None)?;
         }
-        config.folder.remember(&lamp, &"192.0.2.63".parse()?)?;
+        config.folder().remember(&lamp, &"192.0.2.63".parse()?)?;
         config.pairings_changed();
 
         let office = ["192.0.2.30", "192.0.2.31"].as_slice();
@@ -2491,7 +2493,7 @@ mod tests {
                     key,
                     addresses: vec![address.parse()?],
                 };
-                config.folder.save(paired.clone(), None)?;
+                config.folder().save(paired.clone(), None)?;
                 config.pairings_changed();
                 Ok(paired)
             };
@@ -2522,7 +2524,7 @@ mod tests {
         let names = all![contains_substring("`fast`"), contains_substring("`sharp`")];
         expect_that!(both.map_err(|err| err.to_string()).err(), some(names));
         // Nothing where another viewer has forgotten it meanwhile
-        config.folder.forget(&couch.key)?;
+        config.folder().forget(&couch.key)?;
         config.pairings_changed();
         let gone = config.just_paired(&couch).map_err(|err| err.to_string());
         expect_that!(gone, err(contains_substring("not paired any more")));
@@ -2588,9 +2590,9 @@ mod tests {
                 key,
                 addresses: vec![address.parse()?],
             };
-            config.folder.save(computer, None)?;
+            config.folder().save(computer, None)?;
         }
-        config.folder.remember(&tower, &"192.0.2.63".parse()?)?;
+        config.folder().remember(&tower, &"192.0.2.63".parse()?)?;
         config.pairings_changed();
 
         let means = |name, connection, main| Means {
@@ -2861,7 +2863,7 @@ mod tests {
             cipher: Some(Cipher::Aes256Gcm),
             ..Settings::default()
         };
-        let data = Folder::for_test(folder.path());
+        let data = Unlocked::for_test(folder.path());
         let config = Config::read(Some(path.clone()), data, command_line)?;
         let [office, typed] = ["office", "192.0.2.77"].map(|name| config.find(name));
         let (office, typed) = (office?, typed?);
@@ -2909,7 +2911,7 @@ mod tests {
         )?;
         let config = Config::read(
             Some(path),
-            Folder::for_test(folder.path()),
+            Unlocked::for_test(folder.path()),
             Settings::default(),
         )?;
         let office = config.find("office")?;
@@ -2941,7 +2943,7 @@ mod tests {
         std::fs::write(&path, format!("menu-bar-icon = false\n{FILE}"))?;
         let config = Config::read(
             Some(path),
-            Folder::for_test(folder.path()),
+            Unlocked::for_test(folder.path()),
             Settings::default(),
         )?;
         let target = config.find("office")?;
@@ -2982,7 +2984,7 @@ mod tests {
             "#}
         };
         std::fs::write(&path, text("192.0.2.50", "office", old))?;
-        let data = Folder::for_test(folder.path());
+        let data = Unlocked::for_test(folder.path());
         let config = Config::read(Some(path.clone()), data, Settings::default())?;
         let config = Arc::new(config);
         // By its name, and by the address of its computer alone
@@ -3035,7 +3037,7 @@ mod tests {
             side-window = false
         "#};
         std::fs::write(&path, text)?;
-        let data = Folder::for_test(folder.path());
+        let data = Unlocked::for_test(folder.path());
         let config = Config::read(Some(path), data, Settings::default())?;
         let mut target = config.find("192.0.2.2")?;
         expect_that!(target.settings.open_at_launch(), eq(true));
@@ -3067,7 +3069,7 @@ mod tests {
         "#};
         let mut config = Config::for_test(text, folder.path())?;
         let key = KeyPair::generate().public();
-        config.folder.save(
+        config.folder().save(
             PairedComputer {
                 name: Name::new("desk")?,
                 key,
@@ -3087,7 +3089,7 @@ mod tests {
             some(eq(&by_code(key)))
         );
 
-        config.folder.remember(&key, &"192.0.2.2".parse()?)?;
+        config.folder().remember(&key, &"192.0.2.2".parse()?)?;
         config.pairings_changed();
         let refreshed = config.renew(&target).ok_or_eyre("missing connection")?;
         expect_that!(refreshed.place, eq(&place));
@@ -3101,7 +3103,7 @@ mod tests {
         let mut config = Config::for_test("", folder.path())?;
         let key = KeyPair::generate().public();
         let mut typed = config.find("192.0.2.2")?;
-        config.folder.save(
+        config.folder().save(
             PairedComputer {
                 name: Name::new("desk")?,
                 key,
@@ -3119,7 +3121,7 @@ mod tests {
         // A pairing already in memory takes effect before the viewer reads again.
         config.proved(&mut typed, key);
         expect_that!(typed.identity, eq(&saved.identity));
-        config.folder.forget(&key)?;
+        config.folder().forget(&key)?;
         config.pairings_changed();
         for left in [typed, paired] {
             expect_that!(config.renew(&left).is_none(), eq(true));
@@ -3144,7 +3146,7 @@ mod tests {
             scaling = "area"
         "#};
         let mut config = Config::for_test(&text, folder.path())?;
-        config.folder.save(
+        config.folder().save(
             PairedComputer {
                 name: Name::new("desk")?,
                 key: desk,
@@ -3239,7 +3241,7 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("config.toml");
         std::fs::write(&path, FILE)?;
-        let data = Folder::for_test(folder.path());
+        let data = Unlocked::for_test(folder.path());
         let config = Config::read(Some(path.clone()), data, Settings::default())?;
         // An address that nothing knows has no connection.
         let save = |connection: Option<&str>, change| {
@@ -3330,7 +3332,7 @@ mod tests {
         std::fs::write(&path, before)?;
         let config = Config::read(
             Some(path.clone()),
-            Folder::for_test(folder.path()),
+            Unlocked::for_test(folder.path()),
             Settings::default(),
         )?;
         let clear = Settings {
@@ -3379,7 +3381,7 @@ mod tests {
             mqtt-broker = "other.example"
         "#};
         std::fs::write(&path, text)?;
-        let data = Folder::for_test(folder.path());
+        let data = Unlocked::for_test(folder.path());
         let config = Config::read(Some(path.clone()), data, Settings::default())?;
         let target = config.find("desk")?;
         expect_that!(target.saved_address().is_some(), eq(true));
@@ -3554,7 +3556,7 @@ mod tests {
         std::fs::write(&path, FILE)?;
         let config = Config::read(
             Some(path.clone()),
-            Folder::for_test(folder.path()),
+            Unlocked::for_test(folder.path()),
             Settings::default(),
         )?;
         let place = config.find("office")?.place;
@@ -3656,7 +3658,7 @@ mod tests {
             frame-rate = 120 # fast
         "#};
         std::fs::write(&path, text)?;
-        let data = Folder::for_test(dir.path());
+        let data = Unlocked::for_test(dir.path());
         let cfg = Config::read(Some(path.clone()), data, Settings::default())?;
         let office = cfg.find("office")?;
         let r = |width, height| Some(Resolution { width, height });
@@ -3717,7 +3719,7 @@ mod tests {
         )?;
         let cfg = Config::read(
             Some(path.clone()),
-            Folder::for_test(dir.path()),
+            Unlocked::for_test(dir.path()),
             Settings::default(),
         )?;
         let office = cfg.find("office")?;

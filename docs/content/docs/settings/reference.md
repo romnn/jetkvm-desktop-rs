@@ -8,6 +8,7 @@ description: "Every key of the settings file with its default, every option of t
 
 These are the ones of the viewer, on this computer.
 OS Services on the other computer has [a few of its own]({{< ref "/docs/settings/os-services.md" >}}).
+What the viewer writes itself, such as its key, is in [a folder of its own]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}).
 
 ## In the settings file
 
@@ -101,11 +102,12 @@ jetkvm-desktop [OPTIONS] [ADDRESS]
 | `--mqtt-broker <HOST[:PORT]>` | [reads the JetKVM's temperature]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) there |
 | `--hud` | writes the stream's rates, latency and losses over the picture |
 
-These print more:
+These do one thing and end:
 
 - `jetkvm-desktop --help` has all options.
 - `jetkvm-desktop --version` prints the version.
 - `jetkvm-desktop --print-key` prints [the public key]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) of the viewer.
+- `jetkvm-desktop --set-password` and `--remove-password` set and remove [the password of the viewer itself]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
 - `jetkvm-desktop machine --help` has the commands for [pairing]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}), [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}).
 
 ## Encryption

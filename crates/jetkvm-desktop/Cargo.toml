@@ -15,6 +15,7 @@ fairplay = ["jetkvm-desktop-cast/fairplay"]
 
 [dependencies]
 accesskit_winit = "0.34.3"
+age = { version = "0.13.0", default-features = false, features = ["armor"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 color-eyre = "0.6.5"
 cpu-time = "1.0.0"

@@ -44,6 +44,7 @@ mod shortcut;
 mod side;
 mod stages;
 mod tasks;
+mod terminal_password;
 mod touch;
 mod tv;
 mod unfinished;
@@ -74,7 +75,7 @@ use crate::connection::Status;
 use crate::displays::Displays;
 use crate::guest::{Problem, TransferUpdate};
 use crate::machine::command::MachineOptions;
-use crate::pairing::Folder;
+use crate::pairing::{Folder, Key, StaysLocked, Unlocked};
 use crate::pipeline::DecoderOutput;
 use crate::stages::Envelope;
 use crate::ways::Way;
@@ -107,6 +108,13 @@ struct Options {
     /// Prints the public key of this viewer and ends, for the settings of a computer that is to know it.
     #[arg(long)]
     print_key: bool,
+    /// Sets a password that this viewer asks for each time that it starts, or another one, and ends.
+    /// It encrypts the private key of this viewer, and is not the one that a computer asks for.
+    #[arg(long, conflicts_with = "remove_password")]
+    set_password: bool,
+    /// Removes the password of this viewer and ends.
+    #[arg(long)]
+    remove_password: bool,
     /// The address of OS Services on the computer behind the JetKVM, such as `office`, for a direct
     /// connection that the JetKVM stands in for whenever it fails; its port is 8080 unless the
     /// address names another.
@@ -261,6 +269,8 @@ pub enum UserEvent {
     Search(picker::Finding),
     /// Wakes the window to collect a pairing result or a paste into a field.
     Redraw,
+    /// The password that the user entered opened the key of this viewer, or why not.
+    Unlocked(Result<Unlocked, StaysLocked>),
     /// The user had a computer forgotten, so the list may have changed.
     Forgotten,
     /// The settings and the paired computers, as the [`crate::config::Reader`] has read them with this number.
@@ -298,7 +308,7 @@ fn main() -> eyre::Result<()> {
     // A command of a script has nobody to close a window.
     #[cfg(windows)]
     let shows_errors = options.command.is_none();
-    let result = run(options);
+    let result = run(&options);
     #[cfg(windows)]
     if let Err(report) = &result
         && shows_errors
@@ -308,47 +318,60 @@ fn main() -> eyre::Result<()> {
     end(result.report() != ExitCode::SUCCESS)
 }
 
-fn run(mut options: Options) -> eyre::Result<()> {
+fn run(options: &Options) -> eyre::Result<()> {
     // tungstenite logs the signaling upgrade request at trace level, and with it the login
     // cookie, so its handshake never logs.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info".into())
         .add_directive("tungstenite::handshake::client=off".parse()?);
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    if options.print_key {
-        println!("{}", Folder::of_user()?.key()?.public());
+    let folder = Folder::of_user()?;
+    let prompt = terminal_password::prompt();
+    if options.set_password {
+        println!("{}", terminal_password::set(&folder, prompt)?);
         return Ok(());
     }
-    let config = Config::read(
-        options.config.take(),
-        Folder::of_user()?,
-        options.settings(),
-    )?;
+    if options.remove_password {
+        println!("{}", terminal_password::remove(&folder, prompt)?);
+        return Ok(());
+    }
+    let key = Key::find(folder)?;
+    if options.print_key {
+        let unlocked = terminal_password::open(key, prompt)?;
+        println!("{}", unlocked.pair()?.public());
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("network")
         .enable_all()
         .build()?;
-    let result = match options.command.take() {
-        Some(Command::Machine(options)) => machine::command::run(&options, &config, &runtime),
-        // Looked up only here, so a `JETKVM_ADDRESS` set for the window cannot fail a subcommand.
-        None => {
-            let target = options.target(&config)?;
-            stages::run(event_loop()?, target, &options, config, &runtime)
+    let result = match &options.command {
+        Some(Command::Machine(machine)) => {
+            let config = options.config(terminal_password::open(key, prompt)?)?;
+            machine::command::run(machine, &config, &runtime)
         }
+        None => stages::run(event_loop()?, key, options, &runtime),
     };
     runtime.shutdown_timeout(QUIT_PATIENCE);
     result
 }
 
 impl Options {
-    /// Takes what the window is started for, if the command line names it.
-    fn target(&mut self, config: &Config) -> eyre::Result<Option<Target>> {
-        let Some(address) = self.address.take() else {
+    /// Reads the settings, now that the key of this viewer is open.
+    fn config(&self, unlocked: Unlocked) -> eyre::Result<Config> {
+        Config::read(self.config.clone(), unlocked, self.settings())
+    }
+
+    /// Returns what the window is started for, if the command line names it.
+    ///
+    /// Only the window looks, so a `JETKVM_ADDRESS` set for that cannot fail a subcommand.
+    fn target(&self, config: &Config) -> eyre::Result<Option<Target>> {
+        let Some(address) = &self.address else {
             return Ok(None);
         };
-        let target = config.find(&address)?;
-        Ok(Some(match self.direct.take() {
+        let target = config.find(address)?;
+        Ok(Some(match self.direct.clone() {
             Some(direct) => config.beside(target, direct)?,
             None => target,
         }))
@@ -591,8 +614,8 @@ mod tests {
                 ([command, strongest].concat(), Cipher::Aes256Gcm),
             ] {
                 let options = [&["jetkvm-desktop"], arguments.as_slice()].concat();
-                let mut options = Options::try_parse_from(options)?;
-                let data = Folder::for_test(folder.path());
+                let options = Options::try_parse_from(options)?;
+                let data = Unlocked::for_test(folder.path());
                 let config = Config::read(Some(path.clone()), data, options.settings())?;
                 let target = match &options.command {
                     Some(Command::Machine(machine)) => config.find(machine.address())?,
@@ -628,10 +651,10 @@ mod tests {
             (file, &["--no-audio", "calls"], false, false, true),
         ] {
             std::fs::write(&path, text)?;
-            let mut options = Options::try_parse_from([&["jetkvm-desktop"], args].concat())?;
+            let options = Options::try_parse_from([&["jetkvm-desktop"], args].concat())?;
             let config = Config::read(
                 Some(path.clone()),
-                Folder::for_test(folder.path()),
+                Unlocked::for_test(folder.path()),
                 options.settings(),
             )?;
             let target = options.target(&config)?.ok_or_eyre("no target")?;
@@ -659,7 +682,7 @@ mod tests {
         ] {
             std::fs::write(&path, text)?;
             let options = Options::try_parse_from(["jetkvm-desktop"])?;
-            let data = Folder::for_test(folder.path());
+            let data = Unlocked::for_test(folder.path());
             let mut config = Config::read(Some(path.clone()), data, options.settings())?;
             config.found_locally = found_locally;
             let settings = config.find("192.168.1.50")?.settings;

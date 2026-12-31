@@ -1,6 +1,6 @@
 ---
 title: Who can connect
-description: "Only a viewer that you paired with the computer can connect: how to pair one, how to ask for a password too, how to see and remove viewers, and what a stranger in the network can learn and disturb."
+description: "Only a viewer that you paired with the computer can connect: how to pair one, how to ask for a password too, how to lock the viewer itself with one, how to see and remove viewers, and what a stranger in the network can learn and disturb."
 weight: 1
 ---
 
@@ -81,8 +81,16 @@ The picture appears, and next time one click connects.
 ## Ask for a password too
 
 A paired viewer connects without a password, so whoever sits at your unlocked laptop can use it.
-You can set a password on the other computer, which every viewer then needs besides the pairing.
-There is none until you set it, and both computers need a version newer than 1.1.0.
+Two passwords can prevent that.
+There is neither until you set it, and each works without the other:
+
+| | [The password for viewers](#ask-for-a-password-too) | [The password of the viewer](#a-password-for-the-viewer-itself) |
+|---|---|---|
+| **You set it** | on the other computer, with `ipkvm-os-services --set-password` | on this computer, with `jetkvm-desktop --set-password` |
+| **Who needs it** | every viewer that connects to that computer | whoever starts this viewer, for whichever computer |
+| **It is asked for** | each time that you connect directly | once, when the viewer starts |
+
+This is how to set the first, for which both computers need a version newer than 1.1.0.
 
 1. [Update OS Services]({{< ref "/docs/run/update.md#for-a-direct-connection" >}}) on the other computer, and start it again.
    An older copy that still runs knows nothing of the password, and goes on to let viewers in without it.
@@ -156,6 +164,44 @@ It does not protect:
   [Give it a password of its own]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
 - **The account on the other computer.**
   This password is only for viewers, and does not change the one for signing in there.
+
+## A password for the viewer itself
+
+This locks the viewer on this computer, whichever computer you use it for, a JetKVM included:
+
+```sh
+jetkvm-desktop --set-password
+```
+
+It asks for the password twice and shows nothing of what you type.
+Nobody has to pair again.
+
+{{< window "viewer-password" "The viewer asks for its own password, with the button Unlock" >}}
+
+From then on, the viewer asks each time that it starts, before it looks for computers or connects to one.
+It stays unlocked until you close it.
+[The commands in the terminal]({{< ref "/docs/settings/reference.md#on-the-command-line" >}}), `jetkvm-desktop machine` and `--print-key`, ask there each time, and do not work in a script any more.
+
+- **To change it,** run the same command again.
+- **To need none any more,** run `jetkvm-desktop --remove-password`.
+  Both ask for the present password first.
+- **If you forgot it,** nobody can recover it.
+  Start over: [remove this viewer](#see-and-remove-viewers) from every computer that knows it, delete [the file `key`](#keys-and-files) on this computer, and pair again.
+
+The password encrypts the private key of the viewer, so a copy of the file is of no use without it.
+It does not protect:
+
+- **A viewer that is open.**
+  Whoever sits down at it can use it, so close it or lock your screen when you leave.
+- **A copy of the key from before you set the password.**
+  If you fear that there is one, start over as above.
+- **A JetKVM, from another program.**
+  Its web page still opens, and so does the file with [its password]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}).
+- **The names, addresses and public keys** of your computers, in the settings and in `paired.toml`.
+- **Your account on this computer.**
+  Whoever controls it can wait until you type the password.
+
+A version up to 1.1.0 cannot read the encrypted key: it still connects to a JetKVM, and to no computer directly.
 
 ## See and remove viewers
 
@@ -236,6 +282,7 @@ Neither touches your SSH keys.
 
 - **The private key** proves who the program is, and stays in the file `key`.
   Whoever has a copy of it can act as that computer or viewer, so never copy it to another computer: each makes its own.
+  [A password for the viewer itself](#a-password-for-the-viewer-itself) encrypts that of the viewer.
   That of OS Services also has what checks [the password for viewers](#ask-for-a-password-too), and not the password itself.
 - **The public key** is a text such as `pair_u7Xc…`, and no secret.
   `--print-key` prints it, in both programs.
@@ -249,6 +296,7 @@ Each has a folder of its own, which only you can open:
 | Windows | `%APPDATA%\jetkvm-desktop` | `%LOCALAPPDATA%\ipkvm-os-services` |
 
 - **`key`** is the private key.
+  With a password, that of the viewer is an [age](https://age-encryption.org) file.
 - **`paired.toml`** has whom a code paired.
   Only the program writes it.
 - **`code`,** only for OS Services, is the last code that it showed.
@@ -288,11 +336,12 @@ They are not told which viewers are paired, or whether one is connected.
   That lets nobody in.
 - **Every program that runs as you,** on either computer, can read the keys, and so can whoever uses your account.
 - **Whoever has your unlocked laptop,** or a copy of the viewer's key, gets in as you do.
-  [A password for viewers](#ask-for-a-password-too) prevents that.
+  [A password for viewers](#ask-for-a-password-too) prevents that, and so does [one for the viewer itself](#a-password-for-the-viewer-itself) if it is not open and the copy is no older.
 - **A JetKVM at the other computer** is another way in.
   Whoever connects to that sees and controls the computer at the same time, so [give it a password]({{< ref "/docs/jetkvm/connect.md#the-password" >}}).
 
-[ADR 38](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how the two programs do this, and [ADR 90](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0090-a-password-besides-the-key.md) how they check the password.
+[ADR 38](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0038-each-side-knows-the-other-by-its-key.md) specifies how the two programs do this, and [ADR 90](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0090-a-password-besides-the-key.md) how they check the password for viewers.
+[ADR 91](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0091-a-password-for-the-viewer.md) is about the password of the viewer.
 
 ## In which networks
 

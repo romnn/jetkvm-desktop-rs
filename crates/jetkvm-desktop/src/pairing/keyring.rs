@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 
 use super::{
     Before, Change, ChosenDisplay, Folder, Forgotten, KnownBy, KnownKey, PairFailure, PairOptions,
-    PairedComputer, Partner,
+    PairedComputer, Partner, Unlocked,
 };
 use crate::connection::{brief, error_chain};
 
@@ -32,19 +32,19 @@ pub enum Failure {
 
 /// The keys that this viewer has and knows.
 ///
-/// It reads its folder anew each time, as another viewer may have paired meanwhile.
+/// It reads the paired computers anew each time, as another viewer may have paired meanwhile.
 #[derive(Debug, Clone)]
 pub struct Keyring {
-    folder: Folder,
+    unlocked: Unlocked,
     /// The keys of computers in the settings.
     declared: Arc<[PublicKey]>,
     settings: Arc<Path>,
 }
 
 impl Keyring {
-    pub fn new(folder: Folder, declared: Vec<PublicKey>, settings: &Path) -> Self {
+    pub fn new(unlocked: Unlocked, declared: Vec<PublicKey>, settings: &Path) -> Self {
         Self {
-            folder,
+            unlocked,
             declared: declared.into(),
             settings: settings.into(),
         }
@@ -53,16 +53,16 @@ impl Keyring {
     /// Returns one with its own folder at `path` that knows the computers with these keys.
     #[cfg(test)]
     pub fn for_test(path: &Path, declared: Vec<PublicKey>) -> Self {
-        Self::new(Folder::for_test(path), declared, "config.toml".as_ref())
+        Self::new(Unlocked::for_test(path), declared, "config.toml".as_ref())
     }
 
-    /// Returns the key pair of this viewer, which it makes when there is none yet.
-    ///
-    /// # Errors
-    ///
-    /// Fails when its file does not work.
-    pub fn own(&self) -> eyre::Result<Arc<KeyPair>> {
-        self.folder.key()
+    /// Returns the folder of this viewer with its key.
+    pub fn unlocked(&self) -> &Unlocked {
+        &self.unlocked
+    }
+
+    fn folder(&self) -> &Folder {
+        self.unlocked.folder()
     }
 
     /// Connects as this viewer, with the keys that it takes where these `options` lead, and remembers where a
@@ -108,14 +108,11 @@ impl Keyring {
     ) -> eyre::Result<(Option<Arc<KeyPair>>, Vec<PublicKey>)> {
         match expected {
             Expected::JetKvm => Ok((None, Vec::new())),
-            Expected::Computer(Some(_)) => {
-                let own = self.on_disk(Self::own).await??;
-                Ok((Some(own), Vec::new()))
-            }
+            Expected::Computer(Some(_)) => Ok((Some(self.unlocked.pair()?), Vec::new())),
             Expected::Any | Expected::Computer(None) => {
-                let read = self.on_disk(|keyring| Ok((keyring.own()?, keyring.folder.paired()?)));
-                let (own, paired) = read.await??;
-                let paired = paired.into_iter().map(|computer| computer.key);
+                let own = self.unlocked.pair()?;
+                let paired = self.on_disk(|keyring| keyring.folder().paired());
+                let paired = paired.await??.into_iter().map(|computer| computer.key);
                 let known = self.declared.iter().copied().chain(paired);
                 Ok((Some(own), known.collect()))
             }
@@ -124,10 +121,10 @@ impl Keyring {
 
     /// Remembers that the computer with this key proved it at `address`.
     fn remember(&self, key: PublicKey, address: DeviceAddress) {
-        let change = self.folder.begin_change();
+        let change = self.folder().begin_change();
         self.on_disk(move |keyring| {
             let _change = change;
-            let remembered = keyring.folder.remember(&key, &address);
+            let remembered = keyring.folder().remember(&key, &address);
             if let Err(err) = &remembered {
                 tracing::warn!("the new address of the computer is not saved: {err:#}");
             }
@@ -141,7 +138,7 @@ impl Keyring {
     ///
     /// Fails when the list of the displays cannot be read.
     pub async fn display_of(&self, key: PublicKey) -> eyre::Result<Option<ChosenDisplay>> {
-        self.on_disk(move |keyring| keyring.folder.display_of(&key))
+        self.on_disk(move |keyring| keyring.folder().display_of(&key))
             .await?
     }
 
@@ -151,7 +148,7 @@ impl Keyring {
     ///
     /// Fails when the list of the displays cannot be saved.
     pub async fn save_display(&self, key: PublicKey, display: ChosenDisplay) -> eyre::Result<()> {
-        self.on_disk(move |keyring| keyring.folder.save_display(key, display))
+        self.on_disk(move |keyring| keyring.folder().save_display(key, display))
             .await?
     }
 
@@ -197,12 +194,10 @@ impl Keyring {
             Before::Replaced(key) => (None, Some(key)),
         };
         // A list that is broken could not take the key, so it ends this before the computer knows us.
-        let own = self.on_disk(|keyring| {
-            keyring.folder.paired()?;
-            keyring.own()
-        });
-        let own = own.await.map_err(eyre::Report::from).flatten();
-        let own = own.map_err(|err| failure(&err))?;
+        let list = self.on_disk(|keyring| keyring.folder().paired());
+        let list = list.await.map_err(eyre::Report::from).flatten();
+        list.map_err(|err| failure(&err))?;
+        let own = self.unlocked.pair().map_err(|err| failure(&err))?;
         let options = session::PairOptions {
             addresses: &addresses,
             known,
@@ -229,10 +224,10 @@ impl Keyring {
             addresses: vec![address],
         };
         let saved = self.on_disk({
-            let (computer, change) = (computer.clone(), self.folder.begin_change());
+            let (computer, change) = (computer.clone(), self.folder().begin_change());
             move |keyring| {
                 let _change = change;
-                keyring.folder.save(computer, replaces)
+                keyring.folder().save(computer, replaces)
             }
         });
         let saved = saved.await.map_err(eyre::Report::from).flatten();
@@ -242,12 +237,12 @@ impl Keyring {
 
     /// Announces that a computer is to be forgotten, until this is dropped.
     pub fn begin_change(&self) -> Change {
-        self.folder.begin_change()
+        self.folder().begin_change()
     }
 
     /// Waits until every computer that was paired, moved or forgotten is so on the disk.
     pub async fn settled(&self) {
-        self.folder.settled().await;
+        self.folder().settled().await;
     }
 
     /// Whether the computer with this `key` is still paired, which another viewer can end.
@@ -256,7 +251,7 @@ impl Keyring {
     ///
     /// Fails when the list of the paired computers cannot be read.
     pub fn is_paired(&self, key: &PublicKey) -> eyre::Result<bool> {
-        let paired = self.folder.paired()?;
+        let paired = self.folder().paired()?;
         Ok(paired.iter().any(|computer| computer.key == *key))
     }
 
@@ -266,7 +261,7 @@ impl Keyring {
     ///
     /// Fails when the list of the paired computers cannot be read or saved.
     pub fn forget(&self, key: &PublicKey) -> eyre::Result<Forgotten> {
-        self.folder.forget(key)?;
+        self.folder().forget(key)?;
         Ok(match self.known(*key).by {
             KnownBy::Code => Forgotten::Removed,
             KnownBy::Settings { file } => Forgotten::Settings { file },
@@ -320,18 +315,19 @@ mod tests {
     #[tokio::test]
     async fn what_was_begun_settles_first() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
-        let folder = Folder::for_test(data.path());
         let key = KeyPair::generate().public();
         let computer = PairedComputer {
             name: Name::new("office")?,
             key,
             addresses: vec!["192.0.2.50".parse()?],
         };
+        let unlocked = Unlocked::for_test(data.path());
+        let folder = unlocked.folder().clone();
         folder.save(computer, None)?;
-        let keyring = Keyring::new(folder.clone(), Vec::new(), "config.toml".as_ref());
+        let keyring = Keyring::new(unlocked.clone(), Vec::new(), "config.toml".as_ref());
         let change = keyring.begin_change();
         keyring.remember(key, "192.0.2.51".parse()?);
-        let next = Keyring::new(folder.clone(), Vec::new(), "config.toml".as_ref());
+        let next = Keyring::new(unlocked, Vec::new(), "config.toml".as_ref());
         let mut settled = std::pin::pin!(next.settled());
         expect_that!(futures_util::poll!(settled.as_mut()).is_pending(), eq(true));
 

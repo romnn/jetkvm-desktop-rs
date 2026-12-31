@@ -54,4 +54,5 @@ Each takes an address, or the name of a connection in [the settings file]({{< re
 
 - **Without a terminal,** they need `--yes`, and `wake` then needs `--device` too.
 - **If the JetKVM has a password,** they take it from [a file]({{< ref "/docs/jetkvm/connect.md#without-typing-it" >}}), which a script needs, or ask for it in the terminal.
+- **If this viewer has [a password of its own]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}),** they ask for that first, and work only in a terminal, with `--yes` too.
 - **They take the place of a window** that shows the same JetKVM, even if you then cancel.

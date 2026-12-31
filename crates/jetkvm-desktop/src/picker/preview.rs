@@ -12,9 +12,9 @@ use jetkvm_desktop_offscreen::Gpu;
 use super::list::{Access, Computer, Computers, NOT_REACHABLE, RowId, View};
 use crate::connection::Request;
 use crate::notices::{Message, Notices};
-use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason};
+use crate::pairing::{Before, KnownBy, PairFailure, Partner, Reason, StaysLocked};
 use crate::prompts;
-use crate::question::{Forgetting, Gate, Password, Question};
+use crate::question::{Forgetting, Gate, Password, Question, Unlocking};
 use crate::side::snapshot::Absence;
 use crate::side::theme::Palette;
 use crate::side::{hero, preview, theme};
@@ -204,6 +204,21 @@ fn asked_in_the_viewer() -> [(&'static str, Question, &'static str); 9] {
     ]
 }
 
+/// Why the last password of this viewer did not open its key, with the text typed after that and whether it
+/// was sent.
+fn asked_before_the_start() -> [(&'static str, Option<StaysLocked>, &'static str, bool); 5] {
+    let broken = "the key of this viewer in /home/you/.local/share/jetkvm-desktop/key does not work: it is \
+                  damaged";
+    let broken = StaysLocked::Broken(broken.into());
+    [
+        ("unlock", None, "", false),
+        ("unlock-typing", None, "open sesame", false),
+        ("unlock-checking", None, "open sesame", true),
+        ("unlock-wrong", Some(StaysLocked::WrongPassword), "", false),
+        ("unlock-damaged", Some(broken), "", false),
+    ]
+}
+
 struct Album {
     gpu: Gpu,
     directory: PathBuf,
@@ -250,6 +265,13 @@ fn draw_the_guides() -> eyre::Result<()> {
             ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
             code.show(ui.ctx(), Id::unique("question"), "office", &palette);
         })?;
+        let mut unlock = Unlocking::new();
+        let file = directory.join(format!("viewer-password{suffix}.png"));
+        preview::draw(&gpu, &file, size, theme, &[], |ui, _| {
+            let palette = Palette::of(theme);
+            ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+            unlock.show(ui.ctx(), &palette);
+        })?;
         let take_over = Question::TakeOver {
             by: "laptop".into(),
         };
@@ -267,6 +289,48 @@ fn draw_the_guides() -> eyre::Result<()> {
                 );
             })?;
         }
+    }
+    Ok(())
+}
+
+/// Draws what the window asks before there is a list, and in its place.
+fn draw_questions(album: &Album, theme: Theme, size: [u16; 2], suffix: &str) -> eyre::Result<()> {
+    for (name, refused, typed, is_sent) in asked_before_the_start() {
+        let mut question = Unlocking::new();
+        if let Some(why) = refused {
+            question.refuse(&why);
+        }
+        let mut frame = 0;
+        album.draw(&format!("{name}{suffix}"), theme, size, &[], |ui| {
+            frame += 1;
+            let event = match frame {
+                5 => Some(Event::Text(typed.to_owned())),
+                7 if is_sent => Some(press(Key::Enter)),
+                _ => None,
+            };
+            ui.input_mut(|input| input.events.extend(event));
+            let palette = Palette::of(theme);
+            ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+            question.show(ui.ctx(), &palette);
+        })?;
+    }
+    for (name, mut question, typed) in asked_at_the_start() {
+        let mut frame = 0;
+        album.draw(&format!("{name}{suffix}"), theme, size, &[], |ui| {
+            frame += 1;
+            // The field has the keyboard by then.
+            if frame == 5 {
+                let typed = Event::Text(typed.to_owned());
+                ui.input_mut(|input| input.events.push(typed));
+            }
+            let about = match name {
+                "forget" | "forget-declared" => "laptop",
+                _ => "office",
+            };
+            let palette = Palette::of(theme);
+            ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
+            question.show(ui.ctx(), Id::unique("question"), about, &palette);
+        })?;
     }
     Ok(())
 }
@@ -355,24 +419,7 @@ fn draw_the_picker() -> eyre::Result<()> {
                     view.show(ui, computers);
                 })?;
             }
-            for (name, mut question, typed) in asked_at_the_start() {
-                let mut frame = 0;
-                album.draw(&format!("{name}{suffix}"), theme, size, &[], |ui| {
-                    frame += 1;
-                    // The field has the keyboard by then.
-                    if frame == 5 {
-                        let typed = Event::Text(typed.to_owned());
-                        ui.input_mut(|input| input.events.push(typed));
-                    }
-                    let about = match name {
-                        "forget" | "forget-declared" => "laptop",
-                        _ => "office",
-                    };
-                    let palette = Palette::of(theme);
-                    ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
-                    question.show(ui.ctx(), Id::unique("question"), about, &palette);
-                })?;
-            }
+            draw_questions(&album, theme, size, suffix)?;
         }
     }
     Ok(())
@@ -513,7 +560,13 @@ fn draw_the_picker_in_the_viewer() -> eyre::Result<()> {
                 if frame == 7 && name == "password-checking" {
                     ui.input_mut(|input| input.events.push(press(Key::Enter)));
                 }
-                let gate = if sent { &Gate::Checking } else { &gate };
+                let gate = if sent {
+                    &Gate::Checking {
+                        meanwhile: "Connecting…",
+                    }
+                } else {
+                    &gate
+                };
                 let palette = Palette::of(Theme::Dark);
                 sent |= password
                     .show(ui.ctx(), gate, name == "password-before", &palette)

@@ -5,52 +5,47 @@
 //!
 //! It shows the connections in the settings file and the machines that [`discovery`] finds, and takes
 //! an address too.
+//! When this viewer has a password, [`Unlock`] asks for that before.
 //! See [ADR 28](../../../../adr/0028-machines-are-found-by-asking.md).
 
 mod list;
 mod machines;
 #[cfg(test)]
 pub mod preview;
+mod unlock;
+mod window;
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use egui::{FullOutput, Key};
 use futures_util::future::join_all;
 use jetkvm_desktop_client::address::{AddressError, DeviceAddress};
 use jetkvm_desktop_client::discovery::{self, Machine};
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
-use winit::window::{Window, WindowId};
+use winit::window::WindowId;
 
-use crate::app::after;
-use crate::clipboard::{Asked, Fields, LocalClipboard};
+use crate::clipboard::{Asked, LocalClipboard};
 use crate::computers::Computers;
 use crate::config::{Config, Identity, Listed, Reader, Target};
 use crate::connection::{brief, error_chain};
-use crate::drawing::{Artist, Drawing, FRAME, Frame, Gate};
-use crate::graphics::{Devices, Role};
-use crate::native::{self, Facts};
+use crate::graphics::Devices;
 use crate::pairing::{Before, KnownBy, KnownKey, PairedComputer, Partner};
 use crate::question::{Dialog, Forgetting, Outcome, Question, Work};
 use crate::side::snapshot::sentence;
-use crate::side::theme::{self, Palette};
+use crate::side::theme::Palette;
 use crate::tasks::Tasks;
 use crate::unfinished::Unfinished;
-use crate::{UserEvent, WindowProxy, placement};
+use crate::{UserEvent, WindowProxy};
 pub use list::NOT_REACHABLE;
 use list::{Pick, View};
 use machines::{Machines, Selected};
-
-const SIZE: LogicalSize<f64> = LogicalSize::new(340.0, 480.0);
-const LEAST_SIZE: LogicalSize<f64> = LogicalSize::new(300.0, 340.0);
+pub use unlock::Unlock;
+use window::{AskingWindow, Drawn, Report};
 
 /// How long the search rests before it looks again, at first and at most.
 ///
@@ -125,9 +120,7 @@ pub struct Picker {
     view: View,
     intent: Intent,
     reader: Reader,
-    window: Option<Open>,
-    /// When the window has to be drawn again without anything happening before, if ever.
-    redraw_at: Option<Instant>,
+    window: Option<AskingWindow>,
     proxy: WindowProxy,
     search: Option<AbortHandle>,
     /// Tells the search that the user has come back to the window.
@@ -175,82 +168,6 @@ enum Waiting {
     Paired(PairedComputer, Option<Box<Target>>),
 }
 
-/// The window while it is open.
-struct Open {
-    access: accesskit_winit::Adapter,
-    reader: bool,
-    drawing: Drawing,
-    fields: Fields,
-    painted: Arc<Mutex<Option<Painted>>>,
-    facts: Facts,
-}
-
-/// The list can close before its drawing thread presents the report.
-#[derive(Debug)]
-struct Report {
-    text: String,
-    shown: AtomicBool,
-}
-
-impl Report {
-    fn is_shown(&self) -> bool {
-        self.shown.load(Ordering::Relaxed)
-    }
-
-    fn unseen(&self) -> Option<String> {
-        (!self.is_shown()).then(|| self.text.clone())
-    }
-}
-
-/// The newest shapes and the report they contain, if any.
-#[derive(Default)]
-struct Painted {
-    output: FullOutput,
-    report: Option<Arc<Report>>,
-}
-
-impl Drop for Painted {
-    fn drop(&mut self) {
-        // egui requires that whoever leaves changes undone says so.
-        self.output.textures_delta.clear();
-    }
-}
-
-/// Draws what is [`Painted`].
-struct Painter {
-    context: egui::Context,
-    painted: Arc<Mutex<Option<Painted>>>,
-    drawn: Option<Arc<Report>>,
-}
-
-impl Artist for Painter {
-    fn is_ready(&self) -> bool {
-        self.painted.lock().is_some()
-    }
-
-    fn draw(&mut self) -> Frame {
-        let mut painted = self.painted.lock();
-        let Painted { output, report } = painted.get_or_insert_default();
-        self.drawn = report.take();
-        Frame {
-            context: self.context.clone(),
-            // The shapes stay for a frame that only the system wants, as after a change of the size.
-            output: FullOutput {
-                textures_delta: std::mem::take(&mut output.textures_delta),
-                shapes: output.shapes.clone(),
-                pixels_per_point: output.pixels_per_point,
-                ..FullOutput::default()
-            },
-        }
-    }
-
-    fn presented(&mut self) {
-        if let Some(report) = self.drawn.take() {
-            report.shown.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 impl Picker {
     pub fn new(
         purpose: Purpose,
@@ -269,7 +186,6 @@ impl Picker {
             intent: Intent::List(None),
             reader: Reader::default(),
             window: None,
-            redraw_at: None,
             search: None,
             returned: Arc::default(),
             proxy,
@@ -296,25 +212,27 @@ impl Picker {
                 Purpose::Start { .. } => crate::NAME,
                 Purpose::Add { .. } => "Add Computer",
             };
-            self.window = Some(Open::new(event_loop, &self.devices, title)?);
-            self.redraw();
+            self.window = Some(AskingWindow::open(event_loop, &self.devices, title)?);
         }
         Ok(())
     }
 
+    /// Goes on in this window, in which the user has unlocked the viewer.
+    pub fn take_window(&mut self, window: Option<AskingWindow>) {
+        self.window = window;
+        self.redraw();
+    }
+
     /// Brings the window to the front, whose field takes what the user types.
     pub fn focus(&self) {
-        if let Some(open) = &self.window {
-            open.drawing.window.set_minimized(false);
-            open.drawing.window.focus_window();
+        if let Some(window) = &self.window {
+            window.focus();
         }
     }
 
     /// Whether the window has this `id`.
     pub fn is(&self, id: WindowId) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|open| open.drawing.id() == id)
+        self.window.as_ref().is_some_and(|window| window.is(id))
     }
 
     /// Forgets the window, whose thread has ended.
@@ -343,12 +261,14 @@ impl Picker {
 
     /// Returns when the window has to be drawn again without anything happening before, if ever.
     pub fn redraw_at(&self) -> Option<Instant> {
-        self.redraw_at
+        self.window.as_ref()?.redraw_at()
     }
 
     /// Has the window drawn once all that has happened by now is taken in.
     pub fn redraw(&mut self) {
-        self.redraw_at = Some(Instant::now());
+        if let Some(window) = &mut self.window {
+            window.redraw();
+        }
     }
 
     pub fn on_finding(&mut self, finding: Finding) {
@@ -450,91 +370,39 @@ impl Picker {
     }
 
     pub fn on_access(&mut self, event: accesskit_winit::WindowEvent) {
-        use accesskit_winit::WindowEvent;
-        if let Some(open) = &mut self.window {
-            match event {
-                WindowEvent::InitialTreeRequested => {
-                    open.reader = true;
-                    open.fields.input.egui_ctx().enable_accesskit();
-                }
-                WindowEvent::AccessibilityDeactivated => {
-                    open.reader = false;
-                    open.fields.input.egui_ctx().disable_accesskit();
-                }
-                WindowEvent::ActionRequested(request) => open
-                    .fields
-                    .input
-                    .egui_input_mut()
-                    .events
-                    .push(egui::Event::AccessKitActionRequest(request)),
-            }
-            self.redraw();
+        if let Some(window) = &mut self.window {
+            window.on_access(event);
         }
     }
 
     /// Takes an event of the window; returns whether the user closed it.
     pub fn on_window_event(&mut self, event: &WindowEvent) -> Next {
-        let Some(open) = &mut self.window else {
+        // A search that is under way goes on.
+        if matches!(event, WindowEvent::Focused(true)) {
+            self.returned.notify_waiters();
+        }
+        let Some(window) = &mut self.window else {
             return Next::Ask;
         };
-        open.access.process_event(&open.drawing.window, event);
-        open.facts.take(event);
-        let mut redraws = false;
+        window.on_event(&self.clipboard, event, &self.proxy);
         match event {
-            WindowEvent::CloseRequested => return Next::Close,
-            WindowEvent::RedrawRequested => redraws = open.drawing.on_redraw(),
-            WindowEvent::Resized(_) | WindowEvent::Occluded(_) => {
-                // Only a fresh layout can wake the drawing thread after the window returns.
-                if open.facts.drawable_size().is_none() {
-                    open.drawing.gate.put_size(None);
-                } else {
-                    redraws = true;
-                }
-            }
-            // A search that is under way goes on.
-            WindowEvent::Focused(true) => self.returned.notify_waiters(),
-            _ => {}
+            WindowEvent::CloseRequested => Next::Close,
+            _ => Next::Ask,
         }
-        // egui answers every redraw with a request for the next.
-        if !matches!(event, WindowEvent::RedrawRequested) {
-            let window = &open.drawing.window;
-            redraws |= open
-                .fields
-                .on_event(&self.clipboard, window, event, &self.proxy);
-        }
-        if redraws {
-            self.redraw();
-        }
-        Next::Ask
     }
 
     /// Draws the window if that is due, and returns what the user did there.
     pub fn draw_if_due(&mut self) -> Next {
-        if self
-            .redraw_at
-            .take_if(|due| *due <= Instant::now())
-            .is_none()
-        {
-            return Next::Ask;
-        }
-        let Some(open) = self
-            .window
-            .as_mut()
-            .filter(|open| open.reader || open.facts.drawable_size().is_some())
-        else {
+        let Some(window) = &mut self.window else {
             return Next::Ask;
         };
-        let window = &open.drawing.window;
-        let input = open.fields.take(window);
-        let context = open.fields.input.egui_ctx().clone();
         let mut picked = None;
         let mut outcome = None;
-        let mut computers = self.machines.listed();
-        if let Purpose::Add { .. } = self.purpose {
-            computers = computers.without_known();
-        }
-        // egui may run it more than once for a frame.
-        let mut output = context.run_ui(input, |ui| match &mut self.intent {
+        let report = match self.intent {
+            Intent::List(_) => self.view.report.clone(),
+            Intent::Asking(_) => None,
+        };
+        let drawn = window.draw_if_due(&self.clipboard, report, |ui| match &mut self.intent {
             Intent::Asking(asked) => {
                 let palette = Palette::of(ui.ctx().theme());
                 ui.painter().rect_filled(ui.max_rect(), 0, palette.surface);
@@ -548,40 +416,19 @@ impl Picker {
                     .or(outcome.take());
             }
             Intent::List(_) => {
+                let mut computers = self.machines.listed();
+                if let Purpose::Add { .. } = self.purpose {
+                    computers = computers.without_known();
+                }
                 picked = self.view.show(ui, &computers).or(picked.take());
             }
         });
-        self.clipboard.copy_field(&mut output.platform_output);
-        let mut platform = std::mem::take(&mut output.platform_output);
-        if let Some(tree) = platform.accesskit_update.take() {
-            open.access.update_if_active(|| tree);
-        }
-        open.fields.input.handle_platform_output(window, platform);
-        let viewports = std::mem::take(&mut output.viewport_output);
-        let delays = viewports.values().map(|viewport| viewport.repaint_delay);
-        // The thread draws at the pace of the display, and nothing more often than that is worth it here.
-        let size = open.facts.drawable_size();
-        self.redraw_at = size.and_then(|_| after(delays.min().unwrap_or(Duration::MAX).max(FRAME)));
-        {
-            let mut painted = open.painted.lock();
-            let frame = painted.get_or_insert_default();
-            frame.output.append(output);
-            frame.report = match self.intent {
-                Intent::List(_) => self.view.report.clone(),
-                Intent::Asking(_) => None,
-            };
-        }
-        open.drawing.gate.put_size(size);
-
-        let closes = context.input(|input| {
-            // The menu bar of a Mac has no item for this key.
-            let command_w = input.modifiers.mac_cmd && input.key_pressed(Key::W);
-            // A question takes Escape for itself.
-            let escape =
-                input.key_pressed(Key::Escape) && !matches!(self.intent, Intent::Asking(_));
-            command_w || escape && matches!(self.purpose, Purpose::Add { .. })
-        });
-        if closes {
+        let Some(Drawn { closes, escaped }) = drawn else {
+            return Next::Ask;
+        };
+        // A question takes Escape for itself.
+        let escaped = escaped && !matches!(self.intent, Intent::Asking(_));
+        if closes || escaped && matches!(self.purpose, Purpose::Add { .. }) {
             return Next::Close;
         }
         if let Some(outcome) = outcome {
@@ -673,12 +520,7 @@ impl Picker {
     }
 
     fn set_report(&mut self, text: Option<String>) {
-        self.view.report = text.map(|text| {
-            Arc::new(Report {
-                text,
-                shown: AtomicBool::new(false),
-            })
-        });
+        self.view.report = text.map(|text| Arc::new(Report::new(text)));
     }
 
     /// Goes on with what came of the dialog.
@@ -701,35 +543,6 @@ pub fn gone(name: &str) -> String {
 
 fn connect(target: Target) -> Next {
     Next::Connect(Box::new(Selection::of(target)))
-}
-
-impl Open {
-    fn new(event_loop: &ActiveEventLoop, devices: &Devices, title: &str) -> eyre::Result<Self> {
-        let attributes = Window::default_attributes()
-            .with_title(title)
-            .with_min_inner_size(LEAST_SIZE);
-        let attributes = placement::center(event_loop, attributes, SIZE);
-        let (window, access) = devices.egui_window(event_loop, attributes)?;
-        let context = egui::Context::default();
-        theme::dress(&context);
-        let facts = Facts::new(window.inner_size());
-        let input = native::egui_input(context.clone(), &window, facts, window.theme());
-        let painted = Arc::default();
-        let artist = Painter {
-            context,
-            painted: Arc::clone(&painted),
-            drawn: None,
-        };
-        let gate = Arc::new(Gate::new(facts.drawable_size()));
-        Ok(Self {
-            access,
-            reader: false,
-            drawing: devices.draw(Role::List, window, gate, artist)?,
-            fields: Fields::new(input),
-            painted,
-            facts,
-        })
-    }
 }
 
 /// Looks for machines again and again, also at the addresses of the `known` ones, and tells the window what it
@@ -788,26 +601,5 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[gtest]
-    fn only_a_presented_list_consumes_the_report() {
-        let report = Arc::new(Report {
-            text: "One file failed.".into(),
-            shown: AtomicBool::new(false),
-        });
-        let mut painter = Painter {
-            context: egui::Context::default(),
-            painted: Arc::new(Mutex::new(Some(Painted::default()))),
-            drawn: None,
-        };
-        // A question can be on the way to the screen as the list replaces it.
-        painter.draw();
-        painter.painted.lock().get_or_insert_default().report = Some(Arc::clone(&report));
-        painter.presented();
-        painter.draw();
-        expect_that!(report.unseen(), some(eq("One file failed.")));
-        painter.presented();
-        expect_that!(report.unseen(), none());
     }
 }

@@ -15,11 +15,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::key::{EncryptedKey, KeyFile, does_not_work};
 
 const KEY: &str = "key";
 const PAIRED: &str = "paired.toml";
 const DISPLAYS: &str = "displays.toml";
-/// Held while one of the two lists changes, as the file itself is replaced.
+/// Held while one of the files above changes, as the file itself is replaced.
 const LOCK: &str = "paired.lock";
 
 /// The most addresses that are kept of a computer, which is in one or two networks at a time.
@@ -36,7 +39,7 @@ const DISPLAYS_HEADING: &str = indoc! {"
 
 "};
 
-/// How long a change waits for another program that changes the list.
+/// How long a change waits for another program that changes something here.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A folder for the user alone.
@@ -190,25 +193,79 @@ impl Folder {
         Ok(&self.path)
     }
 
-    /// Returns the key pair of this viewer, which it makes when there is none yet.
+    /// Returns the path of the file with the key of this viewer, whether or not that is there.
+    pub fn key_path(&self) -> PathBuf {
+        self.path(KEY)
+    }
+
+    /// Reads the file with the key of this viewer, if there is one.
     ///
     /// # Errors
     ///
-    /// Fails when the file is broken or others can read it, neither of which this changes, or it
-    /// cannot be made.
-    pub fn key(&self) -> eyre::Result<Arc<KeyPair>> {
-        let path = self.path(KEY);
-        self.read_or_make_key()
-            .map(Arc::new)
-            .wrap_err_with(|| format!("the key of this viewer in {} does not work", path.display()))
+    /// Fails when it is damaged, others can get at it, or it cannot be read.
+    pub fn key_file(&self) -> eyre::Result<Option<KeyFile>> {
+        let path = self.key_path();
+        let read = || match File::open(&path) {
+            Ok(file) => KeyFile::parse(&read_private(file)?, &path).map(Some),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        };
+        read().wrap_err_with(|| does_not_work(&path))
+    }
+
+    /// Makes a key pair for this viewer without a password, unless another program has just made one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when it cannot be saved.
+    pub(super) fn make_key(&self) -> eyre::Result<KeyFile> {
+        let make = || -> eyre::Result<KeyFile> {
+            let _lock = self.lock()?;
+            if let Some(file) = self.key_file()? {
+                return Ok(file);
+            }
+            let pair = KeyPair::generate();
+            self.replace(KEY, &line_of(&pair))?;
+            Ok(KeyFile::Plain(Arc::new(pair)))
+        };
+        make().wrap_err_with(|| does_not_work(&self.key_path()))
+    }
+
+    /// Writes this key pair in the place of the file that was `before`, encrypted if there is a `password`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is another file by now, which this does not change, or it cannot be written.
+    pub fn save_key(
+        &self,
+        before: Option<&KeyFile>,
+        pair: &KeyPair,
+        password: Option<&str>,
+    ) -> eyre::Result<()> {
+        // Its second of work would keep other programs from the lock.
+        let text = match password {
+            Some(password) => Zeroizing::new(EncryptedKey::text_of(pair, password)?),
+            None => line_of(pair),
+        };
+        let save = || -> eyre::Result<()> {
+            let _lock = self.lock()?;
+            let is_same = match (before, &self.key_file()?) {
+                (Some(before), Some(now)) => before.is_same(now),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            eyre::ensure!(is_same, "another program has changed it meanwhile");
+            self.replace(KEY, &text)
+        };
+        let path = self.key_path();
+        save()
+            .wrap_err_with(|| format!("saving the key of this viewer in {} failed", path.display()))
     }
 
     /// Makes `pair` the key pair of this viewer.
     #[cfg(test)]
     pub fn set_key(&self, pair: &KeyPair) -> eyre::Result<()> {
-        // The file that this makes has the right permissions.
-        self.key()?;
-        Ok(std::fs::write(self.path(KEY), pair.to_text().as_bytes())?)
+        self.save_key(self.key_file()?.as_ref(), pair, None)
     }
 
     /// Puts something that is no list in the place of the paired computers.
@@ -325,9 +382,7 @@ impl Folder {
     fn change<L: List, T>(&self, change: impl FnOnce(&mut L) -> T) -> eyre::Result<T> {
         let path = self.path(L::FILE);
         let write = || -> eyre::Result<T> {
-            let folder = self.open()?;
-            let lock = private::create_file(&self.path(LOCK))?;
-            wait_for(&lock)?;
+            let _lock = self.lock()?;
             let mut list = self.read::<L>()?;
             let before = list.clone();
             let output = change(&mut list);
@@ -335,41 +390,39 @@ impl Folder {
                 return Ok(output);
             }
             let text = toml_edit::ser::to_string_pretty(&list)?;
-            let mut file = NamedTempFile::new_in(folder)?;
-            file.write_all(L::HEADING.as_bytes())?;
-            file.write_all(text.as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&path)?;
+            self.replace(L::FILE, &[L::HEADING, &text].concat())?;
             Ok(output)
         };
         write().wrap_err_with(|| format!("saving {} in {} failed", L::NAME, path.display()))
     }
 
-    fn read_or_make_key(&self) -> eyre::Result<KeyPair> {
-        let path = self.path(KEY);
-        let read = |file| Ok(read_private(file)?.parse()?);
-        match File::open(&path) {
-            Ok(file) => return read(file),
-            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
-            Err(_) => {}
-        }
-        let pair = KeyPair::generate();
-        // Only its user can read a temporary file.
-        let mut file = NamedTempFile::new_in(self.open()?)?;
-        file.write_all(pair.to_text().as_bytes())?;
-        file.write_all(b"\n")?;
+    /// Keeps other programs from changing anything here until the file is dropped.
+    fn lock(&self) -> eyre::Result<File> {
+        self.open()?;
+        let lock = private::create_file(&self.path(LOCK))?;
+        wait_for(&lock)?;
+        Ok(lock)
+    }
+
+    /// Puts a file with this `text` in the place of the one called `name`, as a whole.
+    ///
+    /// Only its user can read a temporary file.
+    fn replace(&self, name: &str, text: &str) -> eyre::Result<()> {
+        let mut file = NamedTempFile::new_in(&self.path)?;
+        file.write_all(text.as_bytes())?;
         file.as_file().sync_all()?;
-        match file.persist_noclobber(&path) {
-            Ok(_) => Ok(pair),
-            // Another viewer that started at the same time has made one.
-            Err(err) if err.error.kind() == ErrorKind::AlreadyExists => read(File::open(&path)?),
-            Err(err) => Err(err.error.into()),
-        }
+        file.persist(self.path(name))?;
+        Ok(())
     }
 
     fn path(&self, file: &str) -> PathBuf {
         self.path.join(file)
     }
+}
+
+/// Returns the text of a file that has this key pair without a password.
+fn line_of(pair: &KeyPair) -> Zeroizing<String> {
+    Zeroizing::new([&*pair.to_text(), "\n"].concat())
 }
 
 /// Gives `address` to the computer with this key, and takes it from any other.
@@ -388,9 +441,9 @@ fn proved(computers: &mut [PairedComputer], key: &PublicKey, address: &DeviceAdd
 }
 
 /// Reads a file of this program, which nobody else can have changed.
-fn read_private(file: File) -> eyre::Result<zeroize::Zeroizing<String>> {
+fn read_private(file: File) -> eyre::Result<Zeroizing<String>> {
     private::check(&file)?;
-    Ok(zeroize::Zeroizing::new(std::io::read_to_string(file)?))
+    Ok(Zeroizing::new(std::io::read_to_string(file)?))
 }
 
 cfg_select! {
@@ -482,60 +535,6 @@ mod tests {
             key: KeyPair::generate().public(),
             addresses: vec![address.parse()?],
         })
-    }
-
-    /// The viewer keeps the key pair that it made, and one that is broken stays as it is.
-    #[gtest]
-    fn a_viewer_has_one_key() -> eyre::Result<()> {
-        let data = tempfile::tempdir()?;
-        let folder = Folder::for_test(&data.path().join("viewer"));
-        let key = folder.key()?.public();
-        expect_that!(folder.key()?.public(), eq(key));
-
-        let path = folder.path(KEY);
-        let broken = "private_pair_AAAA\n";
-        std::fs::write(&path, broken)?;
-        expect_that!(folder.key(), err(anything()));
-        expect_that!(std::fs::read_to_string(&path)?, eq(broken));
-        Ok(())
-    }
-
-    /// Viewers that start at once end up with the same key.
-    #[gtest]
-    fn viewers_that_start_together_agree_on_the_key() -> eyre::Result<()> {
-        let data = tempfile::tempdir()?;
-        let folder = Folder::for_test(&data.path().join("viewer"));
-        let keys: Vec<_> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| folder.key())).collect();
-            let keys = threads.into_iter().filter_map(|thread| thread.join().ok());
-            keys.collect()
-        });
-        let key = folder.key()?.public();
-        expect_that!(keys, len(eq(8)));
-        for made in keys {
-            expect_that!(made?.public(), eq(key));
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[gtest]
-    fn a_key_that_others_can_read_is_refused() -> eyre::Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let data = tempfile::tempdir()?;
-        let folder = Folder::for_test(&data.path().join("viewer"));
-        folder.key()?;
-        let mode = |path: &Path| -> eyre::Result<u32> {
-            Ok(path.metadata()?.permissions().mode() & 0o777)
-        };
-        expect_that!(mode(&folder.path(KEY))?, eq(0o600));
-        expect_that!(mode(&folder.path(""))?, eq(0o700));
-
-        std::fs::set_permissions(folder.path(KEY), std::fs::Permissions::from_mode(0o640))?;
-        let refused = folder.key().map_err(|err| format!("{err:#}"));
-        expect_that!(refused, err(contains_substring("chmod 600")));
-        Ok(())
     }
 
     /// What a code paired is there the next time, until the user forgets it or pairs anew.

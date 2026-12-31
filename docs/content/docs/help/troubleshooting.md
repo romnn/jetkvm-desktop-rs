@@ -136,6 +136,28 @@ It has to be that of the computer itself, such as `office`.
 In the settings file, `address` is only for a JetKVM.
 Write the address of the computer as `direct` instead.
 
+### "Enter the viewer's password"
+
+Somebody set [a password for the viewer]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}) on this computer.
+It is not the one that another computer asks for.
+
+- **"Wrong password":** type it once more.
+  A damaged key file can look the same.
+  Nobody can recover a password that you forgot, but you can [start over]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
+- **"The viewer on this computer has a password, which this command asks for on a terminal":** a script cannot run this command while there is one.
+
+### "The key of this viewer in … does not work"
+
+The viewer does not start with such a file, and never replaces it.
+
+- **"Other users can get at it":** as the message says, `chmod 600` ends that.
+  Whoever read the key meanwhile can act as this viewer, so consider a new one.
+- **"It is damaged" or "not a private key":** put the file back from a backup.
+  Without one, delete it, and the viewer makes a new key at its next start.
+  Then [remove the old one]({{< ref "/docs/direct/who-can-connect.md#see-and-remove-viewers" >}}) from the other computers, and pair again.
+- **Another reason,** such as that there was no key yet and the disk is full, comes from the system.
+  The viewer then starts all the same, and connects only to a JetKVM.
+
 ### "Enter the password of office"
 
 The owner of `office` set [a password for viewers]({{< ref "/docs/direct/who-can-connect.md#ask-for-a-password-too" >}}).
