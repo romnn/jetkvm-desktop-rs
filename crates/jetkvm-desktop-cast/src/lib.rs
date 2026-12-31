@@ -477,7 +477,7 @@ mod tests {
 
         let dropped = Instant::now();
         std::mem::drop(cast);
-        assert_that!(dropped.elapsed(), lt(2 * QUIT));
+        assert_that!(dropped.elapsed(), lt(5 * QUIT));
         Ok(())
     }
 

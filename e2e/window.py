@@ -33,7 +33,8 @@ DISPLAY = ":9"
 WIDTH, HEIGHT = 1280, 720
 PICTURE = "/opt/e2e/evidence/viewer.png"
 
-PASSWORD = "open sesame"
+# Of the computer, and of the viewer itself.
+PASSWORD, OWN_PASSWORD = "open sesame", "correct horse"
 
 # Whether the monitor of the computer sleeps, by the kernel.
 POWER = next(Path("/sys/class/drm").glob("card*-Virtual-1/dpms"))
@@ -164,6 +165,10 @@ class Laptop(Viewer):
         self.xdotool("mousemove", "0", "0")
         log_level = "RUST_LOG=info,jetkvm_desktop=debug"
         self.program = self.start("env", log_level, "/opt/e2e/jetkvm-desktop", "--no-audio", COMPUTER)
+        # The window that asks first is not the one with the picture.
+        self.focus(self.window("JetKVM.*"))
+        self.enter_password("Enter the viewer", "wrong")
+        self.enter_password("did not open the key", OWN_PASSWORD)
         self.viewer = self.window(os.uname().nodename)
         fill = ("windowmove", self.viewer, "0", "0", "windowsize", "--sync", self.viewer)
         self.xdotool(*fill, str(WIDTH), str(HEIGHT))
@@ -201,6 +206,11 @@ class Laptop(Viewer):
                     return False
         return True
 
+    def enter_password(self, question, password):
+        wait_until_it_says(self, question)
+        self.xdotool("type", password)
+        self.press("Return")
+
     def says(self, text):
         """Whether this is to be read on the screen."""
         self.save_screen()
@@ -233,6 +243,7 @@ def check():
     laptop, computer = Laptop(), Computer()
     computer.let_in(laptop)
     computer.set_password(PASSWORD)
+    laptop.set_own_password(OWN_PASSWORD)
     sleeps = "SLEEPS" in os.environ
     if sleeps:
         run("runuser", "--login", "test", "--command", ". /opt/e2e/desktop.sh && fall_asleep")
@@ -240,7 +251,9 @@ def check():
     computer = Desktop("the computer", "127.0.0.1")
     try:
         laptop.open_viewer()
-        enter_password(laptop)
+        laptop.focus(laptop.viewer)
+        laptop.enter_password("Enter the password of", "wrong")
+        laptop.enter_password("Wrong password", PASSWORD)
         begin(laptop, computer, sleeps)
         copy_and_paste(laptop, computer)
         switch_user(laptop, computer)
@@ -261,15 +274,6 @@ def check():
         raise
     finally:
         laptop.save_screen()
-
-
-def enter_password(laptop):
-    """Types the password that the computer asks for besides the key, once wrong."""
-    laptop.focus(laptop.viewer)
-    for typed, question in (("wrong", "Enter the password of"), (PASSWORD, "Wrong password")):
-        wait_until_it_says(laptop, question)
-        laptop.xdotool("type", typed)
-        laptop.press("Return")
 
 
 def begin(laptop, computer, sleeps):
