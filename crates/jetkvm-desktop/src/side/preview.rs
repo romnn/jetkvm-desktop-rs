@@ -125,6 +125,7 @@ fn history(state: State, start: Instant) -> History {
                 network: round_trip / 2.0 + 2.5 + busy + slow_network * 80.0 + late * 1220.0,
                 decode: 9.0 + 0.6 * working + slow_client * 105.0,
             }),
+            repeats: false,
             bitrate: Some((18.0 + 26.0 * busy) * (1.0 - 0.5 * slow_network)),
             round_trip: Some(round_trip),
             jitter: Some(0.6 + 0.5 * busy + slow_network * 8.0),

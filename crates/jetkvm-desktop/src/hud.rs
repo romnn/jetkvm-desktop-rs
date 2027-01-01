@@ -190,10 +190,7 @@ fn render(
         timing.map(|timing| milliseconds(timing.handed_out)),
         "ms hand-out",
     );
-    let submitted = cell(
-        timing.map(|timing| milliseconds(timing.submitted)),
-        "ms submit",
-    );
+    let drawn = cell(timing.map(|timing| milliseconds(timing.drawn)), "ms drawn");
     let round_trip = cell(statistics.ice_round_trip.map(milliseconds), "ms ICE RTT");
     let jitter = cell(
         receiver_report.map(|report| milliseconds(report.jitter)),
@@ -212,7 +209,7 @@ fn render(
         format!("decoded    {decoded}{dropped}"),
         format!("shown      {shown}{replaced}"),
         format!("encode     {encode}"),
-        format!("1st pkt→   {handed_out}{submitted}"),
+        format!("1st pkt→   {handed_out}{drawn}"),
         format!("network    {round_trip}{jitter}"),
         format!("RR loss    {loss}"),
         format!("sent       {nacks_sent}{plis_sent}"),

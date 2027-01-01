@@ -9,27 +9,46 @@ latency left out what happens on the target.
 
 The latency is the first number of the side window, and the one that every change is weighed against
 ([ADR 9](0009-latency-first-reliable-on-every-machine.md)).
-It had the network and this computer in it, and not the capture and the encoder of the target, which can
-take longer than both.
+What the user feels is how long a change on the other screen takes until it is here.
 
-The two computers share no clock, so the viewer cannot measure that part.
-OS Services can: it knows when the screen showed a picture and when it hands that to the network.
+The two computers share no clock.
+OS Services knows when its screen changed and when it hands a picture to the network, and the viewer when that
+arrives and when the GPU has drawn it.
+A screen that stands still is encoded again and again, as browsers and decoders need it, and such a picture
+takes next to nothing.
 
 ## Decision
 
-- **OS Services sends the time itself, not a moment.**
-- **Each picture carries its own time, in the video.**
-  OS Services already puts an SEI message into the access units, with the positions of the mouse that reach
+- **The latency is that of a change, and each change counts once:** when the viewer has drawn the first picture
+  that shows it.
+  OS Services gives each picture the moment when the screen showed its change, and a repeated one the moment
+  of the picture before, so the viewer tells them apart.
+  A change whose first picture was lost counts when a later one shows it.
+  The first picture of a session counts for nothing, as its change can be much older than that.
+- **Every moment belongs to one of three parts.**
+  *Encode* goes from the change to the start of sending, *network* from there to the whole picture being here,
+  and *decode* from there to the GPU having finished the frame.
+  What waits to be sent counts as network, since a slow connection causes it.
+- **Each picture carries its own times, in the video.**
+  OS Services puts an SEI message into the access units, with the positions of the mouse that reach
   the display.
-  The time is one more field of it, so it takes the same way directly and through a JetKVM, which passes the
-  video on as it is.
+  The time to encode and the moment of the change are further fields of it, so they take the same way directly
+  and through a JetKVM, which passes the video on as it is.
   `PROTOCOL.md` of OS Services has the message.
   A notification on the channel for calls would reach only viewers that are connected directly.
-- **The time begins when the screen showed the picture,** and ends when the picture goes to the network, or
-  to the JetKVM.
-  ScreenCaptureKit and DXGI say when that was, and every other capture reads the screen as it is at that
-  moment.
-  So it has the waiting, copying, converting and encoding in it, on every system.
+- **Each packet of a direct connection carries the clock of OS Services as it leaves,** in a header extension
+  that the viewer offers.
+  It is the clock of the moment in the message, so the two give the time until the picture left, with all
+  waiting.
+- **The time on the way is an estimate:** half of the shortest round trip of the last 30 seconds, and how much
+  longer the picture took than the fastest one in them.
+  So a queue on the way shows in the very picture that waited in it, and the unknown distance of the clocks falls
+  out.
+  Their drift, up to 0.1 ms a second, adds at most 3 ms.
+- **The GPU says when it has finished a frame,** to a callback, which runs when the app asks the device about it.
+  The app does that each millisecond while a frame is unfinished, without a draw and without waiting.
+- **While the screen stands still, the last latency stands.**
+  It counts no second time in an average, and one slow change gives no warning.
 - **It is a part of the latency like the other two,** before them in the bar and the graph.
   Only a sum with all three is called the end-to-end latency.
 - **A latency is one value: its three parts, as averages over the same pictures.**
@@ -53,15 +72,27 @@ OS Services can: it knows when the screen showed a picture and when it hands tha
   tell apart, so it does not ask for an update.
   An unknown time never counts as zero without a word.
 - **The major version stays** ([ADR 33](0033-one-major-version-speaks-one-direct-protocol.md)).
-  A viewer of version 1.0.0 reads the positions as before and nothing behind them, and decoders skip the
-  message.
-  The size of the message says whether the time is there, which it is not from OS Services 1.0.0.
+  An older viewer reads the fields that it knows and offers no extension, and decoders skip the message.
+  The size of the message says which fields are there.
+  Without the moment of the change, as with OS Services up to 1.1.0, every picture counts, and without the clock
+  the way is half of the newest round trip and the time from the first packet to the last.
+
+### Not done
+
+- **A clock that both share,** or a model of their drift, which is small beside what it would take.
+- **Waiting for the GPU on a thread:** `wgpu` holds a lock meanwhile that presenting needs, so the next picture
+  would be late.
+- **Timestamps of the GPU,** which leave out how long the frame waited for other programs.
 
 ## Consequences
 
-- Each picture is 34 bytes longer in H.264 and 35 in H.265, which is 17 kbit/s at 60 pictures a second.
-- The end-to-end latency leaves out what no program can see: the way of the input to the target, the time
-  until the target's screen shows a change, and that of the monitor here.
+- Each picture is 44 or 45 bytes longer, and each packet of a direct connection 8, which is less than 1 % of the
+  video.
+- The latency leaves out what no program can see: the way of the input to the target, and the compositor and the
+  monitor here.
+  OS Services reads the screen at its own pace from NVIDIA cards under Wayland, where up to a refresh is missing.
+- A packet that is sent again carries the clock of that moment, so the time until then counts as waiting to be sent.
+  Both are network.
 - Through a JetKVM, it also leaves out how long that takes to pass a picture on, which nothing says.
   The side window has "+ JetKVM" beside the number then.
 - A JetKVM that captures from HDMI encodes by itself, and does not say how long that takes.

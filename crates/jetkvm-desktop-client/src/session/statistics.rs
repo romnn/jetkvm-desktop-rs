@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use str0m::stats::{MediaIngressStats, PeerStats};
 use tokio::sync::watch;
 
+use super::way::Way;
+
 /// The clock rate of RTP video timestamps, in which receivers measure jitter.
 const VIDEO_CLOCK_HZ: f64 = 90_000.0;
 
@@ -69,6 +71,7 @@ pub(super) struct Collector {
     pub(super) received: u64,
     pub(super) dropped: u64,
     statistics: Statistics,
+    way: Way,
     /// The device's address that a packet last found no route to.
     unreachable: Option<SocketAddr>,
     /// Whether a report arrived since the last snapshot was published.
@@ -87,6 +90,7 @@ impl Collector {
                 network_hint: None,
                 video: None,
             },
+            way: Way::new(),
             unreachable: None,
             reported: false,
             published,
@@ -113,14 +117,33 @@ impl Collector {
     /// which a receive-only session never has, so the ICE checks' round trip is used.
     pub(super) fn on_peer(&mut self, peer: &PeerStats) {
         let pair = peer.selected_candidate_pair.as_ref();
-        self.statistics.remote = pair.map(|pair| pair.remote.addr.ip());
+        let remote = pair.map(|pair| pair.remote.addr.ip());
+        if remote != self.statistics.remote {
+            self.way = Way::new();
+        }
+        self.statistics.remote = remote;
         self.statistics.ice_round_trip = pair.and_then(|pair| pair.current_round_trip_time);
+        if let Some(round_trip) = self.statistics.ice_round_trip {
+            self.way.measured(peer.timestamp, round_trip);
+        }
         let hint = pair.and_then(|pair| self.hint(pair.remote.addr));
         if let (Some(hint), None) = (hint, self.statistics.network_hint) {
             tracing::warn!("{hint}");
         }
         self.statistics.network_hint = hint;
         self.reported = true;
+    }
+
+    /// Counts a picture that arrived, and returns how long it took through the network, as
+    /// [`Way::of_picture`] does.
+    pub(super) fn on_picture(
+        &mut self,
+        first_read: Instant,
+        arrived: Instant,
+        left_at: Option<u64>,
+    ) -> Option<Duration> {
+        self.received += 1;
+        self.way.of_picture(first_read, arrived, left_at)
     }
 
     /// Takes str0m's report on the video's incoming stream, with the session's counts as of

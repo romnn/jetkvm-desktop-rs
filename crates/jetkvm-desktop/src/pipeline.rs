@@ -126,6 +126,10 @@ pub struct Unit {
     pub received: Instant,
     /// When the session queued it for the decoder, complete.
     pub handed_over: Instant,
+    /// See [`EncodedFrame::network`](jetkvm_desktop_client::session::EncodedFrame::network).
+    pub network: Option<Duration>,
+    /// See [`EncodedFrame::left_at`](jetkvm_desktop_client::session::EncodedFrame::left_at).
+    pub left_at: Option<u64>,
     codec: VideoCodec,
     /// What OS Services says about its picture.
     pub message: Message,
@@ -134,6 +138,15 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// Returns how long it waited to be sent and took through the network, once the session can tell.
+    pub fn network(&self) -> Option<Duration> {
+        let until_sent = self.left_at.and_then(|left_at| self.message.until(left_at));
+        let waited = until_sent
+            .zip(self.message.encode)
+            .map(|(until_sent, encode)| until_sent.saturating_sub(encode));
+        Some(self.network? + waited.unwrap_or_default())
+    }
+
     /// Ends the unit's line of the latency log, while the log is on.
     pub fn log(&self, fate: Fate) {
         if let Some(times) = &self.times {
@@ -578,6 +591,8 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
             let unit = Unit {
                 received: encoded.received,
                 handed_over: encoded.handed_over,
+                network: encoded.network,
+                left_at: encoded.left_at,
                 codec: encoded.codec,
                 message: Message::of(encoded.codec, &encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
@@ -831,6 +846,8 @@ mod tests {
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
+            network: None,
+            left_at: None,
             codec: VideoCodec::H265,
             message: Message::of(VideoCodec::H265, &[]),
             times: None,

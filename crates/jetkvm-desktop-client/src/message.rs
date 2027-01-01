@@ -15,6 +15,12 @@ const MESSAGE: [u8; 16] = [
     0x6b, 0x1e, 0x0f, 0x5d, 0x52, 0xa7, 0x4c, 0x39, 0x9d, 0x84, 0x2f, 0xc6, 0x71, 0xe8, 0x3a, 0x95,
 ];
 
+/// The number in place of a display choice when nothing was chosen.
+const NO_CHOICE: u32 = (1 << 30) - 1;
+
+/// The bits that [`Message::changed`] can have.
+const CHANGED: u64 = (1 << 45) - 1;
+
 /// What is known about a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Message {
@@ -28,6 +34,11 @@ pub struct Message {
     pub encode: Option<Duration>,
     /// The display request that led to this picture, on a direct connection.
     pub choice: Option<u32>,
+    /// When the target's screen showed the change that the picture shows, in microseconds on a clock of
+    /// the target, which newer versions of OS Services say.
+    ///
+    /// A picture that shows a still screen once more has the moment of the one before.
+    pub changed: Option<u64>,
 }
 
 impl Message {
@@ -39,9 +50,16 @@ impl Message {
         // The time and choice have their high bits set to keep start codes out of the video.
         let word = |bytes| u16::from_be_bytes(bytes) & 0x7fff;
         let (time, rest) = rest.and_then(<[u8]>::split_first_chunk).unzip();
-        let choice = rest
+        let (choice, rest) = rest.and_then(<[u8]>::split_first_chunk).unzip();
+        let choice =
+            choice.map(|&[a, b, c, d]| (u32::from(word([a, b])) << 15) | u32::from(word([c, d])));
+        let changed = rest
             .and_then(<[u8]>::first_chunk)
-            .map(|&[a, b, c, d]| (u32::from(word([a, b])) << 15) | u32::from(word([c, d])));
+            .map(|&[a, b, c, d, e, f]| {
+                [[a, b], [c, d], [e, f]]
+                    .into_iter()
+                    .fold(0, |bits, field| (bits << 15) | u64::from(word(field)))
+            });
         Self {
             reach: positions.copied().map_or(Reach::ALL, Reach::named),
             // Older senders always set the high bit of first_x.
@@ -51,8 +69,17 @@ impl Message {
                 .map(word)
                 .filter(|&tenths| choice.is_none() || tenths != 0x7fff)
                 .map(|tenths| Duration::from_micros(100) * u32::from(tenths)),
-            choice,
+            choice: choice.filter(|&choice| choice != NO_CHOICE),
+            changed,
         }
+    }
+
+    /// Returns how long the target needed for the picture until its last packet left at `left_at`, in
+    /// microseconds on the clock of [`Self::changed`].
+    #[must_use]
+    pub fn until(&self, left_at: u64) -> Option<Duration> {
+        let took = left_at.wrapping_sub(self.changed?) & CHANGED;
+        Some(Duration::from_micros(took))
     }
 }
 
@@ -122,10 +149,12 @@ mod tests {
                 local_pointer,
                 encode,
                 choice,
+                changed,
             } = Message::of(VideoCodec::H265, &unit(&fields)?);
             expect_that!(reach, eq(left));
             expect_that!(local_pointer, eq(false));
             expect_that!(choice, none());
+            expect_that!(changed, none());
             expect_that!(encode, eq(expected.map(Duration::from_micros)));
         }
         Ok(())
@@ -167,6 +196,27 @@ mod tests {
         Ok(())
     }
 
+    /// The moment of the change comes behind the choice, also where nothing was chosen, and the time since
+    /// then is right when the clock has more bits than the message.
+    #[gtest]
+    fn pictures_say_when_the_screen_changed() -> googletest::Result<()> {
+        let moment = [0x80, 1, 0x80, 2, 0x80, 3];
+        for (choice, expected) in [([0x80, 2, 0x80, 3], Some(65539)), ([0xff; 4], None)] {
+            let fields = [&LEFT[..], &[0x80, 74], &choice, &moment].concat();
+            let message = Message::of(VideoCodec::H265, &unit(&fields)?);
+            expect_that!(message.choice, eq(expected));
+            expect_that!(message.encode, some(eq(Duration::from_micros(7400))));
+            let changed = (1 << 30) | (2 << 15) | 3;
+            expect_that!(message.changed, some(eq(changed)));
+            let left_at = (1 << 46) + changed + 9_000;
+            expect_that!(
+                message.until(left_at),
+                some(eq(Duration::from_micros(9_000)))
+            );
+        }
+        Ok(())
+    }
+
     /// Without a message, and with one that makes no sense, the picture is the whole desktop.
     #[gtest]
     fn a_picture_without_a_message_is_the_whole_desktop() -> googletest::Result<()> {
@@ -175,6 +225,7 @@ mod tests {
             local_pointer: false,
             encode: None,
             choice: None,
+            changed: None,
         };
         let slice = [0, 0, 0, 1, 0x26, 0x01, 0xaf];
         let whole = unit(&[&LEFT[..], &[0x80, 74]].concat())?;
