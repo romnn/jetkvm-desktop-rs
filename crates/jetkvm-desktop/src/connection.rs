@@ -1244,7 +1244,7 @@ async fn ask_for_numbers(session: &Session) {
     }
 }
 
-/// Asks for the pointer in the picture while a TV plays the same video.
+/// Asks for the pointer in the picture while a TV plays the same video, or it is recorded.
 /// Each picture says whether the capture did so.
 async fn draw_pointer(shared: &Shared, session: &Session) {
     if session.kind() != Kind::Computer {
@@ -1255,22 +1255,29 @@ async fn draw_pointer(shared: &Shared, session: &Session) {
         return;
     }
     let mut watched = shared.outlet.watched.subscribe();
+    let mut recorded = shared.outlet.recorded.subscribe();
     loop {
-        let is_watched = *watched.borrow();
-        let drawn = !is_watched;
-        match pointer::draw(session, drawn).await {
+        // Neither has a pointer of its own.
+        let is_needed = *watched.borrow() || *recorded.borrow();
+        match pointer::draw(session, !is_needed).await {
             Ok(true) => {}
             Ok(false) => return tracing::debug!("the computer's pointer stays in the picture"),
             Err(CallError::SessionClosed) => return,
             Err(err) => {
-                tracing::warn!(%err, drawn, "the computer did not say that its pointer changed");
+                tracing::warn!(%err, is_needed, "the computer did not say that its pointer changed");
                 tokio::time::sleep(FIRST_RETRY).await;
                 continue;
             }
         }
-        // Other news of the TVs changes nothing.
-        if watched.wait_for(|now| *now != is_watched).await.is_err() {
-            return;
+        // Other news of either changes nothing.
+        while is_needed == (*watched.borrow_and_update() || *recorded.borrow_and_update()) {
+            let changed = tokio::select! {
+                changed = watched.changed() => changed,
+                changed = recorded.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
         }
     }
 }
@@ -1551,6 +1558,8 @@ mod tests {
     use crate::pairing::{ChosenDisplay, Folder, PairOptions, PairedComputer};
     use crate::picker::preview::{Pages, press as key};
     use crate::question::{Connections, Work};
+    use crate::recording::tests::{Clip, LARGE, Movie, SMALL};
+    use crate::recording::{self, Recorder};
     use crate::side::snapshot::WayState;
     use crate::tasks::Tasks;
     use egui::Key;
@@ -1834,11 +1843,16 @@ mod tests {
 
         /// Connects by this route, for which `data` has the viewer's own files.
         fn follow(route: Route, data: TempDir) -> Self {
+            Self::hand_over(route, data, Outlet::default())
+        }
+
+        /// The same, with the media of the sessions handed to this `outlet`.
+        fn hand_over(route: Route, data: TempDir, outlet: Outlet) -> Self {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
             let video = watch::Sender::default();
             let needs_h264 = watch::Sender::new(false);
-            let outlet = Arc::<Outlet>::default();
+            let outlet = Arc::new(outlet);
             let options = Options {
                 route,
                 preference: preference.subscribe(),
@@ -3910,20 +3924,23 @@ mod tests {
         Ok(())
     }
 
-    /// The viewer asks for the pointer in the picture only while a TV plays.
+    /// The viewer asks for the pointer in the picture only while a TV plays or the sessions are recorded.
     #[gtest]
     #[tokio::test]
     async fn a_tv_needs_the_pointer_in_the_picture() -> googletest::Result<()> {
         let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
         viewer.notify("videoInputState", &report(true, true));
-        for (watched, works) in [(false, true), (true, false), (true, true), (false, true)] {
-            app.outlet.watched.send_replace(watched);
-            let call = loop {
+        let asked = async |viewer: &mut Viewer| -> googletest::Result<Call> {
+            loop {
                 match within(viewer.next()).await?.or_fail()? {
-                    Event::Call(call) if call.method() == "guestPointerSet" => break call,
+                    Event::Call(call) if call.method() == "guestPointerSet" => return Ok(call),
                     _ => {}
                 }
-            };
+            }
+        };
+        for (watched, works) in [(false, true), (true, false), (true, true), (false, true)] {
+            app.outlet.watched.send_replace(watched);
+            let call = asked(&mut viewer).await?;
             assert_that!(*call.params(), eq(&json!({"drawn": !watched})));
             // One that fails is made again.
             if works {
@@ -3934,6 +3951,18 @@ mod tests {
             // Other news of the TV, which asks for nothing.
             app.outlet.watched.send_replace(watched);
         }
+        // Only the end of both gives the pointer back.
+        for recorded in [true, false, true] {
+            app.outlet.recorded.send_replace(recorded);
+            let call = asked(&mut viewer).await?;
+            assert_that!(*call.params(), eq(&json!({"drawn": !recorded})));
+            call.succeed(&json!(null));
+            // A TV that comes and goes while it is recorded, and a recording that does while a TV plays
+            app.outlet.watched.send_replace(recorded);
+            app.outlet.recorded.send_replace(false);
+            app.outlet.recorded.send_replace(recorded);
+            app.outlet.watched.send_replace(false);
+        }
         let session = answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
         viewer.notify("guestPointer", &json!({"hidden": true}));
         // The window wakes for others before this one.
@@ -3942,6 +3971,98 @@ mod tests {
             (matches!(event, UserEvent::Pointer) && is_hidden).then_some(())
         };
         app.next(hidden).await
+    }
+
+    /// Shows the keyframe of a `clip` and the picture after it, until the app has decoded that size.
+    async fn show(viewer: &mut Viewer, app: &App, clip: &Clip) -> googletest::Result<()> {
+        let mut number = 0;
+        let mut send = |viewer: &Viewer| {
+            for data in [clip.start().into(), clip.next.into()] {
+                viewer.send_video(VideoFrame {
+                    time_90khz: number * 1500,
+                    data,
+                    loses_last_packet: false,
+                });
+                number += 1;
+            }
+        };
+        send(viewer);
+        let decoded = async {
+            loop {
+                if let Some(picture) = app.output.slot.take() {
+                    let size = picture.frame.size();
+                    if [size.width, size.height].map(u64::from) == clip.size {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::pin!(decoded);
+        within(async {
+            loop {
+                tokio::select! {
+                    () = &mut decoded => return Ok(()),
+                    event = viewer.next() => if let Event::KeyframeRequest = event.or_fail()? {
+                        send(viewer);
+                    },
+                }
+            }
+        })
+        .await?
+    }
+
+    /// A recording goes on in the same file when the computer comes back, and in the next one when its picture
+    /// has another size.
+    #[gtest]
+    #[tokio::test]
+    async fn sessions_are_recorded_one_after_the_other() -> googletest::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let options = recording::Options {
+            path: folder.path().join("demo.mkv"),
+            microphone: None,
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let recorder = Recorder::start(options, &runtime, |_| ()).or_fail()?;
+        let mut computer = Device::start(DeviceOptions {
+            computer: Some(os_services()),
+            ..DeviceOptions::default()
+        })
+        .await?;
+        let data = tempfile::tempdir()?;
+        let route = App::route(Endpoint::from(computer.address()).into(), None, &data);
+        let outlet = Outlet::new(Some(recorder.feed()));
+        let mut app = App::hand_over(route, data, outlet);
+
+        let mut viewer = within(computer.accept()).await?.or_fail()?;
+        app.session(Way::JetKvm).await?;
+        show(&mut viewer, &app, &SMALL).await?;
+        viewer.fail("restarting");
+        let mut viewer = within(computer.accept()).await?.or_fail()?;
+        app.session(Way::JetKvm).await?;
+        show(&mut viewer, &app, &SMALL).await?;
+        show(&mut viewer, &app, &LARGE).await?;
+        // Once the app has left, nothing more is handed over.
+        app.leave().await?;
+        recorder.finish(STEP_LIMIT).or_fail()?;
+
+        let movie = Movie::open(&folder.path().join("demo.mkv")).or_fail()?;
+        expect_that!(movie.size, eq(SMALL.size));
+        expect_that!(movie.pictures.len(), ge(4));
+        expect_that!(movie.index.len(), ge(2));
+        expect_that!(movie.index.first(), some(eq(&[0, 0])));
+        // It has silence for as long as it lasts.
+        let silence = f64::from(u32::try_from(movie.computer.len())?) / 48.0;
+        expect_that!(movie.duration, some(near(silence, 1.0)));
+        let next = Movie::open(&folder.path().join("demo-2.mkv")).or_fail()?;
+        expect_that!(next.size, eq(LARGE.size));
+        expect_that!(next.pictures.len(), ge(1));
+        // A player can begin at each of them, also at that of the computer that came back.
+        for (movie, clip) in [(&movie, SMALL), (&next, LARGE)] {
+            expect_that!(movie.decode_index().or_fail()?, each(eq(&clip.size)));
+        }
+        expect_that!(next.duration, some(anything()));
+        Ok(())
     }
 
     /// The computer is asked for its numbers as soon as it is connected, and the window finds the newest.

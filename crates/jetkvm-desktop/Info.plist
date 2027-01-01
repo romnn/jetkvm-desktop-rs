@@ -5,6 +5,6 @@
 	<key>CFBundleName</key>
 	<string>jetkvm-desktop</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>The computer you control hears you while you have the microphone turned on.</string>
+	<string>The computer you control hears you while you have the microphone turned on, and a recording that you start with --include-microphone has your voice in a file on this Mac.</string>
 </dict>
 </plist>

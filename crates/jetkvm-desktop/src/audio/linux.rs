@@ -13,7 +13,7 @@ use std::time::Duration;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use pulseaudio::protocol::stream::{BufferAttr, StreamFlags};
 use pulseaudio::protocol::{
-    ChannelMap, PlaybackStreamParams, RecordStreamParams, SampleFormat, SampleSpec,
+    ChannelMap, PlaybackStreamParams, RecordStreamParams, SampleFormat, SampleSpec, SourceInfo,
 };
 use pulseaudio::{AsPlaybackSource as _, Client, PlaybackStream, RecordStream};
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -150,21 +150,21 @@ impl System {
             return Ok(None);
         };
         let source = wait(self.client.source_info_by_name(name))?;
-        let name = source.description.as_deref().unwrap_or(&source.name);
-        let name = name.to_string_lossy().into_owned();
+        let repeats = repeats_output(&source);
+        let microphone = microphone(&source);
         eyre::ensure!(
-            source.monitor_of_sink_index.is_none() && source.monitor_of_sink_name.is_none(),
-            "this computer has no microphone but {name}, which repeats what it plays"
+            !repeats,
+            "this computer has no microphone but {}, which repeats what it plays",
+            microphone.name
         );
-        Ok(Some(Endpoint {
-            key: Source {
-                index: source.index,
-                channels: source.sample_spec.channels,
-                map: source.channel_map,
-            },
-            name,
-            rate: RECORDING_RATE,
-        }))
+        Ok(Some(microphone))
+    }
+
+    /// Returns every source that records a microphone.
+    pub fn microphones(&self) -> eyre::Result<Vec<Endpoint<Source>>> {
+        let sources = wait(self.client.list_sources())?;
+        let recording = sources.iter().filter(|source| !repeats_output(source));
+        Ok(recording.map(microphone).collect())
     }
 
     /// Prepares to record the first channel of `microphone`, pinned to its source, into `sink`.
@@ -274,6 +274,24 @@ impl System {
             stream.sink()
         );
         Ok(Stream { stream })
+    }
+}
+
+/// Whether a source is the monitor of a sink.
+fn repeats_output(source: &SourceInfo) -> bool {
+    source.monitor_of_sink_index.is_some() || source.monitor_of_sink_name.is_some()
+}
+
+fn microphone(source: &SourceInfo) -> Endpoint<Source> {
+    let name = source.description.as_deref().unwrap_or(&source.name);
+    Endpoint {
+        key: Source {
+            index: source.index,
+            channels: source.sample_spec.channels,
+            map: source.channel_map,
+        },
+        name: name.to_string_lossy().into_owned(),
+        rate: RECORDING_RATE,
     }
 }
 

@@ -31,11 +31,13 @@ use crate::graphics::Devices;
 use crate::machine::{Menu, MenuPick, Picked};
 use crate::pairing::{Key, Locked, Unlocked};
 use crate::picker::{self, Next, Picker, Purpose, Selection, Unlock};
+use crate::recording::{self, Recorder};
 use crate::tasks::Tasks;
 use crate::unfinished::Unfinished;
 use crate::{Options, UserEvent, WindowGone, WindowProxy, keymap};
 
-/// One deadline covers the tasks of a stage and the writes that can outlive them.
+/// One deadline covers the tasks of a stage and the writes that can outlive them, and another one the end of
+/// the recording.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Shows the screen of the machine that the `options` name until the user closes the viewer, or of the one
@@ -55,6 +57,40 @@ pub fn run(
             }
         }
     };
+    let recorder = options.recording().map(|options| {
+        let tell = tell.clone();
+        let tell = move |news| tell(Envelope::Recording(news));
+        Recorder::start(options, runtime.handle(), tell)
+    });
+    let mut recorder = recorder.transpose()?;
+    let shown = show(event_loop, key, options, runtime, tell, &mut recorder);
+    // Without a viewer, nobody has ended it yet.
+    shown.and(end_recording(&mut recorder))
+}
+
+/// Shows the windows until the app ends, whose sessions go to the `recorder` too.
+fn show(
+    event_loop: EventLoop<Envelope>,
+    key: Key,
+    options: &Options,
+    runtime: &tokio::runtime::Runtime,
+    tell: impl Fn(Envelope) + Clone + Send + Sync + 'static,
+    recorder: &mut Option<Recorder>,
+) -> eyre::Result<()> {
+    let events = event_loop.create_proxy();
+    if recorder.is_some() {
+        let tell = tell.clone();
+        // The file gets its index only as the app ends by itself.
+        runtime.spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tell(Envelope::Interrupted);
+            }
+            // The system does not end the app any more, which may hang.
+            if tokio::signal::ctrl_c().await.is_ok() {
+                crate::end(true);
+            }
+        });
+    }
     let devices = Devices::new(event_loop.owned_display_handle(), runtime, events.clone());
     let start = Start {
         options,
@@ -64,6 +100,7 @@ pub fn run(
             devices: Rc::new(devices),
             clipboard: LocalClipboard::new(runtime.handle().clone()),
             writer: Writer::new(runtime.handle()),
+            recording: recorder.as_ref().map(Recorder::feed),
         },
         stages: Cell::new(0),
     };
@@ -80,10 +117,18 @@ pub fn run(
         tvs: JoinSet::new(),
         start,
         device_events: false,
+        recorder,
+        is_recording_lost: false,
         failure: None,
     };
     event_loop.run_app(&mut stages)?;
     stages.failure.map_or(Ok(()), Err)
+}
+
+/// Ends the recording, if there still is one.
+fn end_recording(recorder: &mut Option<Recorder>) -> eyre::Result<()> {
+    let recorder = recorder.take();
+    recorder.map_or(Ok(()), |recorder| recorder.finish(PATIENCE))
 }
 
 /// Names a stage, so that what is for one never reaches another.
@@ -99,6 +144,9 @@ pub enum Envelope {
     Menu(MenuPick),
     /// The thread that drew a window has let go of it.
     WindowEnded(Ended),
+    Recording(recording::News),
+    /// The user pressed Ctrl+C in the terminal.
+    Interrupted,
     Access(accesskit_winit::Event),
 }
 
@@ -121,7 +169,10 @@ struct Stages<'a> {
     start: Start<'a>,
     /// Whether raw device events are enabled for a held mouse.
     device_events: bool,
-    /// Why the app ended before its time.
+    recorder: &'a mut Option<Recorder>,
+    /// Whether the recording broke off while there was no viewer to say so.
+    is_recording_lost: bool,
+    /// Why the app ended before its time, or the recording did.
     failure: Option<eyre::Report>,
 }
 
@@ -448,7 +499,7 @@ impl Stages<'_> {
             To::List => problem,
             To::Out => {
                 self.finish();
-                crate::end(false)
+                crate::end(self.failure.is_some())
             }
         };
         let mut list = self.start.list(Purpose::Start { left }, config);
@@ -456,8 +507,11 @@ impl Stages<'_> {
         self.begin(event_loop, Ok(Stage::List(Box::new(list))), windows);
     }
 
-    /// Lets the TVs and the system hear what they have to before the app ends.
+    /// Lets the TVs and the system hear what they have to before the app ends, and ends the recording.
     fn finish(&mut self) {
+        if let Err(err) = end_recording(self.recorder) {
+            self.failure.get_or_insert(err);
+        }
         let Self { start, tvs, .. } = self;
         start.runtime.block_on(async {
             start.resources.clipboard.close().await;
@@ -471,6 +525,12 @@ impl Stages<'_> {
             self.stage = stage;
             self.open(event_loop, last)
         });
+        if self.is_recording_lost
+            && let Stage::View(viewer) = &mut self.stage
+        {
+            self.is_recording_lost = false;
+            viewer.app.report_lost_recording();
+        }
         self.end_after_failure(event_loop, opened);
     }
 
@@ -685,6 +745,18 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             Envelope::For(id, event) => self.on_event(event_loop, id, event),
             Envelope::Menu(pick) => self.on_menu(event_loop, pick),
             Envelope::WindowEnded(ended) => self.on_window_ended(event_loop, ended),
+            Envelope::Interrupted => self.quit(event_loop),
+            Envelope::Recording(news) => {
+                let broke_off = matches!(news, recording::News::BrokeOff);
+                if broke_off {
+                    self.start.resources.recording = None;
+                }
+                if let Stage::View(viewer) = &mut self.stage {
+                    viewer.app.on_recording(&news);
+                } else {
+                    self.is_recording_lost |= broke_off;
+                }
+            }
             Envelope::Access(event) => {
                 let id = event.window_id;
                 if let Some(unlock) = self.stage.door(id) {

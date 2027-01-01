@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Record a screencast.** `jetkvm-desktop --record demo.mkv` records the other computer's picture as it arrives, and its sound, until you leave the viewer. `--include-microphone` adds your voice in a track of its own, which the other computer does not hear, and `--include-microphone="Desk Mic"` takes another microphone than the default one. When the picture's size or codec changes, the recording goes on in `demo-2.mkv`. ([#372](https://github.com/romnn/jetkvm-desktop-rs/pull/372))
+
 ## v1.2.0
 
 - **Ask for a password on top of the pairing.** `ipkvm-os-services --set-password` on the other computer sets one, with OS Services newer than 1.1.0. Every viewer then asks for it each time that you connect directly, and so do the `machine` commands. A viewer from before this has to be updated for such a computer. ([#356](https://github.com/romnn/jetkvm-desktop-rs/pull/356))

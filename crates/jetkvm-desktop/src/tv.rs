@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use crate::audio::codec::Decoder;
 use crate::audio::resample::Resampler;
 use crate::pairing::Folder;
+use crate::recording;
 use crate::{NAME, UserEvent, WindowProxy};
 
 /// This computer's identity to the TVs and the paired ones, in the [`Folder`] of this program, and the
@@ -82,9 +83,10 @@ pub struct Tv {
 }
 
 impl Tv {
-    pub fn new(window: WindowProxy) -> Self {
+    /// Starts without a TV, for sessions that go to the `recording` as well, if there is one.
+    pub fn new(window: WindowProxy, recording: Option<Arc<recording::Feed>>) -> Self {
         Self {
-            outlet: Arc::default(),
+            outlet: Arc::new(Outlet::new(recording)),
             cast: None,
             looks: false,
             failure: None,
@@ -102,6 +104,11 @@ impl Tv {
             outlet: Arc::clone(&self.outlet),
             needs_h264: self.needs_h264.subscribe(),
         }
+    }
+
+    /// Notes that the sessions are not recorded any more.
+    pub fn end_recording(&self) {
+        self.outlet.recorded.send_replace(false);
     }
 
     pub fn state(&self) -> &State {
@@ -229,7 +236,7 @@ fn failed(err: &eyre::Report) -> State {
     State::Failed(format!("{err:#}"))
 }
 
-/// Where the sessions' media goes on its way to the TVs, once there is a [`Cast`].
+/// Where the sessions' media goes on its way to the TVs, once there is a [`Cast`], and to the recording.
 ///
 /// The sessions call it on the task that reads the network, so handing media over takes no lock that
 /// another thread could hold.
@@ -238,10 +245,26 @@ pub struct Outlet {
     feed: OnceLock<Feed<EncodedAudio>>,
     /// Whether a TV plays the stream, or is about to.
     pub watched: watch::Sender<bool>,
+    recording: Option<Arc<recording::Feed>>,
+    /// Whether the sessions are recorded.
+    pub recorded: watch::Sender<bool>,
 }
 
 impl Outlet {
-    fn video(&self, unit: &EncodedFrame, contiguous: bool) {
+    pub fn new(recording: Option<Arc<recording::Feed>>) -> Self {
+        Self {
+            recorded: watch::Sender::new(recording.is_some()),
+            recording,
+            ..Self::default()
+        }
+    }
+
+    /// Hands over a picture, which `follows` on one that the same session handed over before.
+    fn video(&self, unit: &EncodedFrame, contiguous: bool, follows: bool) {
+        let contiguous = contiguous && follows;
+        if let Some(recording) = &self.recording {
+            recording.picture(unit, contiguous, follows);
+        }
         if let Some(feed) = self.feed.get() {
             feed.picture(Picture {
                 codec: match unit.codec {
@@ -256,17 +279,21 @@ impl Outlet {
         }
     }
 
-    fn audio(&self, packet: &EncodedAudio, contiguous: bool) {
+    /// Hands over a packet of sound, in the same sense.
+    fn audio(&self, packet: &EncodedAudio, follows: bool) {
+        if let Some(recording) = &self.recording {
+            recording.sound(packet, follows);
+        }
         if let Some(feed) = self.feed.get() {
             feed.sound(EncodedAudio {
-                contiguous,
+                contiguous: packet.contiguous && follows,
                 ..packet.clone()
             });
         }
     }
 }
 
-/// Hands the media of one session to the TVs while it is the one in use.
+/// Hands the media of one session to the TVs and the recording while it is the one in use.
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
@@ -301,14 +328,14 @@ impl Tap for SessionTap {
     fn video(&self, unit: &EncodedFrame, contiguous: bool) {
         if self.in_use.load(Ordering::Relaxed) {
             let follows = self.video_started.swap(true, Ordering::Relaxed);
-            self.outlet.video(unit, contiguous && follows);
+            self.outlet.video(unit, contiguous, follows);
         }
     }
 
     fn audio(&self, packet: &EncodedAudio) {
         if self.in_use.load(Ordering::Relaxed) {
             let follows = self.audio_started.swap(true, Ordering::Relaxed);
-            self.outlet.audio(packet, packet.contiguous && follows);
+            self.outlet.audio(packet, follows);
         }
     }
 }

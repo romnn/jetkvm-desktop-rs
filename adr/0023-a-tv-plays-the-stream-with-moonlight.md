@@ -40,6 +40,7 @@ The app connects it to the sessions, in `tv.rs`, and to the side window.
   pictures.
   It is taken from the session and not from the decoder, whose queue drops what the TV could still
   use.
+  [A recording](0092-a-recording-is-what-arrived.md) gets it at the same place.
 - **A TV's keyframes are few.**
   A keyframe request pauses the viewer for some 300 ms
   ([ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md)).

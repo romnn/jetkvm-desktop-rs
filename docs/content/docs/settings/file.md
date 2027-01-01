@@ -88,7 +88,8 @@ direct = "office"
 allow-sound = false
 ```
 
-- **`allow-microphone = false`** keeps the viewer from offering your microphone, asking for permission or recording.
+- **`allow-microphone = false`** keeps the viewer from offering your microphone to the other computer, and from asking for permission or recording for that.
+  [`--include-microphone`]({{< ref "/docs/use/record.md#with-your-voice" >}}) still records it into your own file.
 - **`allow-sound = false`** keeps the viewer from asking for sound or opening an output, even when streaming to a TV.
 
 Both settings apply directly and through a JetKVM.

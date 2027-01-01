@@ -97,6 +97,8 @@ jetkvm-desktop [OPTIONS] [ADDRESS]
 | `--direct <ADDRESS>` | [connects directly too]({{< ref "/docs/jetkvm/both.md" >}}) |
 | `--scaling <SCALING>` | [fits the picture to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) in this way |
 | `--no-audio` | sets [`allow-sound` and `allow-microphone`]({{< ref "/docs/settings/file.md#sound-and-microphone" >}}) to `false` for this run |
+| `--record <FILE>` | [records the session]({{< ref "/docs/use/record.md" >}}) into this new `.mkv` file |
+| `--include-microphone[=<NAME>]` | records [your microphone]({{< ref "/docs/use/record.md#with-your-voice" >}}) into that file too |
 | `--software-decoding` | decodes the video on the CPU, [around a broken decoder]({{< ref "/docs/settings/picture.md#a-broken-decoder" >}}) |
 | `--cipher <CIPHER>` | takes no weaker [encryption](#encryption) than `aes128-cm`, `aes128-gcm` or `aes256-gcm` |
 | `--mqtt-broker <HOST[:PORT]>` | [reads the JetKVM's temperature]({{< ref "/docs/use/metrics.md#numbers-of-the-jetkvm" >}}) there |

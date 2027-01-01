@@ -73,13 +73,6 @@ const MAX_LATE: Duration = Duration::from_secs(1);
 /// The weight of each new reserve measurement in the smoothed reserve.
 const SMOOTHING: f64 = 1.0 / 16.0;
 
-/// How far the resampling ratio may stray from the nominal one to follow the output's clock.
-const MAX_ADJUSTMENT: f64 = 0.001;
-
-/// How strongly the ratio follows the reserve's distance from the target: 10 ms away
-/// reaches the largest adjustment.
-const ADJUSTMENT_PER_SECOND: f64 = MAX_ADJUSTMENT / 0.010;
-
 /// What the player and the output's callback share, all of it atomic.
 ///
 /// Frames are counted from the stream's start: the player writes them in order, and the
@@ -463,9 +456,8 @@ impl Playout {
             self.skip_to(self.target.saturating_sub(waited));
             self.level = target;
         }
-        let distance = (self.level - target) / f64::from(self.rate);
-        let adjustment = (distance * ADJUSTMENT_PER_SECOND).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
-        self.resampler.set_adjustment(adjustment);
+        self.resampler
+            .catch_up((self.level - target) / f64::from(self.rate));
     }
 
     /// Returns the frames written that the callback will still play.

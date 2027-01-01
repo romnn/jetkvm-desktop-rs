@@ -252,7 +252,7 @@ Then choose **office** in the window, or start it with `jetkvm-desktop office`.
 - **[Connect directly](https://romnn.github.io/jetkvm-desktop-rs/docs/direct/)** to Linux, Windows or a Mac
 - **[Connect through a JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/jetkvm/),** its power controls, and both ways together
 - **[OS Services behind a JetKVM](https://romnn.github.io/jetkvm-desktop-rs/docs/behind-jetkvm/):** the clipboard, files and a sharper picture, also in a browser
-- **[Use it](https://romnn.github.io/jetkvm-desktop-rs/docs/use/):** the keyboard, the clipboard, files, the sound, the latency, a shell and a TV
+- **[Use it](https://romnn.github.io/jetkvm-desktop-rs/docs/use/):** the keyboard, the clipboard, files, the sound, the latency, a shell, a TV and a recording
 - **[Settings](https://romnn.github.io/jetkvm-desktop-rs/docs/settings/):** the settings file, all options, and the quality of the picture
 - **[Keep it running](https://romnn.github.io/jetkvm-desktop-rs/docs/run/):** updating, restarting, logs and removing
 - **[Help](https://romnn.github.io/jetkvm-desktop-rs/docs/help/):** troubleshooting, and the messages of the log
