@@ -425,7 +425,9 @@ impl Folder {
 
     /// Puts a file with this `text` in the place of the one called `name`, as a whole.
     fn replace(&self, name: &str, text: &str) -> eyre::Result<()> {
-        self.fresh_file(text)?.persist(self.path(name))?;
+        // Windows lets the standard library replace a file that a process reads at this moment, and not the
+        // function of `tempfile`.
+        std::fs::rename(self.fresh_file(text)?.into_temp_path(), self.path(name))?;
         private::keep_new_names(&self.path);
         Ok(())
     }
