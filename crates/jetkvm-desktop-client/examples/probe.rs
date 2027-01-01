@@ -49,7 +49,7 @@ async fn main() -> eyre::Result<()> {
             h265: true,
             h264: true,
         },
-        video_from_computer: true,
+        video_from_computer: Some(jetkvm_desktop_client::session::SILENCE_LIMIT),
         login: None,
         statistics: false,
         tap: None,

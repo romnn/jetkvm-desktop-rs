@@ -871,7 +871,7 @@ mod tests {
                 },
                 // A computer that sends video is given up after two seconds without a word, which this
                 // process can stand still for too.
-                video_from_computer: false,
+                video_from_computer: None,
                 cipher: Cipher::default(),
                 login: None,
                 statistics: false,

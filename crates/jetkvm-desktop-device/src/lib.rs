@@ -23,12 +23,11 @@ mod viewer;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use jetkvm_desktop_pairing::PublicKey;
 use str0m::RtcConfig;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 pub use computer::Computer;
@@ -37,29 +36,6 @@ pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
 use connection::Seat;
 use login::Lock;
-
-/// An address of this computer for a test that leaves it free for a while, which no other test gets then.
-///
-/// Systems give a port from 32768 on to whoever asks for any, so these are below that. nextest runs each
-/// test as a process of its own, and those at the same time have different ones.
-pub fn reserved_address() -> SocketAddr {
-    const FIRST: u32 = 10_000;
-    const PORTS: u32 = 22_000;
-    const FOR_EACH_PROCESS: u32 = 8;
-    static USED: AtomicU32 = AtomicU32::new(0);
-    loop {
-        let used = USED.fetch_add(1, Ordering::Relaxed);
-        let number = std::process::id()
-            .wrapping_mul(FOR_EACH_PROCESS)
-            .wrapping_add(used);
-        let port = u16::try_from(FIRST + number % PORTS).unwrap_or(u16::MAX);
-        let address = (Ipv4Addr::LOCALHOST, port).into();
-        // Another program can have it.
-        if std::net::TcpListener::bind(address).is_ok() {
-            return address;
-        }
-    }
-}
 
 /// How a [`Device`] is set up.
 #[derive(Debug, Clone)]
@@ -98,8 +74,10 @@ pub struct Device {
     address: SocketAddr,
     key: Option<PublicKey>,
     viewers: mpsc::UnboundedReceiver<Viewer>,
+    /// Ends the task below, which then returns what it listened with.
+    stop: oneshot::Sender<()>,
     /// Dropping it ends the listener and its sessions.
-    listener: JoinSet<()>,
+    listener: JoinSet<TcpListener>,
 }
 
 impl Device {
@@ -109,7 +87,15 @@ impl Device {
     ///
     /// Returns the error of binding to the address.
     pub async fn start(options: DeviceOptions) -> io::Result<Self> {
-        let socket = TcpListener::bind(options.address).await?;
+        Self::listen(TcpListener::bind(options.address).await?, options)
+    }
+
+    /// Takes the viewers that come to `socket`, whatever address the options name.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of asking for the address of the socket.
+    pub fn listen(socket: TcpListener, options: DeviceOptions) -> io::Result<Self> {
         let address = socket.local_addr()?;
         let (entered, viewers) = mpsc::unbounded_channel();
         let key = options
@@ -118,12 +104,14 @@ impl Device {
             .map(|computer| computer.key.public());
         let seat = Arc::new(Seat::new(entered, &options));
         let lock = Arc::new(Lock::new(options.password));
+        let (stop, stopped) = oneshot::channel();
         let mut listener = JoinSet::new();
-        listener.spawn(listen(socket, lock, seat));
+        listener.spawn(listen(socket, lock, seat, stopped));
         Ok(Self {
             address,
             key,
             viewers,
+            stop,
             listener,
         })
     }
@@ -140,9 +128,20 @@ impl Device {
         self.key
     }
 
-    /// Ends every session and waits until the address is free again.
-    pub async fn stop(mut self) {
-        self.listener.shutdown().await;
+    /// Ends every session, and returns what it listened with.
+    ///
+    /// Viewers that come meanwhile wait for the device that [listens](Self::listen) with it next, and no
+    /// other program gets the address in between.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the listener's task panicked.
+    pub async fn stop(mut self) -> io::Result<TcpListener> {
+        self.stop.send(()).ok();
+        let ended = self.listener.join_next().await;
+        ended
+            .ok_or_else(|| io::Error::other("nothing listened"))?
+            .map_err(io::Error::other)
     }
 
     /// Waits for the next viewer that starts a session, which ends the session before it.
@@ -153,11 +152,20 @@ impl Device {
     }
 }
 
-/// Serves every connection until the listener's task is dropped, and the connections with it.
-async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>) {
+/// Serves every connection until it is `stopped` or dropped, and the connections with it.
+async fn listen(
+    socket: TcpListener,
+    lock: Arc<Lock>,
+    seat: Arc<Seat>,
+    mut stopped: oneshot::Receiver<()>,
+) -> TcpListener {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            _ = &mut stopped => {
+                connections.shutdown().await;
+                return socket;
+            }
             Some(_) = connections.join_next() => {}
             accepted = socket.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -165,7 +173,7 @@ async fn listen(socket: TcpListener, lock: Arc<Lock>, seat: Arc<Seat>) {
                 }
                 Err(err) => {
                     tracing::error!(%err, "the listener failed");
-                    return;
+                    return socket;
                 }
             }
         }

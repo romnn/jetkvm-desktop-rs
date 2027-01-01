@@ -60,9 +60,7 @@ fn session_options(
             h265: true,
             h264: true,
         },
-        // A computer that sends video is given up after two seconds without a word, which this process can stand
-        // still for too.
-        video_from_computer: false,
+        video_from_computer: None,
         cipher: Cipher::default(),
         login,
         statistics: false,
@@ -212,7 +210,6 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     let (client, mut viewer) = session(&mut device).await?;
     // The window that holds the keys never stands still.
     assert_that!(client.session.confirm_keys(unhurried()), none());
-    // The key that stays down is pressed first, so it would also be pressed again first.
     let [held, lost] = [0x04, 0x05];
     hold(&client, &viewer, &[held, lost]).await?;
     for key in [held, lost] {
@@ -233,8 +230,15 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     );
 
     client.session.close();
-    // The lost key may have been pressed once more by then.
-    assert_that!(rest(&mut viewer).await?.last(), some(eq(&NOTHING_HELD)));
+    let rest = rest(&mut viewer).await?;
+    let (last, before) = rest.split_last().or_fail()?;
+    expect_that!(last, eq(&NOTHING_HELD));
+    // Until the device says that it holds the lost key, that is pressed once more, and the other one never.
+    let again = HidInput::Key {
+        key: lost,
+        pressed: true,
+    };
+    expect_that!(before, each(eq(&again)));
     Ok(())
 }
 
@@ -1441,43 +1445,60 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
     Ok(())
 }
 
-/// A computer without a picture keeps its session, and one that is gone without a word loses it two seconds
-/// after the last one; a JetKVM may have nothing to say.
+/// A computer that says nothing for as long as it may is given up, and that time begins anew with each word;
+/// a JetKVM may have nothing to say.
 #[gtest]
 #[tokio::test]
 async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
-    const LIMIT: Duration = Duration::from_secs(2);
+    const LIMIT: Duration = Duration::from_secs(1);
 
-    let mut jetkvm = Device::start(DeviceOptions::default()).await?;
-    let (mut to_jetkvm, jetkvm) = session(&mut jetkvm).await?;
+    let mut devices = Vec::new();
+    for (options, limit) in [
+        (computer(), LIMIT),
+        (computer(), STEP_LIMIT),
+        (DeviceOptions::default(), LIMIT),
+    ] {
+        let mut device = Device::start(options).await?;
+        let mut options = options_for(&device, None)?;
+        options.video_from_computer = Some(limit);
+        let (client, viewer) = session_with(&mut device, &mut options).await?;
+        devices.push((device, client, viewer));
+    }
+    let [
+        (_, client, viewer),
+        (_, patient, silent),
+        (_, to_jetkvm, jetkvm),
+    ] = devices.as_mut_slice()
+    else {
+        return fail!("expected three sessions");
+    };
+    silent.fall_silent();
     jetkvm.fall_silent();
 
-    let mut device = Device::start(computer()).await?;
-    let mut options = options_for(&device, None)?;
-    options.video_from_computer = true;
-    let (mut to_computer, computer) = session_with(&mut device, &mut options).await?;
-    let mut states = to_computer.session.device_state();
+    let mut states = client.session.device_state();
     let begun = Instant::now();
     let (mut last_word, mut word) = (begun, 0);
     while last_word < begun + LIMIT * 5 / 4 {
         word += 1;
         let said = Instant::now();
-        computer.notify("videoInputState", &json!({"height": word}));
+        viewer.notify("videoInputState", &json!({"height": word}));
         tokio::select! {
             arrived = states.wait_for(|state| state.video.height == word) => arrived.map(drop)?,
-            // This process stood still, and the computer with it.
-            () = to_computer.session.closed() => break,
+            // This process stood still, and the computer with it, which the check below allows for.
+            () = client.session.closed() => break,
         }
         last_word = said;
         tokio::time::sleep(LIMIT / 20).await;
     }
-    computer.fall_silent();
-    let reason = to_computer.closed().await?;
+    viewer.fall_silent();
+    let reason = client.closed().await?;
     // However long that took, it was not up before the time after the last word that arrived.
     expect_that!(last_word.elapsed(), ge(LIMIT));
     let silence = CloseReason::Disconnected("nothing arrives from it any more".into());
     expect_that!(reason, eq(&silence));
-    expect_that!(to_jetkvm.events.try_recv().is_err(), eq(true));
+    for other in [patient, to_jetkvm] {
+        expect_that!(other.events.try_recv().is_err(), eq(true));
+    }
     Ok(())
 }
 

@@ -39,7 +39,7 @@ fn options(destination: Destination, acquaintance: &Acquaintance) -> SessionOpti
         },
         // A computer that sends video is given up after two seconds without a word, which this process can stand
         // still for too.
-        video_from_computer: false,
+        video_from_computer: None,
         cipher: Cipher::default(),
         login: None,
         statistics: false,
@@ -473,25 +473,35 @@ async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
         ..Computer::default()
     })
     .await?;
-    let (liar, _) = turning_away(&office).await?;
-    let addresses = [liar, address_of(&office)?];
+    let (liar, mut heard) = turning_away(&office).await?;
     let mut viewer = viewer();
 
-    let paired = pair_with(&addresses, &viewer, &code).await??;
-    let [_, at_office] = &addresses;
-    expect_that!(paired.address, eq(at_office));
+    let (at_office, answers) = held_back(&office).await?;
+    let addresses = [liar.clone(), at_office.clone()];
+    let (paired, ()) = tokio::join!(pair_with(&addresses, &viewer, &code), async {
+        heard.recv().await;
+        answers.send(()).ok();
+    });
+    let paired = paired??;
+    expect_that!(paired.address, eq(&at_office));
     expect_that!(Some(paired.computer.key()), eq(office.key()));
 
     viewer.known.extend(office.key());
+    while heard.try_recv().is_ok() {}
+    let (at_office, answers) = held_back(&office).await?;
     let destination = Destination {
-        addresses: addresses.to_vec(),
+        addresses: vec![liar, at_office.clone()],
         expected: Expected::Computer(office.key()),
     };
     let mut options = options(destination, &viewer);
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let (session, _events) = Session::connect(&mut options, video, None).await?;
+    let (connected, ()) = tokio::join!(Session::connect(&mut options, video, None), async {
+        heard.recv().await;
+        answers.send(()).ok();
+    });
+    let (session, _events) = connected?;
     expect_that!(session.computer(), eq(office.key()));
-    expect_that!(options.acquaintance.proved_at, some(eq(at_office)));
+    expect_that!(options.acquaintance.proved_at, some(eq(&at_office)));
     Ok(())
 }
 

@@ -232,6 +232,8 @@ pub struct Options {
     pub video: watch::Receiver<VideoChoices>,
     /// The weakest encryption that a session takes.
     pub cipher: Cipher,
+    /// How long a computer may say nothing before it counts as gone.
+    pub silence_limit: Duration,
     /// Where the JetKVM's own state comes from.
     pub broker: Broker,
     /// Whether the user muted the target's audio, or `None` not to ask for any.
@@ -250,6 +252,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
         preference,
         video,
         cipher,
+        silence_limit,
         broker,
         audio,
         microphone,
@@ -293,6 +296,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
     let (reports, news) = mpsc::unbounded_channel();
     let shared = Shared {
         cipher,
+        silence_limit,
         window: window.clone(),
         device_state_waiting: Arc::default(),
         broker,
@@ -335,6 +339,7 @@ pub async fn run(options: Options, video_context: VideoContext, window: WindowPr
 /// What the connections of both ways share.
 struct Shared {
     cipher: Cipher,
+    silence_limit: Duration,
     window: WindowProxy,
     /// Whether a [`UserEvent::DeviceState`] waits for the window, of which every session
     /// together queues one at most.
@@ -909,7 +914,7 @@ impl Link<'_> {
                 h265: !only_h264,
                 h264: true,
             },
-            video_from_computer: true,
+            video_from_computer: Some(self.shared.silence_limit),
             cipher: self.shared.cipher,
             login: login.clone(),
             statistics: true,
@@ -1569,11 +1574,10 @@ mod tests {
     use jetkvm_desktop_client::pairing::service::PasswordRegistration;
     use jetkvm_desktop_client::pairing::{Code, KeyPair};
     use jetkvm_desktop_client::power::Offer;
-    use jetkvm_desktop_client::session::Destination;
+    use jetkvm_desktop_client::session::{Destination, SILENCE_LIMIT};
     use jetkvm_desktop_client::video::{Bitrate, Rates, Resolution};
     use jetkvm_desktop_device::{
         Call, Computer, Device, DeviceOptions, Event, HidInput, VideoFrame, Viewer,
-        reserved_address,
     };
     use serde_json::json;
     use std::io::Write as _;
@@ -1581,6 +1585,7 @@ mod tests {
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicU32;
     use tempfile::TempDir;
+    use tokio::net::{TcpListener, TcpSocket};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::task::JoinSet;
 
@@ -1630,73 +1635,76 @@ mod tests {
     struct StandIn {
         address: SocketAddr,
         seen: UnboundedReceiver<Seen>,
-        #[expect(
-            dead_code,
-            reason = "held, never read: dropping the set ends the stand-in"
-        )]
-        playing: JoinSet<()>,
+        /// Ends the task below, which then returns what it listened with.
+        stop: oneshot::Sender<()>,
+        /// Dropping it ends the stand-in.
+        playing: JoinSet<std::io::Result<TcpListener>>,
     }
 
     impl StandIn {
-        /// Starts one at `address`, a `computer` or a JetKVM, that reports `state` as its video
+        /// Starts one at this `place`, a `computer` or a JetKVM, that reports `state` as its video
         /// state.
-        async fn start(
-            address: SocketAddr,
+        fn start(
+            place: TcpListener,
             computer: bool,
             state: serde_json::Value,
         ) -> googletest::Result<Self> {
             let options = DeviceOptions {
-                address,
                 computer: computer.then(os_services),
                 ..DeviceOptions::default()
             };
-            Self::with_options(options, state).await
+            Self::with_options(place, options, state)
         }
 
         /// Starts OS Services that asks for this password and shows a picture.
-        async fn locked(address: SocketAddr, password: &str) -> googletest::Result<Self> {
+        fn locked(place: TcpListener, password: &str) -> googletest::Result<Self> {
             let options = DeviceOptions {
-                address,
                 computer: Some(locked_computer(password)?),
                 ..DeviceOptions::default()
             };
-            Self::with_options(options, report(true, true)).await
+            Self::with_options(place, options, report(true, true))
         }
 
-        async fn with_options(
+        fn with_options(
+            place: TcpListener,
             options: DeviceOptions,
             state: serde_json::Value,
         ) -> googletest::Result<Self> {
-            let mut device = Device::start(options).await?;
+            let mut device = Device::listen(place, options)?;
             let address = device.address();
+            let (stop, stopped) = oneshot::channel();
             let (sender, seen) = unbounded_channel();
             let mut playing = JoinSet::new();
             playing.spawn(async move {
-                let mut viewer = device.accept().await;
-                while let Some(current) = viewer {
-                    viewer = play(&mut device, current, &state, &sender).await;
+                let plays = async {
+                    let mut viewer = device.accept().await;
+                    while let Some(current) = viewer {
+                        viewer = play(&mut device, current, &state, &sender).await;
+                    }
+                };
+                tokio::select! {
+                    () = plays => {}
+                    _ = stopped => {}
                 }
+                device.stop().await
             });
             Ok(Self {
                 address,
                 seen,
+                stop,
                 playing,
             })
         }
 
         async fn jetkvm() -> googletest::Result<Self> {
             let state = json!({"ready": true, "source": "physical"});
-            Self::start(reserved_address(), false, state).await
+            Self::start(anywhere().await?, false, state)
         }
 
         /// Starts OS Services that shows a picture if it is `ready`, and moves the mouse if it
         /// has a `mouse`.
-        async fn os_services(
-            address: SocketAddr,
-            ready: bool,
-            mouse: bool,
-        ) -> googletest::Result<Self> {
-            Self::start(address, true, report(ready, mouse)).await
+        fn os_services(place: TcpListener, ready: bool, mouse: bool) -> googletest::Result<Self> {
+            Self::start(place, true, report(ready, mouse))
         }
 
         async fn next(&mut self) -> googletest::Result<Seen> {
@@ -1712,9 +1720,10 @@ mod tests {
             .await?
         }
 
-        /// Ends it as a crash would, and returns the address it leaves free.
-        fn stop(self) -> SocketAddr {
-            self.address
+        /// Ends it as a crash would, and returns its place, where another one can start.
+        async fn stop(mut self) -> googletest::Result<TcpListener> {
+            self.stop.send(()).ok();
+            Ok(within(self.playing.join_next()).await?.or_fail()???)
         }
     }
 
@@ -1788,6 +1797,8 @@ mod tests {
         displays: Displays,
         /// Whether that session takes input.
         input_ready: bool,
+        /// Whether the JetKVM was in use before the direct way.
+        jetkvm_stood_in: bool,
         preference: watch::Sender<Preference>,
         video: watch::Sender<VideoChoices>,
         /// What the TV wishes, until this is dropped.
@@ -1845,12 +1856,23 @@ mod tests {
         }
 
         /// Connects by this route, for which `data` has the viewer's own files.
+        ///
+        /// A stand-in shares this process, so a computer that stands still for a moment silences it too, and
+        /// it has as long as any other step.
         fn follow(route: Route, data: TempDir) -> Self {
-            Self::hand_over(route, data, Outlet::default())
+            Self::set_up(route, data, Outlet::default(), STEP_LIMIT)
         }
 
-        /// The same, with the media of the sessions handed to this `outlet`.
-        fn hand_over(route: Route, data: TempDir, outlet: Outlet) -> Self {
+        /// Connects as the app does, to see a computer that says nothing given up.
+        fn impatient(jetkvm: SocketAddr, direct: Option<SocketAddr>) -> googletest::Result<Self> {
+            let data = tempfile::tempdir()?;
+            let route = Self::route(Endpoint::from(jetkvm).into(), direct, &data);
+            Ok(Self::set_up(route, data, Outlet::default(), SILENCE_LIMIT))
+        }
+
+        /// Connects with the media of the sessions handed to this `outlet`, and gives up a computer that says
+        /// nothing for the `silence_limit`.
+        fn set_up(route: Route, data: TempDir, outlet: Outlet, silence_limit: Duration) -> Self {
             let (sender, events) = unbounded_channel();
             let preference = watch::Sender::default();
             let video = watch::Sender::default();
@@ -1861,6 +1883,7 @@ mod tests {
                 preference: preference.subscribe(),
                 video: video.subscribe(),
                 cipher: Cipher::default(),
+                silence_limit,
                 broker: Broker::Device,
                 audio: None,
                 microphone: false,
@@ -1889,6 +1912,7 @@ mod tests {
                 outlet,
                 displays: Displays::default(),
                 input_ready: false,
+                jetkvm_stood_in: false,
                 preference,
                 video,
                 needs_h264,
@@ -1992,11 +2016,15 @@ mod tests {
         ///
         /// The JetKVM waits for the direct way only a while, so it may be in use before that.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
+            let mut stood_in = false;
             let (way, session, output, displays, input_ready) = self
                 .next(|event| match event {
                     UserEvent::Session {
                         way: Way::JetKvm, ..
-                    } if wanted == Way::Direct => None,
+                    } if wanted == Way::Direct => {
+                        stood_in = true;
+                        None
+                    }
                     UserEvent::Session {
                         way,
                         session,
@@ -2012,6 +2040,7 @@ mod tests {
             self.output = output;
             self.displays = displays;
             self.input_ready = input_ready;
+            self.jetkvm_stood_in = stood_in;
             Ok(session)
         }
 
@@ -2050,6 +2079,32 @@ mod tests {
         Ok(tokio::time::timeout(STEP_LIMIT, step).await?)
     }
 
+    /// A place for a stand-in that is there from the start.
+    async fn anywhere() -> std::io::Result<TcpListener> {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+    }
+
+    /// A place that refuses connections until something listens there, and that no other test gets.
+    fn vacant_place() -> std::io::Result<TcpSocket> {
+        let place = TcpSocket::new_v4()?;
+        place.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+        Ok(place)
+    }
+
+    /// Has the place of a stand-in that is gone refuse connections until something listens there again.
+    ///
+    /// Nothing is awaited while the port is free, so nobody gets it but by the rarest chance.
+    fn refusing(place: TcpListener) -> std::io::Result<TcpSocket> {
+        let address = place.local_addr()?;
+        // ast-grep-ignore: no-explicit-drop
+        drop(place);
+        let place = TcpSocket::new_v4()?;
+        // Unix keeps the port for connections that have just ended, and Windows would share it.
+        place.set_reuseaddr(cfg!(unix))?;
+        place.bind(address)?;
+        Ok(place)
+    }
+
     /// What OS Services reports while it shows a picture, if it is `ready`, and moves the mouse, if
     /// it has a `mouse`.
     fn report(ready: bool, mouse: bool) -> serde_json::Value {
@@ -2077,7 +2132,7 @@ mod tests {
     #[tokio::test]
     async fn the_jetkvm_stands_in_for_the_direct_way() -> googletest::Result<()> {
         let mut jetkvm = StandIn::jetkvm().await?;
-        let mut direct = StandIn::os_services(reserved_address(), true, true).await?;
+        let mut direct = StandIn::os_services(anywhere().await?, true, true)?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
         let session = app.session(Way::Direct).await?;
@@ -2087,7 +2142,7 @@ mod tests {
         jetkvm.sees(&Seen::VideoPaused(true)).await?;
 
         // OS Services goes, with a key held.
-        let address = direct.stop();
+        let place = direct.stop().await?;
         let session = app.session(Way::JetKvm).await?;
         press(&session, SHIFT);
         let after = [jetkvm.next().await?, jetkvm.next().await?];
@@ -2104,7 +2159,7 @@ mod tests {
 
         // OS Services comes back, and is in use only once the JetKVM's session has ended, which
         // lets go of the key.
-        let _direct = StandIn::os_services(address, true, true).await?;
+        let _direct = StandIn::os_services(place, true, true)?;
         app.next(|event| match event {
             UserEvent::SessionEnded => Some(()),
             UserEvent::Session { way, .. } => {
@@ -2129,7 +2184,7 @@ mod tests {
     async fn a_computer_is_left_with_all_its_peers() -> googletest::Result<()> {
         for (shows_picture, watched) in [(true, false), (false, false), (false, true)] {
             let mut jetkvm = StandIn::jetkvm().await?;
-            let mut direct = StandIn::os_services(reserved_address(), shows_picture, true).await?;
+            let mut direct = StandIn::os_services(anywhere().await?, shows_picture, true)?;
             let mut app = App::connect(jetkvm.address, Some(direct.address))?;
             app.outlet.watched.send_replace(watched);
             // Without a picture, the direct one waits for that, and so does its decoder.
@@ -2145,19 +2200,25 @@ mod tests {
             app.takes_input().await?;
             press(&session, SHIFT);
             used.sees(&Seen::Key(SHIFT)).await?;
+            if way == Way::Direct && app.jetkvm_stood_in {
+                // It was left for the direct way, and then stands by anew.
+                jetkvm.sees(&Seen::Left).await?;
+                jetkvm.sees(&Seen::Viewer).await?;
+            }
+            let used = if shows_picture {
+                &mut direct
+            } else {
+                &mut jetkvm
+            };
 
             app.leave().await?;
             // What the user presses now is meant for the next computer.
             press(&session, FREEZE);
             used.sees(&Seen::Released).await?;
             for left in [&mut jetkvm, &mut direct] {
-                loop {
-                    left.sees(&Seen::Left).await?;
-                    let again = tokio::time::timeout(Duration::from_millis(700), left.next()).await;
-                    let Ok(again) = again else { break };
-                    // The JetKVM was in use before the direct way, and then stood by anew.
-                    expect_that!((way, again?), eq(&(Way::Direct, Seen::Viewer)));
-                }
+                left.sees(&Seen::Left).await?;
+                let again = tokio::time::timeout(Duration::from_millis(700), left.next()).await;
+                expect_that!(again.is_err(), eq(true), "{shows_picture} {watched}");
             }
         }
         Ok(())
@@ -2168,7 +2229,7 @@ mod tests {
     #[tokio::test]
     async fn a_computer_is_left_before_it_answers() -> googletest::Result<()> {
         // Somebody accepts and never answers, asks for a password, and does not listen at all.
-        let silent = tokio::net::TcpListener::bind(reserved_address()).await?;
+        let silent = anywhere().await?;
         let app = App::connect(silent.local_addr()?, None)?;
         let _asked = within(silent.accept()).await??;
         let mut told = app.leave().await?;
@@ -2185,9 +2246,7 @@ mod tests {
         let _prompt = app.next(question).await?;
         app.leave().await?;
 
-        // The port is taken, so no other test gets it, and refuses every connection.
-        let unused = tokio::net::TcpSocket::new_v4()?;
-        unused.bind(reserved_address())?;
+        let unused = vacant_place()?;
         let mut app = App::connect(unused.local_addr()?, None)?;
         app.next(|event| match event {
             UserEvent::Status(_, Status::Connecting { failure }) => failure,
@@ -2254,7 +2313,7 @@ mod tests {
             ))
         };
         let mut jetkvm = StandIn::jetkvm().await?;
-        let mut direct = StandIn::os_services(reserved_address(), false, true).await?;
+        let mut direct = StandIn::os_services(anywhere().await?, false, true)?;
         let before = open()?;
         for _ in 0..20 {
             let mut app = App::connect(jetkvm.address, Some(direct.address))?;
@@ -2286,8 +2345,8 @@ mod tests {
     #[tokio::test]
     async fn the_jetkvm_stands_in_for_a_frozen_computer() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::os_services(reserved_address(), true, true).await?;
-        let mut app = App::connect(jetkvm.address, Some(direct.address))?;
+        let direct = StandIn::os_services(anywhere().await?, true, true)?;
+        let mut app = App::impatient(jetkvm.address, Some(direct.address))?;
 
         let session = app.session(Way::Direct).await?;
         press(&session, FREEZE);
@@ -2315,7 +2374,7 @@ mod tests {
     async fn the_user_chooses_the_jetkvm() -> googletest::Result<()> {
         for ready in [true, false] {
             let jetkvm = StandIn::jetkvm().await?;
-            let mut direct = StandIn::os_services(reserved_address(), ready, true).await?;
+            let mut direct = StandIn::os_services(anywhere().await?, ready, true)?;
             let mut app = App::connect(jetkvm.address, Some(direct.address))?;
             app.session(if ready { Way::Direct } else { Way::JetKvm })
                 .await?;
@@ -2429,14 +2488,13 @@ mod tests {
         );
         expect_that!(reason, eq(expected));
 
-        direct.stop().await;
+        let place = direct.stop().await?;
         let updated = DeviceOptions {
-            address,
             computer: Some(os_services()),
             version: "1.1.0".into(),
             ..DeviceOptions::default()
         };
-        let _updated = StandIn::with_options(updated, report(true, true)).await?;
+        let _updated = StandIn::with_options(place, updated, report(true, true))?;
         app.session(Way::Direct).await?;
         Ok(())
     }
@@ -2517,7 +2575,7 @@ mod tests {
                 h265: true,
                 h264: true,
             },
-            video_from_computer: false,
+            video_from_computer: None,
             cipher: Cipher::default(),
             login: None,
             statistics: false,
@@ -2929,7 +2987,7 @@ mod tests {
     impl Relay {
         /// Passes on all to `target` but the connection of the number that it `drops`.
         async fn start(target: SocketAddr, drops: Option<u32>) -> googletest::Result<Self> {
-            let listener = tokio::net::TcpListener::bind(reserved_address()).await?;
+            let listener = anywhere().await?;
             let address = listener.local_addr()?;
             let seen = Arc::<AtomicU32>::default();
             let mut running = JoinSet::new();
@@ -2996,7 +3054,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_lasts_until_the_user_wants_the_jetkvm() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::locked(reserved_address(), "open sesame").await?;
+        let direct = StandIn::locked(anywhere().await?, "open sesame")?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
         expect_that!(enter(&mut app, "open says me").await?, eq(false));
         let Pending { request, answer } = app.next(asked).await?;
@@ -3009,9 +3067,9 @@ mod tests {
         answer.or_fail()?.send(right).ok();
         unasked(&mut app, Way::Direct).await?;
 
-        let address = direct.stop();
+        let place = direct.stop().await?;
         unasked(&mut app, Way::JetKvm).await?;
-        let _direct = StandIn::locked(address, "open sesame").await?;
+        let _direct = StandIn::locked(place, "open sesame")?;
         unasked(&mut app, Way::Direct).await?;
 
         app.preference.send_replace(Preference::JetKvm);
@@ -3036,13 +3094,13 @@ mod tests {
     #[tokio::test]
     async fn a_changed_password_waits_for_the_user() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::locked(reserved_address(), "open sesame").await?;
+        let direct = StandIn::locked(anywhere().await?, "open sesame")?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
         enter(&mut app, "open sesame").await?;
         unasked(&mut app, Way::Direct).await?;
-        let address = direct.stop();
+        let place = direct.stop().await?;
         unasked(&mut app, Way::JetKvm).await?;
-        let _direct = StandIn::locked(address, "open says me").await?;
+        let _direct = StandIn::locked(place, "open says me")?;
         let status = app.next(asked_or_stopped).await?;
         let Status::Stopped { why, reconnect } = status else {
             return fail!("expected it to stop, not {status:?}");
@@ -3121,21 +3179,20 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn no_question_interrupts_a_password() -> googletest::Result<()> {
-        let locked_jetkvm = async |address| {
+        let locked_jetkvm = |place| {
             let options = DeviceOptions {
-                address,
                 password: Some("of the JetKVM".into()),
                 ..DeviceOptions::default()
             };
-            StandIn::with_options(options, json!({"ready": true, "source": "physical"})).await
+            StandIn::with_options(place, options, json!({"ready": true, "source": "physical"}))
         };
-        let direct = StandIn::locked(reserved_address(), "open sesame").await?;
+        let direct = StandIn::locked(anywhere().await?, "open sesame")?;
         let direct_asks = |connections: &Connections| {
             matches!(connections.status(Way::Direct), Status::Asking(_))
         };
 
         // The user chose the JetKVM, has begun with its password, and wants the direct way after all.
-        let jetkvm = locked_jetkvm(reserved_address()).await?;
+        let jetkvm = locked_jetkvm(anywhere().await?)?;
         let app = App::connect(jetkvm.address, Some(direct.address))?;
         app.preference.send_replace(Preference::JetKvm);
         let mut screen = Screen::new(app);
@@ -3162,11 +3219,11 @@ mod tests {
         screen.app.leave().await?;
 
         // The JetKVM asks while the user enters the password of the computer.
-        let address = StandIn::jetkvm().await?.stop();
-        let mut screen = Screen::new(App::connect(address, Some(direct.address))?);
+        let place = vacant_place()?;
+        let mut screen = Screen::new(App::connect(place.local_addr()?, Some(direct.address))?);
         screen.until(direct_asks).await?;
         screen.type_in("open ");
-        let _jetkvm = locked_jetkvm(address).await?;
+        let _jetkvm = locked_jetkvm(place.listen(16)?)?;
         let jetkvm_asks = |connections: &Connections| {
             matches!(
                 connections.status(Way::JetKvm),
@@ -3187,13 +3244,13 @@ mod tests {
     #[tokio::test]
     async fn a_locked_computer_waits_for_the_user() -> googletest::Result<()> {
         let jetkvm = StandIn::jetkvm().await?;
-        let direct = StandIn::os_services(reserved_address(), true, true).await?;
+        let direct = StandIn::os_services(anywhere().await?, true, true)?;
         let relay = Relay::start(direct.address, None).await?;
         let mut app = App::connect(jetkvm.address, Some(relay.address))?;
         unasked(&mut app, Way::Direct).await?;
-        let address = direct.stop();
+        let place = direct.stop().await?;
         unasked(&mut app, Way::JetKvm).await?;
-        let _direct = StandIn::locked(address, "open sesame").await?;
+        let _direct = StandIn::locked(place, "open sesame")?;
         let stopped = |event| match event {
             UserEvent::Status(
                 Way::Direct,
@@ -3309,7 +3366,7 @@ mod tests {
     async fn a_password_belongs_to_one_computer() -> googletest::Result<()> {
         let data = tempfile::tempdir()?;
         let keyring = Keyring::for_test(data.path(), Vec::new());
-        let start = async |address, key: Arc<KeyPair>| -> googletest::Result<_> {
+        let start = |place, key: Arc<KeyPair>| -> googletest::Result<_> {
             let code = Code::random();
             let computer = Computer {
                 key,
@@ -3318,11 +3375,10 @@ mod tests {
                 ..locked_computer("open sesame")?
             };
             let options = DeviceOptions {
-                address,
                 computer: Some(computer),
                 ..DeviceOptions::default()
             };
-            Ok((Device::start(options).await?, code))
+            Ok((Device::listen(place, options)?, code))
         };
         let pair = async |app: &mut App, code: Code| -> googletest::Result<()> {
             let Pending { request, answer } = app.next(asked).await?;
@@ -3334,7 +3390,7 @@ mod tests {
             answer.or_fail()?.send(Decision::Paired(paired.key)).ok();
             Ok(())
         };
-        let (device, code) = start(reserved_address(), Arc::clone(&KEY)).await?;
+        let (device, code) = start(anywhere().await?, Arc::clone(&KEY))?;
         let address = device.address();
         let route = Route {
             name: "office".into(),
@@ -3351,8 +3407,8 @@ mod tests {
         enter(&mut app, "open sesame").await?;
         unasked(&mut app, Way::JetKvm).await?;
 
-        device.stop().await;
-        let (_device, code) = start(address, Arc::new(KeyPair::generate())).await?;
+        let place = device.stop().await?;
+        let (_device, code) = start(place, Arc::new(KeyPair::generate()))?;
         let reconnect = app.next(|event| match event {
             UserEvent::Status(_, Status::Stopped { reconnect, .. }) => reconnect,
             _ => None,
@@ -3402,18 +3458,16 @@ mod tests {
         within(device.accept()).await?.or_fail()?;
 
         // The same computer as before, whose owner has removed every viewer
-        let at = device.address();
-        device.stop().await;
+        let place = device.stop().await?;
         let computer = Computer {
             viewers: Some(HashMap::new()),
             ..os_services()
         };
         let options = DeviceOptions {
-            address: at,
             computer: Some(computer),
             ..DeviceOptions::default()
         };
-        let _device = Device::start(options).await?;
+        let _device = Device::listen(place, options)?;
         let (why, reconnect) = app
             .next(|event| match event {
                 UserEvent::Status(_, Status::Stopped { why, reconnect }) => Some((why, reconnect)),
@@ -3480,19 +3534,18 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn another_computer_at_an_old_address_asks_nothing() -> googletest::Result<()> {
-        let start = |address, key| {
-            Device::start(DeviceOptions {
-                address,
+        let start = |place, key| {
+            let options = DeviceOptions {
                 computer: Some(Computer {
                     key,
                     ..Computer::default()
                 }),
                 ..DeviceOptions::default()
-            })
+            };
+            Device::listen(place, options)
         };
-        let another = start(reserved_address(), Arc::new(KeyPair::generate())).await?;
-        let mut device = start(reserved_address(), Arc::clone(&KEY)).await?;
-        let at = device.address();
+        let another = start(anywhere().await?, Arc::new(KeyPair::generate()))?;
+        let mut device = start(anywhere().await?, Arc::clone(&KEY))?;
         let addresses = [&another, &device].map(|device| Endpoint::from(device.address()).into());
         let data = tempfile::tempdir()?;
         let keyring = Keyring::for_test(data.path(), vec![KEY.public()]);
@@ -3511,7 +3564,7 @@ mod tests {
         app.next(|event| matches!(event, UserEvent::Session { .. }).then_some(()))
             .await?;
 
-        device.stop().await;
+        let place = refusing(device.stop().await?)?;
         // Each failure shows until the next attempt has ended, so the third is that of an attempt.
         let mut last = None;
         for _ in 0..3 {
@@ -3524,7 +3577,7 @@ mod tests {
             expect_that!(last, some(anything()));
         }
         expect_true!(last.is_some_and(|setback| setback.is_unanswered));
-        let mut device = start(at, Arc::clone(&KEY)).await?;
+        let mut device = start(place.listen(16)?, Arc::clone(&KEY))?;
         within(device.accept()).await?.or_fail()?;
         Ok(())
     }
@@ -3558,7 +3611,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_file_keeps_the_jetkvm_ready() -> googletest::Result<()> {
         let (mut jetkvm, file) = locked_device("open sesame").await?;
-        let direct = StandIn::os_services(reserved_address(), true, true).await?;
+        let direct = StandIn::os_services(anywhere().await?, true, true)?;
         let mut app = App::connect_to(
             jetkvm.address().to_string().parse()?,
             Some(direct.address),
@@ -3568,7 +3621,7 @@ mod tests {
         within(jetkvm.accept()).await?.or_fail()?.expire_login();
         let _standing_by = within(jetkvm.accept()).await?.or_fail()?;
 
-        direct.stop();
+        direct.stop().await?;
         app.session(Way::JetKvm).await?;
         Ok(())
     }
@@ -3654,14 +3707,14 @@ mod tests {
             ..DeviceOptions::default()
         };
         let device = Device::start(options).await?;
-        let other = StandIn::jetkvm().await?.stop();
-        let ports = [device.address().port(), other.port()];
+        let other = vacant_place()?;
+        let ports = [device.address().port(), other.local_addr()?.port()];
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, ports);
         let mut app = App::connect_to(address, None, None)?;
         let (_, password) = app.next(question).await?;
 
-        device.stop().await;
-        let mut computer = StandIn::os_services(other, true, true).await?;
+        device.stop().await?;
+        let mut computer = StandIn::os_services(other.listen(16)?, true, true)?;
         expect_that!(
             password
                 .or_fail()?
@@ -3686,7 +3739,7 @@ mod tests {
         let mut state = report(false, false);
         state["guestPower"] = json!({"mac": null});
         state["guestCreditTerminal"] = json!(true);
-        let mut computer = StandIn::start(reserved_address(), true, state).await?;
+        let mut computer = StandIn::start(anywhere().await?, true, state)?;
         let mut app = App::connect(computer.address, None)?;
         let session = app.session(Way::JetKvm).await?;
         let mut states = session.device_state();
@@ -3710,7 +3763,7 @@ mod tests {
     async fn a_computer_alone_has_no_hardware() -> googletest::Result<()> {
         for alone in [true, false] {
             let device = if alone {
-                StandIn::os_services(reserved_address(), true, true).await?
+                StandIn::os_services(anywhere().await?, true, true)?
             } else {
                 StandIn::jetkvm().await?
             };
@@ -3891,7 +3944,7 @@ mod tests {
     /// The JetKVM has no picture, so each that is decoded is one of OS Services.
     async fn beside_a_jetkvm() -> googletest::Result<(StandIn, App, Device, Viewer)> {
         let no_signal = json!({"ready": false, "error": "no_signal"});
-        let jetkvm = StandIn::start(reserved_address(), false, no_signal).await?;
+        let jetkvm = StandIn::start(anywhere().await?, false, no_signal)?;
         let options = DeviceOptions {
             computer: Some(os_services()),
             ..DeviceOptions::default()
@@ -4060,7 +4113,7 @@ mod tests {
         let data = tempfile::tempdir()?;
         let route = App::route(Endpoint::from(computer.address()).into(), None, &data);
         let outlet = Outlet::new(Some(recorder.feed()));
-        let mut app = App::hand_over(route, data, outlet);
+        let mut app = App::set_up(route, data, outlet, STEP_LIMIT);
 
         let mut viewer = within(computer.accept()).await?.or_fail()?;
         app.session(Way::JetKvm).await?;
@@ -4376,7 +4429,7 @@ mod tests {
             }
         }
         let mut jetkvm = Device::start(DeviceOptions::default()).await?;
-        let direct = StandIn::os_services(reserved_address(), true, true).await?;
+        let direct = StandIn::os_services(anywhere().await?, true, true)?;
         let mut app = App::connect(jetkvm.address(), Some(direct.address))?;
         app.session(Way::Direct).await?;
         let paused = within(async {
@@ -4390,7 +4443,7 @@ mod tests {
         });
         let (mut viewer, paused) = paused.await?.or_fail()?;
         expect_that!(paused.params()["paused"], eq(true));
-        direct.stop();
+        direct.stop().await?;
         // The app gives up on an answer after 15 seconds, for which the video must not wait.
         let goes_on = tokio::time::timeout(Duration::from_secs(10), pause(&mut viewer));
         let goes_on = goes_on.await?.or_fail()?;
@@ -4402,8 +4455,8 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn a_frozen_computer_alone_is_given_up() -> googletest::Result<()> {
-        let computer = StandIn::os_services(reserved_address(), true, true).await?;
-        let mut app = App::connect(computer.address, None)?;
+        let computer = StandIn::os_services(anywhere().await?, true, true)?;
+        let mut app = App::impatient(computer.address, None)?;
         let session = app.session(Way::JetKvm).await?;
         app.takes_input().await?;
         press(&session, FREEZE);

@@ -136,10 +136,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 ///
 /// It always has something to say, as it reports on its video four times a second even when there is
 /// none.
-const SILENCE_LIMIT: Duration = Duration::from_secs(2);
-
-/// How long the last look for a word of a silent computer takes, which is enough for one that is there.
-const LAST_LOOK: Duration = Duration::from_millis(10);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a graceful close waits for the releasing HID reports to flush through SCTP.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
@@ -223,10 +220,10 @@ pub struct SessionOptions {
     /// The codecs to offer.
     pub codecs: VideoCodecs,
     /// Whether to take video from a computer that OS Services itself serves, which captures its
-    /// screen for that; without it, the offer to one has no video at all.
+    /// screen for that, and how long it may be silent then, such as [`SILENCE_LIMIT`].
     ///
-    /// The offer to a JetKVM always has it.
-    pub video_from_computer: bool,
+    /// Without it, the offer to one has no video at all, and the offer to a JetKVM always has it.
+    pub video_from_computer: Option<Duration>,
     /// The weakest encryption to take.
     pub cipher: Cipher,
     /// The login for a device with a password, from [`login`](crate::auth::login).
@@ -635,6 +632,16 @@ impl Setup {
         }
     }
 
+    /// The deadline of an introduction, where the connection and the handshake ended at these times.
+    ///
+    /// OS Services counts from the connection on, so where that has to answer, more would be in vain.
+    fn of_introduction(expected: &Expected, connected: Instant, shook_hands: Instant) -> Self {
+        match expected {
+            Expected::Computer(_) => Self::since(connected),
+            Expected::Any | Expected::JetKvm => Self::since(shook_hands),
+        }
+    }
+
     /// Gives the next step the whole time.
     fn advance(&mut self) {
         *self = Self::since(Instant::now());
@@ -746,8 +753,9 @@ impl Session {
             events,
             tap: options.tap.clone(),
             // Without video, as for a shell alone, OS Services has nothing to report on.
-            silence_limit: (kind == Kind::Computer && options.video_from_computer)
-                .then_some(SILENCE_LIMIT),
+            silence_limit: options
+                .video_from_computer
+                .filter(|_| kind == Kind::Computer),
             heard: Instant::now(),
             tapped: false,
         };
@@ -1310,14 +1318,13 @@ impl Peer {
                         )))
                     } else if silence_deadline.is_some_and(|deadline| deadline <= now) {
                         // After a time in which this task did not run, what arrived meanwhile
-                        // still waits in the socket, or is about to come from a computer that
-                        // stood still as well.
-                        match tokio::time::timeout(LAST_LOOK, udp.recv_from(buffer)).await {
-                            Ok(Ok((length, source))) => {
+                        // still waits in the socket.
+                        match udp.try_recv_from(buffer) {
+                            Ok((length, source)) => {
                                 self.handle_udp(buffer, length, source);
                                 Ok(())
                             }
-                            _ => Err(CloseReason::Disconnected(
+                            Err(_) => Err(CloseReason::Disconnected(
                                 "nothing arrives from it any more".into(),
                             )),
                         }
@@ -2296,7 +2303,7 @@ async fn join(
     let bound = bind_media_socket(local_ip).await;
     let (udp, local_address) = bound.map_err(ConnectError::Socket)?;
     let mut rtc = peer_connection(options, kind, audio.is_some(), local_address)?;
-    let takes_video = kind == Kind::JetKvm || options.video_from_computer;
+    let takes_video = kind == Kind::JetKvm || options.video_from_computer.is_some();
     let Some(Offer {
         video_mid,
         audio,
@@ -2357,24 +2364,20 @@ async fn open_at(
         stream.map_err(ConnectError::Connect)
     };
     let stream = setup.step(stream).await?;
-    // OS Services counts from here too.
-    let for_computer = Setup::since(Instant::now());
-    let is_computer = matches!(expected, Expected::Computer(_));
-    if is_computer {
-        setup = for_computer;
+    let connected = Instant::now();
+    if matches!(expected, Expected::Computer(_)) {
+        setup = Setup::since(connected);
     }
     // The WebSocket handshake's future is large and runs once, so it lives on the heap
     // instead of in every caller's future.
     let mut socket = setup
         .step(Box::pin(open_signaling(stream, &device, login)))
         .await?;
-    if !is_computer {
-        setup.advance();
-    }
+    setup = Setup::of_introduction(&expected, connected, Instant::now());
     let (first, kind) = setup.step(introduction(&mut socket)).await?;
     match kind {
         Kind::JetKvm => setup.advance(),
-        Kind::Computer => setup = for_computer,
+        Kind::Computer => setup = Setup::since(connected),
     }
     Ok(Opened {
         address: address.clone(),
@@ -2476,7 +2479,7 @@ mod tests {
     use dimpl::crypto::Dtls12CipherSuite;
     use futures_util::future::join_all;
     use googletest::prelude::*;
-    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, reserved_address};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
     use jetkvm_desktop_pairing::service::{Checked, Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
@@ -2485,8 +2488,7 @@ mod tests {
     use str0m::RtcConfig;
     use str0m::crypto::dtls::SrtpProfile;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-    use tokio::task::JoinHandle;
+    use tokio::net::{TcpListener, TcpSocket};
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -2611,7 +2613,7 @@ mod tests {
                 h265: true,
                 h264: true,
             },
-            video_from_computer: true,
+            video_from_computer: Some(SILENCE_LIMIT),
             cipher: Cipher::default(),
             login,
             statistics: false,
@@ -2624,16 +2626,21 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn a_password_goes_to_the_device_that_asks() -> googletest::Result<()> {
-        let start = async |port, password: &str| {
+        let start = |place: TcpSocket, password: &str| {
             let options = DeviceOptions {
-                address: (Ipv4Addr::LOCALHOST, port).into(),
                 password: Some(password.into()),
                 ..DeviceOptions::default()
             };
-            Device::start(options).await
+            Device::listen(place.listen(16)?, options)
         };
-        // Two free ports take the place of those where every device is.
-        let (port, other_port) = (reserved_address().port(), reserved_address().port());
+        // Two ports take the place of those where every device is, and refuse connections until then.
+        let place = || -> std::io::Result<(TcpSocket, u16)> {
+            let socket = TcpSocket::new_v4()?;
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+            let port = socket.local_addr()?.port();
+            Ok((socket, port))
+        };
+        let ((place_of_one, port), (place_of_other, other_port)) = (place()?, place()?);
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
         let connect = async |address: DeviceAddress, login: Option<Login>| {
             let (video, _) = std::sync::mpsc::sync_channel(1);
@@ -2645,20 +2652,20 @@ mod tests {
         expect_that!(missing, some(matches_pattern!(ConnectError::NotFound(_))));
 
         // It starts, and asks for the password
-        let mut device = start(port, "open sesame").await?;
+        let mut device = start(place_of_one, "open sesame")?;
         let asked = connect(address.clone(), None).await.err();
         let Some(ConnectError::PasswordRequired { device: asking }) = asked else {
             return fail!("expected to be asked for the password and got {asked:?}");
         };
 
         // Another one answers too before the user has typed it
-        let other = start(other_port, "another").await?;
+        let other = start(place_of_other, "another")?;
         let login = auth::login(&asking, "open sesame").await?;
         let (_session, _events) = connect(asking.into(), Some(login.clone())).await?;
         expect_that!(device.accept().await, some(anything()));
 
         // Only the other one is left, whose own first login has the same cookie
-        device.stop().await;
+        device.stop().await?;
         let asking = Endpoint::from(other.address());
         auth::login(&asking, "another").await?;
         let asked = connect(address, Some(login)).await.err();
@@ -2820,50 +2827,21 @@ mod tests {
     }
 
     /// Where a computer has to be, its time covers the introduction too, however long the handshake took.
-    /// Anything else has all of the time for its introduction.
-    ///
-    /// So of two that connect one after the other, and get through their handshakes in that order too, the
-    /// second one is given up first if only that has to be a computer.
     #[gtest]
-    #[tokio::test]
-    async fn a_silent_computer_has_no_more_time_than_a_quick_one() -> googletest::Result<()> {
-        /// Connects to a stand-in, and returns what that is asked for signaling with.
-        async fn begin(
-            expected: Expected,
-        ) -> googletest::Result<(JoinHandle<Result<Opened, ConnectError>>, TcpStream)> {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let address = DeviceAddress::from(Endpoint::from(listener.local_addr()?));
-            let opens = tokio::spawn(async move { open_at(&address, expected, None).await });
-            let (stream, _) = listener.accept().await?;
-            // The time for a computer runs once this is there.
-            stream.readable().await?;
-            Ok((opens, stream))
-        }
-
-        // Tells the deadlines apart, which are as far from each other at least.
-        let apart = || tokio::time::sleep(Duration::from_millis(100));
-        let (any, stream) = begin(Expected::Any).await?;
-        apart().await;
-        let (computer, to_computer) = begin(Expected::Computer(None)).await?;
-        apart().await;
-        let mut first = tokio_tungstenite::accept_async(stream).await?;
-        // The viewer answers only once it waits for the introduction.
-        first.send(Message::Ping(tungstenite::Bytes::new())).await?;
-        let waits = first.next().await.or_fail()??;
-        expect_that!(waits.is_pong(), eq(true));
-        apart().await;
-        let _second = tokio_tungstenite::accept_async(to_computer).await?;
-
-        let given_up = tokio::select! {
-            biased;
-            given_up = computer => given_up?,
-            _ = any => return fail!("the computer had more time"),
+    fn a_silent_computer_has_no_more_time_than_a_quick_one() {
+        let connected = Instant::now();
+        let shook_hands = connected + Duration::from_secs(3);
+        let after_connection = |expected| {
+            Setup::of_introduction(&expected, connected, shook_hands).deadline - connected
         };
         expect_that!(
-            given_up.err(),
-            some(matches_pattern!(ConnectError::Timeout))
+            after_connection(Expected::Computer(None)),
+            eq(SETUP_STEP_TIMEOUT)
         );
-        Ok(())
+        expect_that!(
+            after_connection(Expected::Any),
+            eq(SETUP_STEP_TIMEOUT + Duration::from_secs(3))
+        );
     }
 
     /// What a client offered a device.
@@ -2924,7 +2902,7 @@ mod tests {
         };
         let mut options = SessionOptions {
             acquaintance,
-            video_from_computer,
+            video_from_computer: video_from_computer.then_some(SILENCE_LIMIT),
             ..options(address.parse()?, None)
         };
         let (video, _frames) = std::sync::mpsc::sync_channel(1);
