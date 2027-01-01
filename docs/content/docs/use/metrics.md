@@ -25,6 +25,9 @@ The line below it uses the same readings.
 The bar has the average (**avg**) of each part over the last 30 seconds, so its numbers can add up to another one.
 The longer a part of the bar, the larger its share.
 
+The number and the bar are of the pictures that you see now.
+When the picture begins to come from elsewhere, as from HDMI instead of OS Services or over the other connection, and when it comes back after the screen was off or the window was hidden, they start anew and the graph has a gap.
+
 Each change counts once, when its picture is first drawn here.
 A screen that stands still is sent again and again, but these pictures say nothing new, so the numbers and the graph stay at the last change.
 Until something changes there for the first time after you connect, there is no latency to show.
@@ -32,20 +35,18 @@ This needs a direct connection or a JetKVM with an OS Services newer than 1.1.0 
 
 ### What the latency leaves out
 
-No program can measure these, so add them for what you feel:
+The viewer cannot measure these, so add them for what you feel:
 
 | What | How much |
 |---|---|
 | Your desktop, which puts the windows together before they show, except in full screen where it lets the viewer draw alone | about 8 to 25 ms at 60 Hz |
 | Your monitor: waiting for its next refresh, and then changing its pixels | about 5 to 25 ms at 60 Hz, less with a faster one |
-| Your keys and mouse on their way, and the program there that answers them | the way back is half of the round trip |
+| Your keys and mouse on their way, and the program there that answers them | half of the round trip, and what the program needs |
 | The refresh of a computer with Wayland and an NVIDIA card, whose screen OS Services reads at its own pace | up to 17 ms |
 
 The time in the network is an estimate, as the two computers share no clock: a free way counts as half of the shortest round trip, and a picture that took longer counts as much longer.
 Where the way there and the way back differ, it is wrong by half of the difference.
 
-Both are of the pictures that you see now.
-When the picture begins to come from elsewhere, as from HDMI instead of OS Services or over the other connection, and when it comes back after the screen was off, they start anew and the graph has a gap.
 The viewer needs both a picture and a round trip to show the latency.
 
 When the other computer or the JetKVM reports that it has no picture, **No signal** or **No picture** appears in red.
