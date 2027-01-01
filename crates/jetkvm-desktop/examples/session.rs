@@ -933,8 +933,7 @@ impl Viewer {
             .renderer
             .prepare(device, queue, &mut encoder, whole, scaling, 0.0);
         if let Some(prepared) = prepared {
-            let mut pass = target.pass(&mut encoder, None);
-            self.renderer.draw(&mut pass, &prepared);
+            prepared.draw(&mut target.pass(&mut encoder, None));
         }
         let pixels = target.pixels(&self.gpu, encoder)?;
         self.picture = Some(target);

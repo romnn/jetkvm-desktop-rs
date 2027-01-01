@@ -128,15 +128,18 @@ fn scaled(plane: texture_2d<f32>, mapped: Mapping) -> vec4<f32> {
         return textureSampleLevel(plane, picture_sampler, position / mapped.size, 0.0);
     }
     var sum = vec4<f32>(0.0);
+    var total = 0.0;
     for (var row = 0u; row < vertical.taps; row++) {
         let y = area_tap(vertical, row);
         for (var column = 0u; column < horizontal.taps; column++) {
             let x = area_tap(horizontal, column);
             let position = vec2<f32>(x.position, y.position) / mapped.size;
-            sum += textureSampleLevel(plane, picture_sampler, position, 0.0) * x.weight * y.weight;
+            let weight = x.weight * y.weight;
+            sum += textureSampleLevel(plane, picture_sampler, position, 0.0) * weight;
+            total += weight;
         }
     }
-    return sum / (mapped.footprint.x * mapped.footprint.y);
+    return sum / total;
 }
 
 // Returns where the output pixel at `uv` lies on the luma plane, from how far `uv` moves

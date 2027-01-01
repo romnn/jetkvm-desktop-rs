@@ -26,13 +26,14 @@ on a GTX 1080, most of a refresh at 60 Hz, and keep the card at its power limit.
 - **Bilinear and area take that one pass.**
   They read so few texels that a second one would cost more than it saves.
 - **Bicubic and Lanczos take one before it.**
-  The first pass scales the picture across to the width that it is drawn at, and the second scales that down.
+  The first pass scales the picture across, to the width that it is drawn at; the second scales it vertically
+  and converts it to RGB.
   Both go into the one submission of the frame, so nothing waits in between.
 - **The app computes the weights, once for each size.**
-  All pixels of a column weigh the same columns of the picture alike, and all of a row the same rows.
+  Each column of the window shares one set of horizontal weights, and each row one set of vertical ones.
   `filter.rs` writes the taps of each into a small texture, which the passes read, and keeps it until the
-  picture, the size or the algorithm changes.
-  One pair of passes so draws every such kernel, and a new one needs no shader.
+  picture, the size or the algorithm changes; `bilinear` and `area` free it and the texture below.
+  So one pair of passes draws every such kernel, and a new one needs no shader.
 - **The texture between the passes is `Rgba16Sint`.**
   Every device that `wgpu` opens can draw into it, unlike into floats of 16 bits with OpenGL ES.
   Each texel holds two rows of luma and the row of blue and red chroma that they share, so one pass and one

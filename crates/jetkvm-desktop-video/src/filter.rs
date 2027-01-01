@@ -1,8 +1,8 @@
 //! The weights and the texture with which bicubic and Lanczos scale the picture in two passes, first
 //! across and then down.
 //!
-//! All pixels of a column of the window weigh the same columns of the picture alike, and all of a row
-//! the same rows, so the weights are computed once, here, and not again for each pixel.
+//! Each column of the window shares one set of horizontal weights, and each row one set of vertical
+//! ones, so they are computed once, here, and not again for each pixel.
 //! See [ADR 12](../../../adr/0012-scaling-algorithms-chosen-by-the-user.md).
 
 use std::ops::Range;
@@ -145,64 +145,78 @@ impl Axis {
 /// What the shader reads for one tap, in the order that its entry points say.
 type Tap = [f32; 4];
 
+/// Returns the `count` taps that `taps` gives each of `pixels`, as the rows of a texture hold them: the
+/// first tap of every pixel, then the second of every pixel, and so on.
+fn in_rows<T: Iterator<Item = Tap>>(
+    pixels: u32,
+    count: usize,
+    taps: impl Fn(u32) -> T,
+) -> Vec<Tap> {
+    let width = pixels as usize;
+    let mut texels = vec![Tap::default(); width * count];
+    for pixel in 0..pixels {
+        let column = texels.iter_mut().skip(pixel as usize).step_by(width);
+        for (texel, tap) in column.zip(taps(pixel)) {
+            *texel = tap;
+        }
+    }
+    texels
+}
+
+/// Returns how many texels the longest of `ranges` has.
+fn longest(ranges: impl Iterator<Item = Range<i64>>) -> usize {
+    ranges.map(Iterator::count).max().unwrap_or_default()
+}
+
+/// Returns `count` texels from the first of `range` on.
+fn from_first(range: Range<i64>, count: usize) -> Range<i64> {
+    range.start..range.start + i64::try_from(count).unwrap_or_default()
+}
+
 /// Returns the taps of each of `pixels` along a row: the column of the luma and its share, and the same
 /// of the chroma.
-fn taps_across(luma: &Axis, chroma: &Axis, pixels: u32) -> Vec<Vec<Tap>> {
-    let length = |range: Range<i64>| range.end - range.start;
-    let count = (0..pixels)
-        .map(|pixel| length(luma.reached(pixel)).max(length(chroma.reached(pixel))))
-        .max()
-        .unwrap_or_default();
-    let shares = |axis: &Axis, pixel| {
-        let first = axis.reached(pixel).start;
-        axis.shares(pixel, first..first + count)
-    };
-    (0..pixels)
-        .map(|pixel| {
-            shares(luma, pixel)
-                .into_iter()
-                .zip(shares(chroma, pixel))
-                .map(|((column, share), (chroma_column, chroma_share))| {
-                    tap([index(column), share, index(chroma_column), chroma_share])
-                })
-                .collect()
-        })
-        .collect()
+fn taps_across(luma: &Axis, chroma: &Axis, pixels: u32) -> Vec<Tap> {
+    let reached = |axis: &Axis| longest((0..pixels).map(|pixel| axis.reached(pixel)));
+    let count = reached(luma).max(reached(chroma));
+    let shares = |axis: &Axis, pixel| axis.shares(pixel, from_first(axis.reached(pixel), count));
+    in_rows(pixels, count, |pixel| {
+        shares(luma, pixel)
+            .into_iter()
+            .zip(shares(chroma, pixel))
+            .map(|((column, share), (chroma_column, chroma_share))| {
+                tap([index(column), share, index(chroma_column), chroma_share])
+            })
+    })
 }
 
 /// Returns the taps of each of `pixels` along a column: the row of the packed picture, and the shares of
 /// the two rows of luma and the one of chroma that it holds.
-fn taps_down(luma: &Axis, chroma: &Axis, pixels: u32) -> Vec<Vec<Tap>> {
+fn taps_down(luma: &Axis, chroma: &Axis, pixels: u32) -> Vec<Tap> {
     let rows = |pixel| {
         let (luma, chroma) = (luma.reached(pixel), chroma.reached(pixel));
-        luma.start.div_euclid(2).min(chroma.start)..(luma.end + 1).div_euclid(2).max(chroma.end)
+        let first = luma.start.div_euclid(2).min(chroma.start);
+        let end = (luma.end + 1).div_euclid(2).max(chroma.end);
+        first..end
     };
-    let count = (0..pixels)
-        .map(|pixel| rows(pixel).end - rows(pixel).start)
-        .max()
-        .unwrap_or_default();
-    (0..pixels)
-        .map(|pixel| {
-            let first = rows(pixel).start;
-            let luma = luma.shares(pixel, 2 * first..2 * (first + count));
-            let chroma = chroma.shares(pixel, first..first + count);
-            luma.as_chunks::<2>()
-                .0
-                .iter()
-                .zip(chroma)
-                .map(|(pair, (row, chroma_share))| {
-                    // Beyond an edge, both are the same row of the picture.
-                    let of = |parity| {
-                        pair.iter()
-                            .filter(|(row, _)| row % 2 == parity)
-                            .map(|(_, share)| share)
-                            .sum()
-                    };
-                    tap([index(row), of(0), of(1), chroma_share])
-                })
-                .collect()
+    let count = longest((0..pixels).map(rows));
+    in_rows(pixels, count, |pixel| {
+        let rows = from_first(rows(pixel), count);
+        let luma = luma.shares(pixel, 2 * rows.start..2 * rows.end);
+        let chroma = chroma.shares(pixel, rows);
+        let mut luma = luma.into_iter();
+        chroma.into_iter().map(move |(row, chroma_share)| {
+            // Clamping can put both weights in the same row of luma.
+            let (mut even, mut odd) = (0.0, 0.0);
+            for (luma_row, share) in luma.by_ref().take(2) {
+                *(if luma_row % 2 == 0 {
+                    &mut even
+                } else {
+                    &mut odd
+                }) += share;
+            }
+            tap([index(row), even, odd, chroma_share])
         })
-        .collect()
+    })
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a texel of a texture")]
@@ -301,6 +315,11 @@ impl Filter {
         self.plan.insert(plan)
     }
 
+    /// Frees what was made, as the picture is drawn without it now.
+    pub fn clear(&mut self) {
+        self.plan = None;
+    }
+
     /// Returns what the last [`Self::prepare`] did.
     pub fn plan(&self) -> Option<&Plan> {
         self.plan.as_ref()
@@ -360,36 +379,30 @@ impl Filter {
         });
         Plan {
             scaled,
-            across: self.upload(device, queue, &across),
+            across: self.upload(device, queue, columns, &across),
             between,
             packed,
-            down: self.upload(device, queue, &down),
+            down: self.upload(device, queue, rows, &down),
         }
     }
 
-    /// Writes the taps of each pixel into a column of a texture.
+    /// Puts `taps` into a texture of `pixels` columns.
     fn upload(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        taps: &[Vec<Tap>],
+        pixels: u32,
+        taps: &[Tap],
     ) -> wgpu::BindGroup {
-        let count = taps.first().map_or(0, Vec::len);
-        let texels: Vec<Tap> = (0..count)
-            .flat_map(|index| taps.iter().filter_map(move |taps| taps.get(index).copied()))
-            .collect();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "a tap for each pixel of a window, and a few dozen of them"
-        )]
-        let [width, height] = [taps.len(), count].map(|side| side as u32);
+        #[expect(clippy::cast_possible_truncation, reason = "a few dozen")]
+        let count = (taps.len() / pixels as usize) as u32;
         let texture = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("video weights"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: pixels,
+                    height: count,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -400,7 +413,7 @@ impl Filter {
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::default(),
-            bytemuck::cast_slice(&texels),
+            bytemuck::cast_slice(taps),
         );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video weights"),
@@ -438,6 +451,14 @@ mod tests {
         }
     }
 
+    /// Returns the taps of each pixel.
+    fn by_pixel(taps: &[Tap], pixels: u32) -> Vec<Vec<Tap>> {
+        let width = pixels as usize;
+        (0..width)
+            .map(|pixel| taps.iter().skip(pixel).step_by(width).copied().collect())
+            .collect()
+    }
+
     /// Whatever the sizes, each pixel weighs the luma and the chroma to one in both passes, and the taps
     /// name only rows and columns that there are, in an odd picture, one of a single texel, and one that
     /// shrinks beyond where the kernels stop widening.
@@ -451,7 +472,7 @@ mod tests {
                     let chroma = Axis::chroma(kernel, texels.into(), pixels, siting);
                     let context = format!("{kernel:?} {siting:?} {texels} to {pixels}");
                     let (columns, rows) = (f32::from(texels), f32::from(texels.div_ceil(2)));
-                    for taps in taps_across(&luma, &chroma, pixels) {
+                    for taps in by_pixel(&taps_across(&luma, &chroma, pixels), pixels) {
                         let (mut sum, mut chroma_sum) = (0.0, 0.0);
                         for [column, share, chroma_column, chroma_share] in taps {
                             assert!((0.0..columns).contains(&column), "{context}");
@@ -461,7 +482,7 @@ mod tests {
                         }
                         assert_that!([sum, chroma_sum], each(near(1.0, 1e-5)), "{context}");
                     }
-                    for taps in taps_down(&luma, &chroma, pixels) {
+                    for taps in by_pixel(&taps_down(&luma, &chroma, pixels), pixels) {
                         let (mut sum, mut chroma_sum) = (0.0, 0.0);
                         for [row, first, second, chroma_share] in taps {
                             assert!((0.0..rows).contains(&row), "{context}");

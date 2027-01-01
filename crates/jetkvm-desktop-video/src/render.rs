@@ -1,4 +1,4 @@
-//! The wgpu pass that draws a decoded frame.
+//! The wgpu passes that draw a decoded frame.
 //!
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! hands it each new frame, and records the draw into its own render pass.
@@ -181,19 +181,61 @@ pub struct VideoRenderer {
     packed: Vec<u8>,
 }
 
-/// How the next draw shows the picture, as [`VideoRenderer::prepare`] left it.
-#[must_use = "the passes before the one that draws are only worth it if that one comes"]
-pub struct Prepared {
+/// A draw of the picture, whose passes before the one into the window [`VideoRenderer::prepare`]
+/// recorded.
+#[must_use = "call draw with the pass into the window"]
+pub struct Prepared<'a> {
+    renderer: &'a VideoRenderer,
+    drawn: &'a Drawn,
     viewport: Viewport,
     scaling: Scaling,
     blurred: Option<Blurred>,
 }
 
-impl Prepared {
-    /// Whether some of the picture shows as it is.
-    fn shows_sharp(&self) -> bool {
-        self.blurred.as_ref().is_none_or(Blurred::shows_sharp)
+impl Prepared<'_> {
+    /// Draws the picture.
+    pub fn draw(self, pass: &mut wgpu::RenderPass<'_>) {
+        let Self {
+            renderer:
+                VideoRenderer {
+                    pipelines,
+                    filter,
+                    blur,
+                    ..
+                },
+            drawn,
+            viewport:
+                Viewport {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            scaling,
+            blurred,
+        } = self;
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        if shows_sharp(blurred.as_ref()) {
+            if scaling.kernel().is_none() {
+                pass.set_pipeline(pipelines.one_pass(drawn.layout(), scaling));
+                pass.set_bind_group(0, &drawn.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            } else if let Some(Plan { packed, down, .. }) = filter.plan() {
+                pass.set_pipeline(pipelines.down());
+                pass.set_bind_group(0, packed, &[]);
+                pass.set_bind_group(1, down, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        if let Some(blurred) = blurred {
+            blur.draw(pass, &blurred);
+        }
     }
+}
+
+/// Whether some of the picture shows as it is, with `blurred` over it.
+fn shows_sharp(blurred: Option<&Blurred>) -> bool {
+    blurred.is_none_or(Blurred::shows_sharp)
 }
 
 /// The pipelines that draw pictures, and what they are created from.
@@ -372,19 +414,20 @@ impl VideoRenderer {
         let started = std::thread::Builder::new()
             .name("shaders".into())
             .spawn(move || {
-                for scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
-                    for layout in [Layout::Nv12, Layout::Planar] {
-                        let Some(pipelines) = pipelines.upgrade() else {
-                            return;
-                        };
-                        if scaling.kernel().is_some() {
-                            pipelines.across(layout);
-                            pipelines.down();
-                        } else {
-                            pipelines.one_pass(layout, *scaling);
+                let create_all = || {
+                    for &scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
+                        for layout in [Layout::Nv12, Layout::Planar] {
+                            if scaling.kernel().is_some() {
+                                pipelines.upgrade()?.across(layout);
+                                pipelines.upgrade()?.down();
+                            } else {
+                                pipelines.upgrade()?.one_pass(layout, scaling);
+                            }
                         }
                     }
-                }
+                    Some(())
+                };
+                create_all();
             });
         started
             .inspect_err(|err| {
@@ -519,7 +562,7 @@ impl VideoRenderer {
         viewport: Viewport,
         scaling: Scaling,
         blur: f32,
-    ) -> Option<Prepared> {
+    ) -> Option<Prepared<'_>> {
         let drawn = self.drawn.as_ref().filter(|_| viewport.has_pixels())?;
         let blurred = if blur > 0.0 {
             {
@@ -534,12 +577,11 @@ impl VideoRenderer {
         } else {
             None
         };
-        let prepared = Prepared {
-            viewport,
-            scaling,
-            blurred,
-        };
-        if let Some(kernel) = scaling.kernel().filter(|_| prepared.shows_sharp()) {
+        let kernel = scaling.kernel();
+        if kernel.is_none() {
+            self.filter.clear();
+        }
+        if let Some(kernel) = kernel.filter(|_| shows_sharp(blurred.as_ref())) {
             let scaled = Scaled {
                 kernel,
                 picture: drawn.size,
@@ -567,36 +609,13 @@ impl VideoRenderer {
             pass.set_bind_group(1, across, &[]);
             pass.draw(0..3, 0..1);
         }
-        Some(prepared)
-    }
-
-    /// Draws the picture as the last [`Self::prepare`] left it, `prepared`.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, prepared: &Prepared) {
-        let Some(drawn) = &self.drawn else {
-            return;
-        };
-        let Viewport {
-            x,
-            y,
-            width,
-            height,
-        } = prepared.viewport;
-        pass.set_viewport(x, y, width, height, 0.0, 1.0);
-        if prepared.shows_sharp() {
-            if prepared.scaling.kernel().is_none() {
-                pass.set_pipeline(self.pipelines.one_pass(drawn.layout(), prepared.scaling));
-                pass.set_bind_group(0, &drawn.bind_group, &[]);
-                pass.draw(0..3, 0..1);
-            } else if let Some(Plan { packed, down, .. }) = self.filter.plan() {
-                pass.set_pipeline(self.pipelines.down());
-                pass.set_bind_group(0, packed, &[]);
-                pass.set_bind_group(1, down, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
-        if let Some(blurred) = &prepared.blurred {
-            self.blur.draw(pass, blurred);
-        }
+        Some(Prepared {
+            renderer: self,
+            drawn: self.drawn.as_ref()?,
+            viewport,
+            scaling,
+            blurred,
+        })
     }
 
     /// Binds `textures`, the planes of a picture, with the sampler and the conversion.
@@ -646,8 +665,6 @@ impl VideoRenderer {
 }
 
 impl Readers {
-    /// Creates what the pipelines that read pictures of `layout` share, of which those of the first of
-    /// two passes also read weights of `weights_layout`.
     fn new(device: &wgpu::Device, layout: Layout, weights_layout: &wgpu::BindGroupLayout) -> Self {
         let textures = layout
             .bindings()
@@ -1101,7 +1118,7 @@ mod tests {
         let prepared = renderer
             .prepare(device, queue, &mut encoder, viewport, scaling, blur)
             .expect("a picture and a pixel to draw it on");
-        renderer.draw(&mut target.pass(&mut encoder, None), &prepared);
+        prepared.draw(&mut target.pass(&mut encoder, None));
         target.pixels(gpu, encoder).expect("the target reads back")
     }
 
@@ -1374,9 +1391,7 @@ mod tests {
 
     /// A sharp luma edge, whose filtered values swing negative weights across it, matches a
     /// CPU reference of each algorithm's kernel at every pixel phase, shrunk as 3840 to 2560
-    /// pixels do and further, down to one pixel, and enlarged, along each axis: folding two
-    /// texels into one bilinear tap keeps the kernel exact, and area weighs every texel a
-    /// pixel covers.
+    /// pixels do and further, down to one pixel, and enlarged, along each axis.
     #[test]
     #[ignore = "draws on a GPU adapter"]
     fn edges_match_the_kernels() {
@@ -1713,6 +1728,8 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn the_blur_begins_at_the_sharp_picture() {
         const STEPS: u8 = 100;
+        // Shrunk, as the algorithms all draw the same one to one.
+        const TARGET: [u32; 2] = [1500, 47];
         let gpu = gpu();
         let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
@@ -1723,18 +1740,18 @@ mod tests {
         let picture = TestPicture::new(size, stripes, |_, _| [128, 128]);
         show(&gpu, &mut renderer, &picture, Layout::Nv12, FULL_RANGE);
         for &scaling in Scaling::all() {
-            let sharp = draw(&gpu, &mut renderer, [1920, 60], scaling);
+            let sharp = draw(&gpu, &mut renderer, TARGET, scaling);
             let mut before = sharp.clone();
             for step in 1..=STEPS {
                 let blur = f32::from(step) / f32::from(STEPS) / 480.0;
-                let pixels = draw_blurred(&gpu, &mut renderer, [1920, 60], scaling, blur);
-                for (x, (pixel, before)) in pixels.iter().zip(&before).take(1920).enumerate() {
+                let pixels = draw_blurred(&gpu, &mut renderer, TARGET, scaling, blur);
+                for (x, (pixel, before)) in pixels.iter().zip(&before).take(1500).enumerate() {
                     let [level, before] = [pixel, before].map(|&[level, ..]| f64::from(level));
                     assert_that!(level, near(before, 6.0), "{scaling} at {x} in step {step}");
                 }
                 before = pixels;
             }
-            let after = draw(&gpu, &mut renderer, [1920, 60], scaling);
+            let after = draw(&gpu, &mut renderer, TARGET, scaling);
             assert!(
                 after == sharp,
                 "a plain draw with {scaling} is not the plain picture"

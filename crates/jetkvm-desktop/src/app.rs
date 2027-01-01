@@ -2929,6 +2929,7 @@ impl View {
                 blur,
             )
         });
+        let draws_picture = prepared.is_some();
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2948,8 +2949,8 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some(prepared) = &prepared {
-                self.video.draw(&mut pass, prepared);
+            if let Some(prepared) = prepared {
+                prepared.draw(&mut pass);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
         }
@@ -2961,7 +2962,7 @@ impl View {
         }
         self.queue.present(surface_texture);
         self.free_textures(output.textures_delta);
-        prepared.is_some()
+        draws_picture
     }
 
     /// Takes the output of a pass that nothing is drawn of.

@@ -148,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     0.0,
                 )
                 .ok_or("there is no picture")?;
-            renderer.draw(&mut target.pass(&mut encoder, None), &prepared);
+            prepared.draw(&mut target.pass(&mut encoder, None));
             let pixels = target.pixels(&gpu, encoder)?;
             let file = std::path::Path::new(directory).join(format!("{scaling}.ppm"));
             let mut ppm = b"P6 800 450 255\n".to_vec();
@@ -275,8 +275,8 @@ fn time(
             blur,
         );
         let mut pass = target.pass(&mut encoder, Some(timestamps(None, Some(2 * index + 1))));
-        if let Some(prepared) = &prepared {
-            renderer.draw(&mut pass, prepared);
+        if let Some(prepared) = prepared {
+            prepared.draw(&mut pass);
         }
     }
     encoder.resolve_query_set(&queries, 0..2 * draws, &resolved, 0);

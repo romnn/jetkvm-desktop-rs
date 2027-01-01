@@ -1271,7 +1271,7 @@ mod tests {
                 0.0,
             )
             .or_fail()?;
-        renderer.draw(&mut target.pass(&mut encoder, None), &prepared);
+        prepared.draw(&mut target.pass(&mut encoder, None));
         Ok((target, encoder))
     }
 
