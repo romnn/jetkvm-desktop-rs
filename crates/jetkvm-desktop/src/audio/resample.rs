@@ -21,7 +21,13 @@ const SINC_LENGTH: usize = 64;
 /// higher cutoffs buy a few tenths of a decibel at the cost of 10 dB of image rejection each.
 const CUTOFF: f32 = 0.94;
 
-/// How far the ratio may be trimmed either way, just beyond the playback buffer's ±0.1%.
+/// How far the resampling ratio may stray from the nominal one to follow another clock.
+const MAX_ADJUSTMENT: f64 = 0.001;
+
+/// How strongly the ratio follows the distance from that clock: 10 ms reach the largest adjustment.
+const ADJUSTMENT_PER_SECOND: f64 = MAX_ADJUSTMENT / 0.010;
+
+/// How far the ratio may be trimmed either way, just beyond [`MAX_ADJUSTMENT`].
 const MAX_RELATIVE_RATIO: f64 = 1.002;
 
 /// How often a second the resampler takes samples: once for every 10 ms, the shortest packet.
@@ -92,9 +98,10 @@ impl<const CHANNELS: usize> Resampler<CHANNELS> {
         self.pending.clear();
     }
 
-    /// Plays the input `adjustment` faster than nominal, which drains `adjustment` times
-    /// more of it per output frame.
-    pub fn set_adjustment(&mut self, adjustment: f64) {
+    /// Plays the input a little faster where the output is so many `seconds` behind the clock that it is to
+    /// follow, and slower where it is ahead.
+    pub fn catch_up(&mut self, seconds: f64) {
+        let adjustment = (seconds * ADJUSTMENT_PER_SECOND).clamp(-MAX_ADJUSTMENT, MAX_ADJUSTMENT);
         if let Err(err) = self
             .sinc
             .set_resample_ratio_relative(1.0 / (1.0 + adjustment), true)

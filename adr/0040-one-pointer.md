@@ -30,7 +30,8 @@ The answer to a request to change who draws it can arrive on either side of the 
   `{"x": 5, "y": 7, "png": "…"}` with the tip in pixels of the picture.
   A sender that cannot leave the pointer out does not know the call.
 - **A TV shares the video and has no pointer of its own.**
-  While one plays, the viewer asks for `{"drawn": false}` and asks for `true` again when it stops.
+  Nor has [a recording](0092-a-recording-is-what-arrived.md).
+  While one plays or records, the viewer asks for `{"drawn": false}`, and asks for `true` again when both are over.
   Neither the request nor its reply changes the pointer over a picture still on screen.
 - **Each notification replaces the one before, with the whole image.**
   Images with numbers, sent once, would need a memory on both sides that agrees.

@@ -36,12 +36,14 @@ a call on it.
   over and a restart all begin with it off, without a rule for any of them.
   A click carries the identity of the switch it was made on, and counts for no other.
   It is not a setting, and has no option on the command line.
+  `--include-microphone` is about [a file on this computer](0092-a-recording-is-what-arrived.md), and no session
+  hears it.
 - **The recording belongs to the app,** and to no session and no window, since it can outlast both: the
   system takes its time to open and to close a device.
   The app's one `Microphone` is off, on, or stopping, and one job runs while it is not off.
   Turning it on starts that job, and only the end of the job, after the device is closed and the target's
   microphone removed, turns it off.
-  Meanwhile no other job starts, so there are never two recordings.
+  Meanwhile no other job starts, so there are never two recordings for a session.
 - **The viewer says when it goes on, and the side window shows that it is not off:** a red label over the
   picture fades out once it can have been read, as nothing covers the picture for good
   ([ADR 21](0021-a-viewer-and-a-side-window.md)), and the first tab of the side window says "Microphone on"

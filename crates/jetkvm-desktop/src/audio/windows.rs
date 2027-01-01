@@ -81,19 +81,26 @@ impl System {
             .transpose()
     }
 
-    /// Finds the endpoint that is the `default` now, whose `config` this reads.
+    /// Returns every microphone endpoint that can be opened.
+    pub fn microphones(&self) -> eyre::Result<Vec<Endpoint<EndpointKey>>> {
+        let devices = self.host.input_devices()?;
+        let endpoint = |device| self.endpoint(&device, cpal::Device::default_input_config);
+        Ok(devices.filter_map(|device| endpoint(device).ok()).collect())
+    }
+
+    /// Finds the endpoint that `device` is now, also the system's default, whose `config` this reads.
     fn endpoint(
         &self,
-        default: &cpal::Device,
+        device: &cpal::Device,
         config: fn(&cpal::Device) -> Result<SupportedStreamConfig, cpal::Error>,
     ) -> eyre::Result<Endpoint<EndpointKey>> {
         // The default device follows the system's default; the enumerated one with its ID
         // stays on this endpoint.
-        let id = default.id()?;
+        let id = device.id()?;
         let device = self
             .host
             .device_by_id(&id)
-            .ok_or_eyre("the default device went away")?;
+            .ok_or_eyre("the device went away")?;
         let rate = config(&device)?.sample_rate();
         let name = device.description()?.name().to_owned();
         Ok(Endpoint {

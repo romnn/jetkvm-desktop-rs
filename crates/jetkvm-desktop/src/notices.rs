@@ -233,6 +233,11 @@ impl Message {
         quiet: Some("Settings says why"),
     };
 
+    pub const RECORDING_STOPPED: Self = Self {
+        line: Cow::Borrowed("Recording stopped"),
+        quiet: Some("The terminal says why"),
+    };
+
     /// Said over the first picture after a code was right.
     pub const PAIRED: Self = Self {
         line: Cow::Borrowed("Paired"),

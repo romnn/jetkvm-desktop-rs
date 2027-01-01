@@ -63,6 +63,7 @@ use crate::press::{KeyboardId, Press, Shortcuts};
 use crate::prompts::AtTop;
 use crate::question::{Connections, Reply, Work};
 use crate::reach::Drag;
+use crate::recording;
 use crate::resolution;
 use crate::route::Whom;
 use crate::shape::Shape;
@@ -96,6 +97,8 @@ pub struct Resources {
     pub devices: Rc<Devices>,
     pub clipboard: LocalClipboard,
     pub writer: Writer,
+    /// Where the sessions go to be recorded, if they are.
+    pub recording: Option<Arc<recording::Feed>>,
 }
 
 /// The viewer of one computer, from the user's choice of it until they leave.
@@ -613,7 +616,7 @@ impl App {
             writer: resources.writer,
             saving: Saving::default(),
             microphone: Microphone::new(proxy.clone()),
-            tv: Tv::new(proxy.clone()),
+            tv: Tv::new(proxy.clone(), resources.recording),
             inquiry: Inquiry::new(proxy.clone()),
             tasks,
             devices: resources.devices,
@@ -1132,7 +1135,19 @@ impl App {
         self.tv.on_failure(failure);
     }
 
-    /// Asks the JetKVM for a keyframe, which the TV needs.
+    /// Takes what the recording of the sessions tells.
+    pub fn on_recording(&mut self, news: &recording::News) {
+        match news {
+            recording::News::KeyframeWanted => self.request_keyframe(),
+            recording::News::BrokeOff => {
+                self.tv.end_recording();
+                self.notices.say(Message::RECORDING_STOPPED, Instant::now());
+                self.show_news();
+            }
+        }
+    }
+
+    /// Asks for a keyframe, which the TV or the recording needs.
     fn request_keyframe(&self) {
         if let Some(session) = &self.session {
             session.request_keyframe();

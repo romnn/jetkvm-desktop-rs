@@ -114,6 +114,51 @@ impl Feed {
     }
 }
 
+/// The pictures of a stream of one codec, for a place that keeps them undecoded.
+///
+/// Parameter sets can arrive in access units of their own, and go in front of the pictures that use them.
+pub struct Pictures(Feed);
+
+impl Pictures {
+    /// Starts with a stream of this `codec`.
+    #[must_use]
+    pub fn new(codec: Codec) -> Self {
+        Self(Feed::new(codec))
+    }
+
+    /// Returns the codec of the stream.
+    #[must_use]
+    pub fn codec(&self) -> Codec {
+        self.0.codec()
+    }
+
+    /// Takes in the access unit `data`, and returns its picture in Annex B format, or `None` when it has
+    /// none.
+    ///
+    /// The picture has the parameter sets that it uses in front if it is a `keyframe`, so that a decoder can
+    /// start there, and if they changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecodeError::MissingParameterSets`] while a set that the picture uses has not arrived,
+    /// [`DecodeError::MalformedStream`] when a header ends early or names an ID outside its range, and
+    /// [`DecodeError::PartialPicture`] when the unit lacks the beginning of its picture.
+    pub fn take<'a>(
+        &mut self,
+        data: &'a [u8],
+        keyframe: bool,
+    ) -> Result<Option<Cow<'a, [u8]>>, DecodeError> {
+        let Self(feed) = self;
+        let Some(slice) = feed.take_in(data)? else {
+            return Ok(None);
+        };
+        if keyframe {
+            feed.decoder_opened();
+        }
+        feed.packet(slice, data).map(Some)
+    }
+}
+
 fn malformed(OutOfRange: OutOfRange) -> DecodeError {
     DecodeError::MalformedStream
 }
@@ -177,6 +222,21 @@ mod tests {
         let changed = send(&mut feed, &TRAILING)?;
         let expected = unit(&[&[0, 0, 1], &NEW_SPS[4..], &PPS, &TRAILING]);
         assert_that!(changed, some(eq(&expected)));
+        Ok(())
+    }
+
+    /// A picture that is kept has its sets in front where a decoder can start, wherever they came from.
+    #[test]
+    fn a_kept_keyframe_has_its_parameter_sets() -> googletest::Result<()> {
+        let mut pictures = Pictures::new(Codec::H264);
+        assert_that!(pictures.take(&unit(&[&SPS, &PPS]), false)?, none());
+        let chain = unit(&[&[0, 0, 1], &SPS[4..], &PPS, &IDR]);
+        for _ in 0..2 {
+            let keyframe = pictures.take(&IDR, true)?.map(Cow::into_owned);
+            assert_that!(keyframe, some(eq(&chain)));
+            let next = pictures.take(&TRAILING, false)?.map(Cow::into_owned);
+            assert_that!(next, some(eq(&TRAILING.to_vec())));
+        }
         Ok(())
     }
 

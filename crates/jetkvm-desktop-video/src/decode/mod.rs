@@ -48,11 +48,14 @@ mod store;
 // The decoders that try several backends in turn.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod fallback;
-// The decoders that are sent whole Annex B pictures, with the parameter sets they lack.
-#[cfg(any(target_os = "linux", windows))]
+// The decoders that are sent whole Annex B pictures, with the parameter sets they lack, and whoever hands
+// on the pictures undecoded.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod stream;
 
 pub use platform::{DecodeError, VideoContext, request_device};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use stream::Pictures;
 
 /// Whether decoding may use the GPU's video decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

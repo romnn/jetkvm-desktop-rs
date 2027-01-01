@@ -24,6 +24,6 @@ Two programs do this together:
 
 ## Once it works
 
-- **[Use it]({{< ref "/docs/use" >}}):** the keyboard, the clipboard, files, the sound, the latency, a shell and a TV
+- **[Use it]({{< ref "/docs/use" >}}):** the keyboard, the clipboard, files, the sound, the latency, a shell, a TV and a recording
 - **[Settings]({{< ref "/docs/settings" >}}):** names for your connections, every option, and the quality of the picture
 - **[Keep it running]({{< ref "/docs/run" >}}):** update, restart and remove both programs, and read the logs

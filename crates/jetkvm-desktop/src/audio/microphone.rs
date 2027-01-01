@@ -199,6 +199,7 @@ impl Microphone {
             return;
         };
         let watch = watch_same_computer(session.clone());
+        let open = |sink| open(&Which::Default, sink);
         self.start(tasks, system::permission(), watch, open);
     }
 
@@ -424,20 +425,55 @@ pub trait Input {
     fn start(&self) -> eyre::Result<()>;
 }
 
-/// What the job needs to know of an [`Input`].
-struct Opened<I> {
-    input: I,
-    name: String,
+/// An [`Input`], and what its readers need to know of it.
+pub struct Opened<I> {
+    pub input: I,
+    pub name: String,
     /// Its samples per second.
-    rate: u32,
+    pub rate: u32,
 }
 
-/// Opens the default microphone, which hands what it records to `sink`.
-fn open(sink: Sink) -> eyre::Result<Opened<system::Recording>> {
+/// A microphone of this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    /// The one that the system has as its default.
+    Default,
+    /// The first one with this name.
+    Named(String),
+}
+
+impl From<&str> for Which {
+    fn from(name: &str) -> Self {
+        if name.is_empty() {
+            Self::Default
+        } else {
+            Self::Named(name.into())
+        }
+    }
+}
+
+/// Lets the user decide whether the app may use a microphone, where the system asks for that.
+pub async fn permission() -> eyre::Result<()> {
+    system::permission().await
+}
+
+/// Opens a microphone, which hands what it records to `sink`.
+pub fn open(which: &Which, sink: Sink) -> eyre::Result<Opened<system::Recording>> {
     let system = System::connect()?;
-    let microphone = system
-        .default_microphone()?
-        .ok_or_eyre("this computer has no microphone")?;
+    let microphone = match which {
+        Which::Default => system.default_microphone()?,
+        Which::Named(name) => {
+            let mut all = system.microphones()?;
+            let found = all.iter().position(|microphone| microphone.name == *name);
+            if found.is_none() && !all.is_empty() {
+                let names = all.iter().map(|it| format!("\n  {}", it.name));
+                let names: String = names.collect();
+                eyre::bail!("no microphone is named {name}, but these are there:{names}");
+            }
+            found.map(|found| all.swap_remove(found))
+        }
+    };
+    let microphone = microphone.ok_or_eyre("this computer has no microphone")?;
     let Endpoint { name, rate, .. } = &microphone;
     let (name, rate) = (name.clone(), *rate);
     Ok(Opened {
@@ -458,20 +494,12 @@ fn record<I: Input>(
     if !voice.is_open() {
         return Ok(());
     }
-    let (ring, mut recorded) = rtrb::RingBuffer::new(BLOCKS);
-    let signs = Arc::new(Signs::default());
-    let Opened { input, name, rate } = open(Sink {
-        ring,
-        signs: Arc::clone(&signs),
-        job: std::thread::current(),
-    })?;
-    let mut packets = Packets::new(voice.codec(), rate)?;
+    let mut reader = Reader::open(open)?;
+    let mut packets = Packets::new(voice.codec(), reader.microphone.rate)?;
     if !voice.is_open() {
         return Ok(());
     }
-    signs.delivered();
-    input.start()?;
-    tracing::info!(microphone = %name, rate, "the microphone is on");
+    reader.start()?;
 
     let mut last_loud = Instant::now();
     let mut told = None;
@@ -479,16 +507,7 @@ fn record<I: Input>(
         if let Some(watch) = &mut watch {
             eyre::ensure!(!watch.is_attached(), "{ATTACHED}");
         }
-        if let Some(reason) = signs.failure.get() {
-            eyre::bail!("{name} failed: {reason}");
-        }
-        let Ok(block) = recorded.pop() else {
-            eyre::ensure!(!recorded.is_abandoned(), "the system ended the recording");
-            eyre::ensure!(
-                signs.since_delivery() < STALLED,
-                "nothing comes from {name} any more"
-            );
-            std::thread::park_timeout(NAP);
+        let Some(block) = reader.next_block()? else {
             continue;
         };
         if block.recorded.elapsed() > MOST_AGE {
@@ -501,11 +520,66 @@ fn record<I: Input>(
         let silent = last_loud.elapsed() >= SILENT;
         if told != Some(silent) {
             told = Some(silent);
-            let name = name.clone();
+            let name = reader.microphone.name.clone();
             window.tell(UserEvent::Microphone(News::Records { name, silent }));
         }
     }
     Ok(())
+}
+
+/// An open microphone, with what it has recorded on the way to the thread that opened it.
+pub struct Reader<I> {
+    pub microphone: Opened<I>,
+    recorded: rtrb::Consumer<Block>,
+    signs: Arc<Signs>,
+}
+
+impl<I: Input> Reader<I> {
+    /// Opens it for this thread, without starting it.
+    pub fn open(open: impl FnOnce(Sink) -> eyre::Result<Opened<I>>) -> eyre::Result<Self> {
+        let (ring, recorded) = rtrb::RingBuffer::new(BLOCKS);
+        let signs = Arc::new(Signs::default());
+        let microphone = open(Sink {
+            ring,
+            signs: Arc::clone(&signs),
+            job: std::thread::current(),
+        })?;
+        Ok(Self {
+            microphone,
+            recorded,
+            signs,
+        })
+    }
+
+    pub fn start(&self) -> eyre::Result<()> {
+        let Opened { input, name, rate } = &self.microphone;
+        self.signs.delivered();
+        input.start()?;
+        tracing::info!(microphone = %name, rate, "the microphone is on");
+        Ok(())
+    }
+
+    /// Returns what was recorded next, or nothing after a short wait for it; fails once the microphone gives
+    /// nothing more.
+    pub fn next_block(&mut self) -> eyre::Result<Option<Block>> {
+        let name = &self.microphone.name;
+        if let Some(reason) = self.signs.failure.get() {
+            eyre::bail!("{name} failed: {reason}");
+        }
+        let block = self.recorded.pop().ok();
+        if block.is_none() {
+            eyre::ensure!(
+                !self.recorded.is_abandoned(),
+                "the system ended the recording"
+            );
+            eyre::ensure!(
+                self.signs.since_delivery() < STALLED,
+                "nothing comes from {name} any more"
+            );
+            std::thread::park_timeout(NAP);
+        }
+        Ok(block)
+    }
 }
 
 /// How many samples a block has at most, and how many blocks wait for the job at most: a tenth of a
@@ -514,15 +588,15 @@ const BLOCK: usize = 256;
 const BLOCKS: usize = 128;
 
 /// A part of the recording.
-struct Block {
+pub struct Block {
     /// When its first sample was recorded.
-    recorded: Instant,
+    pub recorded: Instant,
     length: usize,
     samples: [f32; BLOCK],
 }
 
 impl Block {
-    fn samples(&self) -> &[f32] {
+    pub fn samples(&self) -> &[f32] {
         self.samples.get(..self.length).unwrap_or_default()
     }
 }
@@ -608,7 +682,7 @@ impl Signs {
 }
 
 /// Returns how long so many `samples` last at this `rate`.
-fn length(samples: usize, rate: u32) -> Duration {
+pub fn length(samples: usize, rate: u32) -> Duration {
     Duration::from_secs(samples as u64) / rate
 }
 

@@ -22,6 +22,8 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
   It was tried with Mesa's software OpenGL.
 - **Sound and microphone in the viewer on macOS and Windows.**
   `--no-audio` leaves both out.
+- **[A recording]({{< ref "/docs/use/record.md" >}}) of a real session,** and of a real microphone.
+  Test clips and generated sound were recorded on Linux.
 
 ## The other computer
 

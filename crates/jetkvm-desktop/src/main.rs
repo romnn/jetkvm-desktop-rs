@@ -37,6 +37,7 @@ mod press;
 mod prompts;
 mod question;
 mod reach;
+mod recording;
 mod resolution;
 mod route;
 mod shape;
@@ -60,6 +61,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use clap::builder::{PathBufValueParser, TypedValueParser as _};
 use clap::parser::ValueSource;
 use clap::{CommandFactory as _, FromArgMatches as _};
 use color_eyre::eyre;
@@ -75,6 +77,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use winit::event_loop::{DeviceEvents, EventLoop};
 
 use crate::audio::SessionAudio;
+use crate::audio::microphone::Which;
 use crate::config::{Config, Settings, Target};
 use crate::connection::Status;
 use crate::displays::Displays;
@@ -169,6 +172,29 @@ struct Options {
     /// Disables sound and the microphone for this run without opening any sound device.
     #[arg(long)]
     no_audio: bool,
+    /// Records the other computer's picture and sound into this new Matroska file, such as `demo.mkv`, from
+    /// the first picture until the viewer ends.
+    /// Another size of the picture goes on in `demo-2.mkv`.
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_parser = PathBufValueParser::new().try_map(recording::matroska),
+        conflicts_with = "one thing"
+    )]
+    record: Option<PathBuf>,
+    /// Records the microphone of this computer too, in a track of its own: the default one, or the one with
+    /// this name.
+    /// The other computer does not hear it.
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        requires = "record",
+        conflicts_with = "no_audio"
+    )]
+    include_microphone: Option<Which>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -442,6 +468,14 @@ impl Options {
             mqtt_broker: self.mqtt_broker.clone(),
             ..Settings::default()
         }
+    }
+
+    /// What to record, if the user wants that.
+    fn recording(&self) -> Option<recording::Options> {
+        Some(recording::Options {
+            path: self.record.clone()?,
+            microphone: self.include_microphone.clone(),
+        })
     }
 
     /// What the viewer is started with, by the `settings` of its target.
@@ -766,6 +800,36 @@ mod tests {
             }
             expect_that!(Options::read(["jetkvm-desktop", option]), ok(anything()));
         }
+    }
+
+    /// What is recorded is a new file, with a microphone only if the user asks for one.
+    #[gtest]
+    fn the_options_of_a_recording_go_together() -> eyre::Result<()> {
+        let microphone = |arguments: &[&str]| {
+            let options = Options::read([&["jetkvm-desktop"], arguments].concat())?;
+            let recording = options.recording().ok_or_eyre("nothing to record")?;
+            expect_that!(recording.path, eq(std::path::Path::new("demo.mkv")));
+            eyre::Ok(recording.microphone)
+        };
+        let record = ["--record", "demo.mkv"];
+        let with = |option| [&record[..], &[option, "office"]].concat();
+        expect_that!(microphone(&record)?, none());
+        // The address of the computer is no name of a microphone.
+        let default = microphone(&with("--include-microphone"))?;
+        expect_that!(default, some(eq(&Which::Default)));
+        let named = microphone(&with("--include-microphone=Desk Mic"))?;
+        expect_that!(named, some(eq(&Which::Named("Desk Mic".into()))));
+
+        for refused in [
+            &["--record", "demo.mp4"][..],
+            &["--include-microphone"],
+            &[&record[..], &["--include-microphone", "--no-audio"]].concat(),
+            &[&record[..], &["--print-key"]].concat(),
+        ] {
+            let options = Options::read([&["jetkvm-desktop"], refused].concat());
+            expect_that!(options.is_err(), eq(true), "{refused:?}");
+        }
+        Ok(())
     }
 
     /// With a password of this viewer, a command reads no settings and so knows no computer before the key is

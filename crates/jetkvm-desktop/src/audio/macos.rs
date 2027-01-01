@@ -25,11 +25,12 @@ use objc2_audio_toolbox::{
 };
 use objc2_av_foundation::{AVCaptureDevice, AVMediaTypeAudio};
 use objc2_core_audio::{
-    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectPropertySelector, kAudioDevicePropertyNominalSampleRate,
-    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+    AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
+    AudioObjectPropertyAddress, AudioObjectPropertySelector, kAudioDevicePropertyNominalSampleRate,
+    kAudioDevicePropertyStreams, kAudioHardwarePropertyDefaultInputDevice,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
     kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectSystemObject,
+    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
@@ -89,6 +90,26 @@ impl System {
     pub fn default_microphone(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         // The unit does not convert the rate of a recording.
         default(kAudioHardwarePropertyDefaultInputDevice, nominal_rate)
+    }
+
+    /// Returns every device that records and can be opened.
+    #[expect(
+        clippy::unused_self,
+        reason = "every platform shares this signature, and on Linux the connection asks the \
+                  sound server"
+    )]
+    pub fn microphones(&self) -> eyre::Result<Vec<Endpoint<EndpointKey>>> {
+        // Speakers are a device as well, without a stream that records.
+        let recording = AudioObjectPropertyAddress {
+            mScope: kAudioObjectPropertyScopeInput,
+            ..address(kAudioDevicePropertyStreams)
+        };
+        let records = |&device: &AudioObjectID| property_size(device, &recording) > Some(0);
+        let devices = devices().ok_or_eyre("macOS does not say which devices there are")?;
+        let microphones = devices.into_iter().filter(records);
+        Ok(microphones
+            .filter_map(|device| endpoint(device, nominal_rate).ok())
+            .collect())
     }
 
     /// Plays `feed` on `endpoint`, pinned to its device.
@@ -514,14 +535,61 @@ fn default(
     let Some(device) = u32_property(system, selector).filter(|&device| device != 0) else {
         return Ok(None);
     };
+    endpoint(device, rate).map(Some)
+}
+
+/// Returns this device, with the rate that `rate` finds for it.
+fn endpoint(
+    device: AudioObjectID,
+    rate: impl Fn(AudioObjectID) -> Option<u32>,
+) -> eyre::Result<Endpoint<EndpointKey>> {
     let name = string_property(device, kAudioObjectPropertyName)
         .unwrap_or_else(|| format!("device {device}"));
     let rate = rate(device).ok_or_eyre("the device names no rate")?;
-    Ok(Some(Endpoint {
+    Ok(Endpoint {
         key: device,
         name,
         rate,
-    }))
+    })
+}
+
+/// Returns how many bytes the property of `object` at this `address` has.
+fn property_size(object: AudioObjectID, address: &AudioObjectPropertyAddress) -> Option<u32> {
+    let mut size = 0_u32;
+    // SAFETY: the address and size pointers are valid for the call.
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            object,
+            NonNull::from(address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+        )
+    };
+    (status == 0).then_some(size)
+}
+
+/// Returns all devices of the system, whether they play or record.
+fn devices() -> Option<Vec<AudioObjectID>> {
+    let system = AudioObjectID::try_from(kAudioObjectSystemObject).ok()?;
+    let address = address(kAudioHardwarePropertyDevices);
+    let count = |size| Some(usize::try_from(size).ok()? / size_of::<AudioObjectID>());
+    let mut size = property_size(system, &address)?;
+    let mut devices: Vec<AudioObjectID> = vec![0; count(size)?];
+    // SAFETY: as in `u32_property`, for a value of at most `size` bytes, which the list has room for.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            system,
+            NonNull::from(&address),
+            0,
+            null(),
+            NonNull::from(&mut size),
+            NonNull::from(devices.as_mut_slice()).cast::<c_void>(),
+        )
+    };
+    // One can have gone since the size was read.
+    devices.truncate(count(size)?);
+    (status == 0).then_some(devices)
 }
 
 /// Reads a property of `object` whose value is a `u32`.

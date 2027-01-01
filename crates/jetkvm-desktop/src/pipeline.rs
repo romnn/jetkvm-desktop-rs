@@ -767,13 +767,17 @@ impl SessionClock {
     }
 }
 
-fn access_unit(encoded: &EncodedFrame, tag: u64) -> AccessUnit<'_> {
-    let codec = match encoded.codec {
+/// Returns the `codec` of a session as the video crate names it.
+pub fn video_codec(codec: VideoCodec) -> Codec {
+    match codec {
         VideoCodec::H264 => Codec::H264,
         VideoCodec::H265 => Codec::H265,
-    };
+    }
+}
+
+fn access_unit(encoded: &EncodedFrame, tag: u64) -> AccessUnit<'_> {
     AccessUnit {
-        codec,
+        codec: video_codec(encoded.codec),
         data: &encoded.data,
         after_loss: encoded.after_loss,
         tag,
