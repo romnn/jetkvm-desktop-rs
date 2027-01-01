@@ -15,6 +15,7 @@ mod dtls;
 mod input;
 mod intake;
 mod statistics;
+mod way;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -273,6 +274,11 @@ pub struct EncodedFrame {
     pub received: Instant,
     /// When str0m handed it over complete and the session queued it for the decoder.
     pub handed_over: Instant,
+    /// How much longer it took through the network than [`Statistics::free_way`], by an estimate of a
+    /// session that collects these.
+    pub delay: Option<Duration>,
+    /// When its last packet left OS Services on a direct connection, in microseconds on the clock there.
+    pub left_at: Option<u64>,
     /// How the rest of its packets arrived, while the [`LATENCY_LOG`] is on.
     pub intake: Option<Intake>,
 }
@@ -1558,6 +1564,11 @@ impl Peer {
                 contiguous: media.contiguous,
             }
         });
+        let left_at = way::left_at(&media.ext_vals);
+        let delay = self
+            .statistics
+            .as_mut()
+            .map(|statistics| statistics.on_picture(received, handed_over, left_at));
         let frame = EncodedFrame {
             codec,
             keyframe: media.is_keyframe(),
@@ -1565,11 +1576,10 @@ impl Peer {
             after_loss: self.lost,
             received,
             handed_over,
+            delay,
+            left_at,
             intake,
         };
-        if let Some(statistics) = &mut self.statistics {
-            statistics.received += 1;
-        }
         let for_tap = self.tap.is_some().then(|| frame.clone());
         match self.video.try_send(frame) {
             Ok(()) => self.lost = false,
@@ -2007,6 +2017,9 @@ fn peer_connection(
         config
             .codec_config()
             .add_h264(video, Some(resent), true, H264_HIGH_5_2);
+    }
+    if kind == Kind::Computer {
+        config.extension_map().set(way::SENT_AT_ID, way::sent_at());
     }
     if audio {
         // The payload types are set here rather than by str0m's defaults, which are the same,
@@ -2960,6 +2973,17 @@ mod tests {
         ] {
             let Offered { sdp, .. } = offer_to(jetkvm, video_from_computer, None).await?;
             expect_that!(sdp.contains("m=video "), eq(has_video), "{jetkvm:?}");
+        }
+        Ok(())
+    }
+
+    /// Only a computer is asked for the clock in its packets, so a JetKVM gets the offer that it knows.
+    #[gtest]
+    #[tokio::test]
+    async fn only_a_computer_is_asked_for_its_clock() -> googletest::Result<()> {
+        for (jetkvm, asked) in [(None, true), (Some("0.0.0"), false)] {
+            let Offered { sdp, .. } = offer_to(jetkvm, true, None).await?;
+            expect_that!(sdp.contains("#sent-at"), eq(asked), "{sdp}");
         }
         Ok(())
     }

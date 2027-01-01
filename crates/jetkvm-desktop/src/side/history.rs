@@ -70,6 +70,10 @@ pub struct Values {
     /// It has none where the pictures begin to come from another source, so a gap parts those of
     /// one source from those of the next.
     pub latency: Option<Latency>,
+    /// Whether the latency is that of the measurement before, as nothing changed on the screen since.
+    ///
+    /// The graph goes on with it, and no average or warning counts it again.
+    pub repeats: bool,
     pub bitrate: Option<f64>,
     pub round_trip: Option<f64>,
     pub jitter: Option<f64>,
@@ -137,9 +141,11 @@ impl History {
         {
             self.samples.pop_front();
         }
-        self.live = self
-            .verdict()
-            .judge(self.latencies().map(|(_, latency)| latency));
+        if values.latency.is_none() {
+            self.live = None;
+        } else if !values.repeats {
+            self.live = self.verdict().judge(measured(self.of_source()));
+        }
 
         let warn = |metric: Metric, was_over| {
             let newest = self
@@ -173,22 +179,22 @@ impl History {
         self.live.map_or(Verdict::Good, |live| live.verdict)
     }
 
-    /// A gap separates the current source from earlier ones.
-    fn latencies(&self) -> impl Iterator<Item = (Instant, Latency)> + Clone {
+    /// The measurements of the current source, newest first, which a gap separates from earlier ones.
+    fn of_source(&self) -> impl Iterator<Item = (&Sample, Latency)> + Clone {
         self.samples
             .iter()
             .rev()
-            .map_while(|sample| Some((sample.taken, sample.values.latency?)))
+            .map_while(|sample| Some((sample, sample.values.latency?)))
     }
 
-    /// The current source's average latency over the time the graphs show.
+    /// The current source's average latency over the time the graphs show, or the one that they show
+    /// while nothing changed on the screen in that time.
     pub fn shown(&self, now: Instant) -> Option<Latency> {
         let ages = LAG..=LAG + SPAN;
-        Latency::average(
-            self.latencies()
-                .filter(|(taken, _)| ages.contains(&now.saturating_duration_since(*taken)))
-                .map(|(_, latency)| latency),
-        )
+        let mut shown = self
+            .of_source()
+            .filter(|(sample, _)| ages.contains(&now.saturating_duration_since(sample.taken)));
+        Latency::average(measured(shown.clone())).or_else(|| Some(shown.next()?.1))
     }
 
     /// What `value` is now: a short average since its last gap, or `None` once the newest
@@ -278,6 +284,15 @@ fn smooth(measured: &[Point], steps: u32) -> Vec<Point> {
     }
     curve.push(last);
     curve
+}
+
+/// Leaves out the measurements that repeat the one before.
+fn measured<'a>(
+    measurements: impl Iterator<Item = (&'a Sample, Latency)> + Clone,
+) -> impl Iterator<Item = Latency> + Clone {
+    measurements
+        .filter(|(sample, _)| !sample.values.repeats)
+        .map(|(_, latency)| latency)
 }
 
 /// The mean of `values`, or `None` of none.
@@ -401,6 +416,35 @@ mod tests {
         expect_that!(push(5, slow), eq(Verdict::Good));
         expect_that!(push(6, slow), eq(Verdict::Good));
         expect_that!(push(7, slow), eq(Verdict::Bad(Part::Network)));
+    }
+
+    /// While the screen stands still, the last change keeps its number and its graph, and one slow
+    /// change gives no warning however often it is measured.
+    #[gtest]
+    fn a_still_screen_keeps_the_last_latency() {
+        let mut measured = History::default();
+        let start = Instant::now();
+        measured.push(start, latency(Some(7.0), 200.0));
+        let mut now = start;
+        for _ in 0..60 {
+            now += Duration::from_secs(1);
+            let repeats = Values {
+                repeats: true,
+                ..latency(Some(7.0), 200.0)
+            };
+            measured.push(now, repeats);
+            expect_that!(measured.verdict(), eq(Verdict::Good));
+            expect_that!(measured.live().map(|live| live.sum()), some(eq(216.0)));
+            expect_that!(measured.shown(now + LAG), eq(measured.live()));
+        }
+        expect_that!(
+            measured.highest(Metric::Part(Part::Network)),
+            some(eq(200.0))
+        );
+
+        // A change counts alone, as the one before is too long ago.
+        measured.push(now + Duration::from_secs(1), latency(Some(7.0), 4.0));
+        expect_that!(measured.live().map(|live| live.sum()), some(eq(20.0)));
     }
 
     /// Each warning needs three consecutive readings of its own, even without a latency.

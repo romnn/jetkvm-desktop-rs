@@ -4,11 +4,11 @@
 //! The picture gets the keyboard except for local shortcuts and Ctrl+Escape to leave full screen.
 //! The target hears of the release of each key whose press it got, as long as the session lasts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -83,7 +83,7 @@ use crate::{
     Hardware, Playback, Preferences, UserEvent, WindowProxy, graphics, placement, prompts,
 };
 
-/// How long a redraw that has to wait for the GPU lets pass before it looks again.
+/// How long what waits for the GPU lets pass before it looks again.
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// How long a redraw that could not create the lost surface again lets pass before it
@@ -266,6 +266,8 @@ struct View {
     /// How often the surface was configured again, for the latency log.
     reconfigures: u32,
     video: VideoRenderer,
+    /// The draws of new pictures that the GPU was not known to have finished yet, the oldest first.
+    drawing: VecDeque<Drawing>,
     egui: egui::Context,
     fields: Fields,
     egui_renderer: egui_wgpu::Renderer,
@@ -274,6 +276,14 @@ struct View {
     hint_until: Option<Instant>,
     /// Creates the pipelines of `video` ahead.
     shaders: Option<JoinHandle<()>>,
+}
+
+/// A draw of a new picture.
+struct Drawing {
+    /// As of its presentation, which the GPU may finish it after.
+    timing: Timing,
+    /// When the GPU had finished it.
+    finished: Arc<OnceLock<Instant>>,
 }
 
 /// What is left of a viewer or a list once the user has left, of which nothing hears of them any more.
@@ -538,8 +548,8 @@ impl Stats {
             .map_or(now, |last| last + Duration::from_secs(1))
     }
 
-    /// Counts a frame presented at `presented`, with its timing when the decoder said which
-    /// access unit its picture came from.
+    /// Counts a frame presented at `presented`, and logs `timing`, that of the newest one drawn, if the
+    /// decoder said which access unit its picture came from.
     fn record(&mut self, timing: Option<Timing>, presented: Instant) {
         self.shown += 1;
         self.last_picture = Some(presented);
@@ -558,7 +568,7 @@ impl Stats {
                 fps = format_args!("{frames_per_second:.1}"),
                 // A field without a timing sample is left out rather than printed as `None`.
                 decoded_ms = timing.map(|timing| timing.handed_out.as_millis()),
-                submitted_ms = timing.map(|timing| timing.submitted.as_millis()),
+                drawn_ms = timing.map(|timing| timing.drawn.as_millis()),
                 "video"
             );
         }
@@ -869,6 +879,16 @@ impl App {
                 decoded: self.output.decoded.load(Ordering::Relaxed),
             },
         );
+        if let Some(latency) = measurement.latency.filter(|_| !measurement.repeats) {
+            tracing::debug!(
+                encode_ms = latency
+                    .encode
+                    .map(|encode| tracing::field::display(format!("{encode:.1}"))),
+                network_ms = format_args!("{:.1}", latency.network),
+                decode_ms = format_args!("{:.1}", latency.decode),
+                "latency"
+            );
+        }
         let shown = self.shown();
         let hardware = self.hardware.as_ref();
         let feed = hardware.map(|hardware| hardware.device.borrow().clone());
@@ -892,6 +912,7 @@ impl App {
             measurement.taken,
             Values {
                 latency: measurement.latency.filter(|_| self.video_state.ready),
+                repeats: measurement.repeats,
                 bitrate: rates.bits.map(|bits| bits / 1e6),
                 round_trip,
                 jitter: report.map(|report| milliseconds(report.jitter)),
@@ -1757,7 +1778,12 @@ impl App {
         let Some(view) = &mut self.view else {
             return;
         };
-        if !view.facts.follow_viewer(is_full, event) {
+        let was_hidden = view.facts.drawable_size().is_none();
+        let changed = view.facts.follow_viewer(is_full, event);
+        if was_hidden && view.facts.drawable_size().is_some() {
+            self.meter.pause(Instant::now(), &mut self.history);
+        }
+        if !changed {
             return;
         }
         view.hint_until = None;
@@ -2173,16 +2199,22 @@ impl App {
             self.redraw_at = after(next_draw);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
-                let timing = unit.as_ref().map(|unit| Timing {
-                    received: unit.received,
-                    encode: unit.message.encode,
-                    complete: unit.handed_over.saturating_duration_since(unit.received),
-                    handed_out: handed_out.saturating_duration_since(unit.received),
-                    submitted: presented.saturating_duration_since(unit.received),
+                let timing = unit.as_ref().and_then(|unit| {
+                    Some(Timing {
+                        received: unit.received,
+                        encode: unit.message.encode,
+                        delay: unit.delay()?,
+                        change: unit.message.changed,
+                        complete: unit.handed_over.saturating_duration_since(unit.received),
+                        handed_out: handed_out.saturating_duration_since(unit.received),
+                        drawn: presented.saturating_duration_since(unit.received),
+                    })
                 });
-                self.stats.record(timing, presented);
-                if let Some(timing) = timing {
-                    self.meter.record(timing);
+                self.stats.record(self.meter.newest(), presented);
+                if !drew_picture {
+                    self.meter.pause(presented, &mut self.history);
+                } else if let Some(timing) = timing {
+                    view.follow_draw(timing);
                 }
                 if let Some(unit) = unit {
                     unit.log(Fate::Presented {
@@ -2769,6 +2801,7 @@ impl View {
             repair: None,
             reconfigures: 0,
             video,
+            drawing: VecDeque::new(),
             egui,
             fields: Fields::new(egui_input),
             egui_renderer,
@@ -2847,6 +2880,32 @@ impl View {
     /// Records that the surface needs `repair` before the next draw.
     fn needs(&mut self, repair: SurfaceRepair) {
         self.repair = self.repair.max(Some(repair));
+    }
+
+    /// Notes when the GPU has finished the last draw, which `timing` is of.
+    fn follow_draw(&mut self, timing: Timing) {
+        let finished = Arc::new(OnceLock::new());
+        self.drawing.push_back(Drawing {
+            timing,
+            finished: Arc::clone(&finished),
+        });
+        self.queue.on_submitted_work_done(move || {
+            finished.get_or_init(Instant::now);
+        });
+    }
+
+    /// Returns the timing of the next draw that the GPU has finished, once for each.
+    fn finished_draw(&mut self) -> Option<Timing> {
+        let Drawing { timing, finished } = self.drawing.front()?;
+        let finished = finished.get()?;
+        let timing = Timing {
+            drawn: timing
+                .drawn
+                .max(finished.saturating_duration_since(timing.received)),
+            ..*timing
+        };
+        self.drawing.pop_front();
+        Some(timing)
     }
 
     /// Whether the GPU has finished every draw submitted so far.
@@ -3093,6 +3152,13 @@ pub fn after(delay: Duration) -> Option<Instant> {
 impl App {
     pub fn new_events(&mut self) {
         self.round = Instant::now();
+        if let Some(view) = self.view.as_mut().filter(|view| !view.drawing.is_empty()) {
+            // Only a poll lets the GPU tell.
+            view.draws_finished();
+            while let Some(timing) = view.finished_draw() {
+                self.meter.record(timing);
+            }
+        }
         if self.redraw_at.is_some_and(|due| due <= self.round) {
             self.redraw_at = None;
             if let Some(view) = &mut self.view {
@@ -3180,6 +3246,10 @@ impl App {
             self.focus_follow.retry_at,
             self.view.as_ref().and_then(|view| view.bars.wake_at()),
             self.view.as_ref().and_then(|view| view.hint_until),
+            self.view
+                .as_ref()
+                .filter(|view| !view.drawing.is_empty())
+                .map(|_| self.round + GPU_POLL_INTERVAL),
             self.view
                 .as_ref()
                 .and_then(|view| guard::wake_at(&view.guard)),

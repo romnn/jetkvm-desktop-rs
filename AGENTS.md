@@ -114,8 +114,8 @@ Moonlight for Linux, macOS or Windows stands in for a TV: `moonlight pair <host>
 `moonlight stream <host> "JetKVM clip"`.
 
 With `RUST_LOG=info,jetkvm_desktop=debug`, the app logs once a second the frames drawn per second,
-the time from a frame's first packet to the decoder handing it out, and the time to its submission
-for display.
+the time from a frame's first packet to the decoder handing it out, and the time to the GPU having
+finished it, and after each second in which the other screen changed, the three parts of the latency.
 A filter matches targets by prefix, so `jetkvm_desktop` takes in the debug lines of
 `jetkvm_desktop_client` and `jetkvm_desktop_video` too.
 With `--hud`, it also logs each text the HUD shows.

@@ -126,6 +126,10 @@ pub struct Unit {
     pub received: Instant,
     /// When the session queued it for the decoder, complete.
     pub handed_over: Instant,
+    /// See [`EncodedFrame::delay`](jetkvm_desktop_client::session::EncodedFrame::delay).
+    delay: Option<Duration>,
+    /// See [`EncodedFrame::left_at`](jetkvm_desktop_client::session::EncodedFrame::left_at).
+    left_at: Option<u64>,
     codec: VideoCodec,
     /// What OS Services says about its picture.
     pub message: Message,
@@ -134,6 +138,15 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// Returns how long it waited to be sent, and then took longer than a free way through the network.
+    pub fn delay(&self) -> Option<Duration> {
+        let until_sent = self.left_at.and_then(|left_at| self.message.until(left_at));
+        let waited = until_sent
+            .zip(self.message.encode)
+            .map(|(until_sent, encode)| until_sent.saturating_sub(encode));
+        Some(self.delay? + waited.unwrap_or_default())
+    }
+
     /// Ends the unit's line of the latency log, while the log is on.
     pub fn log(&self, fate: Fate) {
         if let Some(times) = &self.times {
@@ -578,6 +591,8 @@ fn decode(attempt: DecoderAttempt, video_context: &VideoContext, window: &Window
             let unit = Unit {
                 received: encoded.received,
                 handed_over: encoded.handed_over,
+                delay: encoded.delay,
+                left_at: encoded.left_at,
                 codec: encoded.codec,
                 message: Message::of(encoded.codec, &encoded.data),
                 times: dequeued.map(|(intake, dequeued)| FrameTimes {
@@ -823,6 +838,29 @@ mod tests {
         assert_that!(slot.is_waiting(), eq(false));
     }
 
+    /// A picture that was lost 250 ms before the one that shows its change waited that long, and with an
+    /// older OS Services only the way counts.
+    #[test]
+    fn a_change_that_comes_late_waited_to_be_sent() {
+        let ms = std::time::Duration::from_millis;
+        let now = Instant::now();
+        let unit = |changed| Unit {
+            received: now,
+            handed_over: now,
+            delay: Some(ms(2)),
+            left_at: Some(1_251_000),
+            codec: VideoCodec::H265,
+            message: Message {
+                encode: Some(ms(1)),
+                changed,
+                ..Message::of(VideoCodec::H265, &[])
+            },
+            times: None,
+        };
+        assert_that!(unit(Some(1_000_000)).delay(), some(eq(ms(252))));
+        assert_that!(unit(None).delay(), some(eq(ms(2))));
+    }
+
     /// The picture handed out belongs to the unit whose tag it carries, not to the newest
     /// unit of the pass, which a decoder may have skipped; settling empties the pass.
     #[test]
@@ -831,6 +869,8 @@ mod tests {
         let unit = |millis| Unit {
             received: start + std::time::Duration::from_millis(millis),
             handed_over: start + std::time::Duration::from_millis(millis),
+            delay: None,
+            left_at: None,
             codec: VideoCodec::H265,
             message: Message::of(VideoCodec::H265, &[]),
             times: None,
