@@ -2476,7 +2476,7 @@ mod tests {
     use dimpl::crypto::Dtls12CipherSuite;
     use futures_util::future::join_all;
     use googletest::prelude::*;
-    use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
+    use jetkvm_desktop_device::{Computer, Device, DeviceOptions, reserved_address};
     use jetkvm_desktop_pairing::service::{Checked, Connection, Message as First};
     use jetkvm_desktop_pairing::{KeyPair, Read};
     use serde_json::json;
@@ -2633,10 +2633,7 @@ mod tests {
             Device::start(options).await
         };
         // Two free ports take the place of those where every device is.
-        let (one, other) = (start(0, "").await?, start(0, "").await?);
-        let (port, other_port) = (one.address().port(), other.address().port());
-        one.stop().await;
-        other.stop().await;
+        let (port, other_port) = (reserved_address().port(), reserved_address().port());
         let address = DeviceAddress::for_test(Ipv4Addr::LOCALHOST, [other_port, port]);
         let connect = async |address: DeviceAddress, login: Option<Login>| {
             let (video, _) = std::sync::mpsc::sync_channel(1);

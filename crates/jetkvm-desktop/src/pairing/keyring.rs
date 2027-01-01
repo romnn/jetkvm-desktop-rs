@@ -286,15 +286,14 @@ fn own_name() -> Name {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use jetkvm_desktop_device::reserved_address;
 
     /// Where nobody listens, the code is not to blame.
     #[gtest]
     #[tokio::test]
     async fn a_computer_that_is_off_gives_no_answer() -> googletest::Result<()> {
         let folder = tempfile::tempdir()?;
-        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = gone.local_addr()?.to_string();
-        drop(gone);
+        let address = reserved_address().to_string();
         let options = PairOptions {
             partner: Partner {
                 addresses: vec![address.parse()?],

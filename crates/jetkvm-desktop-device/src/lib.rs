@@ -23,6 +23,7 @@ mod viewer;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use jetkvm_desktop_pairing::PublicKey;
 use str0m::RtcConfig;
@@ -36,6 +37,29 @@ pub use viewer::{Call, Event, FILE_CHANNEL, VideoFrame, Viewer, VoicePacket};
 
 use connection::Seat;
 use login::Lock;
+
+/// An address of this computer for a test that leaves it free for a while, which no other test gets then.
+///
+/// Systems give a port from 32768 on to whoever asks for any, so these are below that. nextest runs each
+/// test as a process of its own, and those at the same time have different ones.
+pub fn reserved_address() -> SocketAddr {
+    const FIRST: u32 = 10_000;
+    const PORTS: u32 = 22_000;
+    const FOR_EACH_PROCESS: u32 = 8;
+    static USED: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let used = USED.fetch_add(1, Ordering::Relaxed);
+        let number = std::process::id()
+            .wrapping_mul(FOR_EACH_PROCESS)
+            .wrapping_add(used);
+        let port = u16::try_from(FIRST + number % PORTS).unwrap_or(u16::MAX);
+        let address = (Ipv4Addr::LOCALHOST, port).into();
+        // Another program can have it.
+        if std::net::TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
+}
 
 /// How a [`Device`] is set up.
 #[derive(Debug, Clone)]

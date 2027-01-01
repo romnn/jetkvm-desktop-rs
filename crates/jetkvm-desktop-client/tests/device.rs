@@ -44,7 +44,9 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 /// How long a step of a test may take before it counts as failed.
-const STEP_LIMIT: Duration = Duration::from_secs(5);
+///
+/// It only ends a test that hangs, as a busy computer can take many seconds to hash a password.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
 
 fn session_options(
     acquaintance: Acquaintance,
