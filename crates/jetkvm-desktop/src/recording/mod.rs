@@ -12,6 +12,7 @@ pub mod tests;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, WrapErr as _};
@@ -73,8 +74,6 @@ enum Item {
     Picture {
         frame: EncodedFrame,
         gap: Gap,
-        /// How many items found no room since the last picture that did.
-        lost: u32,
     },
     Sound {
         packet: EncodedAudio,
@@ -105,6 +104,8 @@ enum Gap {
 /// Where the sessions hand over what is to be recorded.
 pub struct Feed {
     items: Sender<Item>,
+    /// How many items found no room, as far as the log does not say so.
+    lost: Arc<AtomicU32>,
     /// Only the one session in use looks at it.
     progress: Mutex<Progress>,
     tell: Arc<Tell>,
@@ -118,7 +119,6 @@ type Tell = dyn Fn(News) + Send + Sync;
 struct Progress {
     gap: Gap,
     begins: bool,
-    lost: u32,
     keyframes: Keyframes,
 }
 
@@ -144,16 +144,12 @@ impl Feed {
         let item = Item::Picture {
             frame: frame.clone(),
             gap,
-            lost: progress.lost,
         };
         match self.items.try_send(item) {
-            Ok(()) => {
-                progress.gap = Gap::None;
-                progress.lost = 0;
-            }
+            Ok(()) => progress.gap = Gap::None,
             Err(TrySendError::Full(_)) => {
                 progress.gap = gap.max(Gap::Loss);
-                progress.lost += 1;
+                self.lost.fetch_add(1, Ordering::Relaxed);
             }
             // The recording broke off.
             Err(TrySendError::Disconnected(_)) => return,
@@ -172,7 +168,9 @@ impl Feed {
         // The gap in the sound shows by the next packet's position.
         match self.items.try_send(Item::Sound { packet, begins }) {
             Ok(()) => progress.begins = false,
-            Err(_) => progress.lost += 1,
+            Err(_) => {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -251,14 +249,16 @@ impl Recorder {
             .transpose()
             .wrap_err("the microphone cannot be recorded")?;
         let tell: Arc<Tell> = Arc::new(tell);
+        let lost = Arc::<AtomicU32>::default();
         let (end, ended) = crossbeam_channel::bounded(1);
         // The app may end without this thread, which a disk can hold for as long as it likes.
         std::thread::Builder::new()
             .name("recording".into())
             .spawn({
                 let tell = Arc::clone(&tell);
+                let recording = Recording::new(files, microphone, Arc::clone(&lost));
                 move || {
-                    let written = Recording::new(files, microphone).write(&queue);
+                    let written = recording.write(&queue);
                     if let Err(err) = &written {
                         tracing::error!("the recording broke off: {err:#}");
                         tell(News::BrokeOff);
@@ -268,6 +268,7 @@ impl Recorder {
             })?;
         let feed = Arc::new(Feed {
             items,
+            lost,
             progress: Mutex::default(),
             tell,
         });
@@ -431,8 +432,8 @@ struct Recording {
     pictures: Option<Pictures>,
     /// Whether a picture is missing, so that the file can only go on with a keyframe.
     needs_keyframe: bool,
-    /// How many items found no room in the queue, as far as the log does not say so.
-    lost: u32,
+    /// What the [`Feed`] counts.
+    lost: Arc<AtomicU32>,
     sound: Option<Sound>,
     voice: Option<Voice>,
 }
@@ -462,7 +463,7 @@ struct Voice {
 }
 
 impl Recording {
-    fn new(files: Files, microphone: Option<u32>) -> Self {
+    fn new(files: Files, microphone: Option<u32>, lost: Arc<AtomicU32>) -> Self {
         Self {
             files,
             microphone,
@@ -470,7 +471,7 @@ impl Recording {
             current: None,
             pictures: None,
             needs_keyframe: true,
-            lost: 0,
+            lost,
             sound: None,
             voice: None,
         }
@@ -480,10 +481,7 @@ impl Recording {
     fn write(mut self, queue: &Receiver<Item>) -> eyre::Result<()> {
         loop {
             match queue.recv_timeout(PIECE) {
-                Ok(Item::Picture { frame, gap, lost }) => {
-                    self.lost += lost;
-                    self.picture(&frame, gap)?;
-                }
+                Ok(Item::Picture { frame, gap }) => self.picture(&frame, gap)?,
                 Ok(Item::Sound { packet, begins }) => self.sound(&packet, begins)?,
                 Ok(Item::Voice { recorded, samples }) => self.voice(recorded, &samples)?,
                 Ok(Item::MicrophoneFailed(err)) => {
@@ -554,6 +552,7 @@ impl Recording {
 
     /// Goes on in the next file from `now` on.
     fn begin(&mut self, format: Format, now: Instant) -> eyre::Result<()> {
+        self.drain();
         let sound = if let Some(Current { file, began, .. }) = self.current.take() {
             file.close(now.saturating_duration_since(began))?
         } else {
@@ -571,9 +570,9 @@ impl Recording {
         Ok(())
     }
 
-    /// Says once what the disk was too slow for, as soon as the recording goes on.
-    fn report_loss(&mut self) {
-        let lost = std::mem::take(&mut self.lost);
+    /// Says once what the disk was too slow for, at the next keyframe or the end.
+    fn report_loss(&self) {
+        let lost = self.lost.swap(0, Ordering::Relaxed);
         if lost > 0 {
             tracing::warn!(
                 "the disk was too slow for {lost} pictures and packets of sound, which the recording misses"
@@ -649,18 +648,26 @@ impl Recording {
     fn finish(&mut self, now: Instant) -> eyre::Result<()> {
         self.report_loss();
         self.advance(now)?;
-        if let Some(mut current) = self.current.take() {
-            if let Some(sound) = &mut self.sound {
-                current.finish(Source::Computer, &mut sound.stream);
-            }
-            if let Some(voice) = &mut self.voice {
-                current.finish(Source::Microphone, &mut voice.stream);
-            }
-            let end = now.saturating_duration_since(current.began);
-            let end = end.max(current.file.end_of_sound());
-            current.file.close(end)?;
+        self.drain();
+        if let Some(Current { file, began, .. }) = self.current.take() {
+            let end = now.saturating_duration_since(began);
+            let end = end.max(file.end_of_sound());
+            file.close(end)?;
         }
         Ok(())
+    }
+
+    /// Adds what both streams still have of their samples, before the file ends.
+    fn drain(&mut self) {
+        let Some(current) = &mut self.current else {
+            return;
+        };
+        if let Some(sound) = &mut self.sound {
+            current.finish(Source::Computer, &mut sound.stream);
+        }
+        if let Some(voice) = &mut self.voice {
+            current.finish(Source::Microphone, &mut voice.stream);
+        }
     }
 }
 

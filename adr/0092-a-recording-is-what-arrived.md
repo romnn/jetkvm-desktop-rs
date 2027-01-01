@@ -5,7 +5,7 @@
 Extends the tap of [ADR 23](0023-a-tv-plays-the-stream-with-moonlight.md) and the pointer of
 [ADR 40](0040-one-pointer.md) to a recording.
 
-**Nobody has recorded a real session yet.**
+**One real session was recorded so far,** of a minute through a JetKVM, with a microphone, on Linux.
 What is measured here comes from generated pictures and sound
 ([#368](https://github.com/romnn/jetkvm-desktop-rs/issues/368)).
 
@@ -73,7 +73,7 @@ A screencast shows how somebody uses the other computer, with their voice in a t
   playback of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) does.
   No sample of a stream is left out or added for that.
 - A stream begins anew with a session, with another codec, and after more than a second without sound.
-  Before that, and before each silence, all that the resampler still holds goes into the file.
+  Before that, before each silence and before the next file, all that the resampler still holds goes into the file.
 - A new session goes on in the same file.
   The last picture stands until the first new one, the computer is silent, and the microphone goes on.
 

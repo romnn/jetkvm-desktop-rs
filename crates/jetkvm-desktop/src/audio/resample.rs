@@ -87,14 +87,12 @@ impl<const CHANNELS: usize> Resampler<CHANNELS> {
         )?;
         let output = vec![[0.0; CHANNELS]; sinc.output_frames_max()];
         let pending = Vec::with_capacity(sinc.input_frames_max() * 2);
-        let mut resampler = Self {
+        Ok(Self {
+            held: count(sinc.output_delay()),
             sinc,
             pending,
-            held: 0.0,
             output,
-        };
-        resampler.reset();
-        Ok(resampler)
+        })
     }
 
     /// Starts over, as if silence came before.

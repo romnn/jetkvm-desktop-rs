@@ -14,7 +14,8 @@ This records the picture and the sound of the other computer, from the first pic
 The video is stored as it arrives, so recording takes no quality and next to no processor time.
 
 > [!NOTE]
-> Nobody has recorded a real session yet, only test clips and generated sound on Linux.
+> Recording is new. It was tried on Linux, through a JetKVM and with a microphone, but not yet with the sound of a
+> real computer, on macOS or on Windows.
 
 - **To end it,** close the viewer or press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal.
   The viewer then waits for the disk for up to two seconds, and ends with an error if that is not enough.
@@ -54,7 +55,8 @@ If the microphone gives no sound, the viewer says so instead of starting.
   A microphone beside speakers records the other computer too.
 - **On a Mac,** the system asks for the permission in the name of your terminal.
 
-Most players play only one of the two tracks at a time.
+Most players start with the other computer's sound and play only one of the two tracks at a time.
+In VLC, **Audio → Audio Track** switches to your voice.
 To hear both, for example with [mpv](https://mpv.io):
 
 ```sh

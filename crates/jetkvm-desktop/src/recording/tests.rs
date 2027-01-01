@@ -271,7 +271,7 @@ impl Trial {
         let folder = tempfile::tempdir()?;
         let files = Files::create(folder.path().join("demo.mkv"))?;
         Ok(Self {
-            recording: Recording::new(files, microphone),
+            recording: Recording::new(files, microphone, Arc::default()),
             start: Instant::now(),
             folder,
         })
@@ -606,6 +606,49 @@ fn a_missing_picture_leaves_no_broken_ones() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The codes of silence and of the loudest sample in PCMU
+const SILENCE: u8 = 0xff;
+const LOUDEST: u8 = 0x80;
+
+fn pcmu(data: Vec<u8>, position: u64, arrived: Instant) -> EncodedAudio {
+    EncodedAudio {
+        codec: AudioCodec::Pcmu,
+        data: data.into(),
+        position,
+        contiguous: true,
+        received: arrived,
+    }
+}
+
+/// Returns how loud this part of a track is.
+fn loudness(sound: &[f32]) -> f32 {
+    sound.iter().map(|sample| sample.abs()).fold(0.0, f32::max)
+}
+
+impl Trial {
+    /// Begins with a tenth of a second of silence in both tracks, whose very last sample is loud.
+    ///
+    /// The microphone's ends with a part of what its resampler takes at once.
+    fn click(&mut self) -> eyre::Result<()> {
+        self.start(&SMALL)?;
+        for number in 0..5 {
+            let mut data = vec![SILENCE; 160];
+            if number == 4 {
+                data[159] = LOUDEST;
+            }
+            let packet = pcmu(data, number * PACKET, self.at(number * 20));
+            self.recording.sound(&packet, number == 0)?;
+        }
+        let mut voice = vec![[0.0]; 4_410];
+        voice[4_409] = [1.0];
+        for (number, part) in voice.chunks(256).enumerate() {
+            let recorded = self.at(0) + microphone::length(number * 256, 44_100);
+            self.recording.voice(recorded, part)?;
+        }
+        Ok(())
+    }
+}
+
 /// The last sample before each edge is in the file, where it belongs, and nothing of it comes later.
 #[gtest]
 fn no_sound_is_lost_at_an_edge() -> eyre::Result<()> {
@@ -618,16 +661,6 @@ fn no_sound_is_lost_at_an_edge() -> eyre::Result<()> {
         /// So many milliseconds without sound.
         Pause(u64),
     }
-    // The codes of silence and of the loudest sample
-    let mut click = vec![0xff; 160];
-    click[159] = 0x80;
-    let packet = |data: Vec<u8>, position, arrived| EncodedAudio {
-        codec: AudioCodec::Pcmu,
-        data: data.into(),
-        position,
-        contiguous: true,
-        received: arrived,
-    };
     for edge in [
         Edge::End,
         Edge::Session,
@@ -637,34 +670,18 @@ fn no_sound_is_lost_at_an_edge() -> eyre::Result<()> {
         Edge::Pause(9_000),
     ] {
         let mut trial = Trial::new(Some(44_100))?;
-        trial.start(&SMALL)?;
-        // Both end after 100 ms, the microphone's with a part of what its resampler takes at once.
-        for number in 0..5 {
-            let data = if number == 4 {
-                click.clone()
-            } else {
-                vec![0xff; 160]
-            };
-            let packet = packet(data, number * PACKET, trial.at(number * 20));
-            trial.recording.sound(&packet, number == 0)?;
-        }
-        let mut voice = vec![[0.0]; 4_410];
-        voice[4_409] = [1.0];
-        for (number, part) in voice.chunks(256).enumerate() {
-            let recorded = trial.at(0) + microphone::length(number * 256, 44_100);
-            trial.recording.voice(recorded, part)?;
-        }
+        trial.click()?;
         let after = match edge {
             Edge::End => None,
-            Edge::Session => Some((100, packet(vec![0xff; 160], 0, trial.at(100)), true)),
+            Edge::Session => Some((100, pcmu(vec![SILENCE; 160], 0, trial.at(100)), true)),
             Edge::Codec => {
-                let mut packet = packet(Vec::new(), 5 * PACKET, trial.at(100));
+                let mut packet = pcmu(Vec::new(), 5 * PACKET, trial.at(100));
                 packet.codec = AudioCodec::Opus;
                 Some((100, packet, false))
             }
             Edge::Pause(pause) => {
                 let position = 5 * PACKET + pause * 8;
-                let packet = packet(vec![0xff; 160], position, trial.at(100 + pause));
+                let packet = pcmu(vec![SILENCE; 160], position, trial.at(100 + pause));
                 Some((100 + pause, packet, false))
             }
         };
@@ -676,14 +693,32 @@ fn no_sound_is_lost_at_an_edge() -> eyre::Result<()> {
         }
         let movie = trial.close(end)?;
         for sound in [movie.computer, movie.microphone] {
-            let loud = |range: std::ops::Range<usize>| {
-                let samples = sound[range].iter().map(|sample| sample.abs());
-                samples.fold(0.0, f32::max)
-            };
             expect_that!(sound.len(), ge(4_800), "{edge:?}");
-            expect_that!(loud(4_775..4_800), gt(0.5), "{edge:?}");
-            expect_that!(loud(0..4_700), lt(0.1), "{edge:?}");
-            expect_that!(loud(4_800..sound.len()), lt(0.5), "{edge:?}");
+            expect_that!(loudness(&sound[4_775..4_800]), gt(0.5), "{edge:?}");
+            expect_that!(loudness(&sound[0..4_700]), lt(0.1), "{edge:?}");
+            expect_that!(loudness(&sound[4_800..]), lt(0.5), "{edge:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The last sample before a change of the size stays in its file, also when no sound follows, and the next
+/// file begins without it.
+#[gtest]
+fn a_cut_takes_no_sound_along() -> eyre::Result<()> {
+    for cut in [101, 1_000, 9_000] {
+        let mut trial = Trial::new(Some(44_100))?;
+        trial.click()?;
+        trial.picture(cut, &LARGE.start(), true)?;
+        let first = trial.close(cut + 1_000)?;
+        for sound in [first.computer, first.microphone] {
+            expect_that!(sound.len() as u64, eq(cut * 48));
+            expect_that!(loudness(&sound[4_775..4_800]), gt(0.5), "{cut}");
+        }
+        let next = trial.movie("demo-2.mkv")?;
+        for sound in [next.computer, next.microphone] {
+            expect_that!(sound.len(), eq(48_000));
+            expect_that!(loudness(&sound), eq(0.0), "{cut}");
         }
     }
     Ok(())
@@ -775,26 +810,24 @@ fn keyframes_are_asked_for_once_a_minute() {
     expect_that!(are_due(113, false, true), eq(false));
 }
 
-/// A feed whose queue has room for so many items, with the queue and the news.
-fn feed(room: usize) -> (Feed, Receiver<Item>, Receiver<News>) {
-    let (items, queue) = crossbeam_channel::bounded(room);
-    let (tell, news) = crossbeam_channel::unbounded();
-    let feed = Feed {
-        items,
-        progress: Mutex::default(),
-        tell: Arc::new(move |news| tell.send(news).unwrap_or_default()),
-    };
-    (feed, queue, news)
-}
-
 impl Trial {
+    /// Returns a feed whose queue has room for so many items, with the queue and the news.
+    fn feed(&self, room: usize) -> (Feed, Receiver<Item>, Receiver<News>) {
+        let (items, queue) = crossbeam_channel::bounded(room);
+        let (tell, news) = crossbeam_channel::unbounded();
+        let feed = Feed {
+            items,
+            lost: Arc::clone(&self.recording.lost),
+            progress: Mutex::default(),
+            tell: Arc::new(move |news| tell.send(news).unwrap_or_default()),
+        };
+        (feed, queue, news)
+    }
+
     /// Takes in the pictures that wait in the `queue`.
     fn drain(&mut self, queue: &Receiver<Item>) -> eyre::Result<()> {
         queue.try_iter().try_for_each(|item| match item {
-            Item::Picture { frame, gap, lost } => {
-                self.recording.lost += lost;
-                self.recording.picture(&frame, gap)
-            }
+            Item::Picture { frame, gap } => self.recording.picture(&frame, gap),
             _ => Ok(()),
         })
     }
@@ -804,8 +837,9 @@ impl Trial {
 /// is asked for, and the file goes on with the next one.
 #[gtest]
 fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
-    let (feed, queue, news) = feed(3);
     let mut trial = Trial::new(None)?;
+    let (feed, queue, news) = trial.feed(3);
+    let lost = || feed.lost.load(Ordering::Relaxed);
     let hand_over = |trial: &Trial, number: u64, data: &[u8], keyframe| {
         let frame = frame(trial.at(number * 20), data, keyframe);
         feed.picture(&frame, number > 0, number > 0);
@@ -816,16 +850,22 @@ fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
         hand_over(&trial, number, SMALL.next, false);
         feed.sound(&tone(number, trial.at(number * 20)), true);
     }
+    expect_that!(lost(), eq(17));
     trial.drain(&queue)?;
     hand_over(&trial, 10, SMALL.next, false);
     trial.drain(&queue)?;
-    expect_that!(trial.recording.lost, eq(17));
     // The session is the same, so the next keyframe needs no new parameter sets.
     hand_over(&trial, 11, SMALL.keyframe, true);
     hand_over(&trial, 12, SMALL.next, false);
     trial.drain(&queue)?;
-    expect_that!(trial.recording.lost, eq(0));
+    expect_that!(lost(), eq(0));
+    // A loss that no picture follows is reported at the end.
+    for number in 13..17 {
+        feed.sound(&tone(number, trial.at(number * 20)), true);
+    }
+    expect_that!(lost(), eq(1));
     expect_that!(trial.close(300)?.times(), eq(&[0, 20, 220, 240]));
+    expect_that!(lost(), eq(0));
     expect_that!(news.try_iter().count(), eq(0));
     Ok(())
 }
@@ -834,8 +874,8 @@ fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
 /// packet of sound, finds no room.
 #[gtest]
 fn a_session_begins_anew_also_with_a_full_queue() -> eyre::Result<()> {
-    let (feed, queue, _news) = feed(1);
     let mut trial = Trial::new(None)?;
+    let (feed, queue, _news) = trial.feed(1);
     feed.picture(&frame(trial.at(0), &SMALL.start(), true), true, false);
     // The next session, whose first ones are lost.
     feed.picture(&frame(trial.at(20), SMALL.sets, false), true, false);
@@ -868,11 +908,14 @@ impl Input for Microphone {
     }
 }
 
-/// Opens a [`Microphone`] that gives a tenth of a second at once, and then whatever comes into the sink that
+/// How long ago a [`voice`] began.
+const AGO: Duration = Duration::from_secs(1);
+
+/// Opens a [`Microphone`] that gives a tenth of a second at once, recorded [`AGO`], and then whatever comes into the sink that
 /// `sinks` gets.
 fn voice(sinks: Sender<Sink>) -> impl FnOnce(Sink) -> eyre::Result<Opened<Microphone>> {
     move |mut sink| {
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 4_800));
+        sink.write(RATE, Some(AGO), std::iter::repeat_n(0.5, 4_800));
         sinks.send(sink).ok();
         Ok(Opened {
             input: Microphone,
@@ -904,27 +947,27 @@ async fn an_unplugged_microphone_ends_the_recording() -> eyre::Result<()> {
             items.send(Item::Picture {
                 frame: frame(*recorded, &SMALL.start(), true),
                 gap: Gap::Session,
-                lost: 0,
             })?;
         }
         samples += part.len();
         items.send(item)?;
     }
-    // All of it has arrived.
-    sink.recv_timeout(LIMIT)?.signs.fail("it was unplugged");
+    // All of it has arrived, and the sink outlives the failure.
+    let sink = sink.recv_timeout(LIMIT)?;
+    sink.signs.fail("it was unplugged");
     items.send(block_in_place(|| heard.recv_timeout(LIMIT))?)?;
 
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("demo.mkv");
-    let recording = Recording::new(Files::create(path.clone())?, Some(rate));
+    let recording = Recording::new(Files::create(path.clone())?, Some(rate), Arc::default());
     let ended = recording.write(&queue).map_err(|err| format!("{err:#}"));
     expect_that!(ended, err(contains_substring("it was unplugged")));
     let movie = Movie::open(&path)?;
-    expect_that!(movie.duration, some(ge(100.0)));
+    expect_that!(movie.duration, some(ge(1_000.0)));
     expect_that!(movie.index, eq(&[[0, 0]]));
     // Past the ringing of the filter at both edges
     expect_that!(movie.microphone[100..4_700], each(near(0.5, 0.01)));
-    expect_that!(movie.microphone.get(4_900..), some(each(near(0.0, 0.01))));
+    expect_that!(movie.microphone[4_900..48_000], each(near(0.0, 0.01)));
     Ok(())
 }
 
@@ -947,12 +990,13 @@ async fn a_writer_that_hangs_does_not_hold_up_the_end() -> eyre::Result<()> {
     };
     let runtime = Handle::current();
     let recorder = block_in_place(|| Recorder::with(files, Some(voice(sinks)), &runtime, tell))?;
-    sink.recv_timeout(LIMIT)?.signs.fail("it was unplugged");
+    let sink = sink.recv_timeout(LIMIT)?;
+    sink.signs.fail("it was unplugged");
     block_in_place(|| is_held.recv_timeout(LIMIT))?;
 
     let feed = recorder.feed();
     let now = Instant::now();
-    while feed.progress.lock().lost == 0 {
+    while feed.lost.load(Ordering::Relaxed) == 0 {
         feed.picture(&frame(now, SMALL.next, false), true, true);
     }
     let ended = block_in_place(|| recorder.finish(Duration::from_millis(1)));
@@ -961,13 +1005,12 @@ async fn a_writer_that_hangs_does_not_hold_up_the_end() -> eyre::Result<()> {
 
     // ast-grep-ignore: no-explicit-drop
     drop(release);
-    let gone = || loop {
-        // The queue goes with the thread.
-        if let Err(SendTimeoutError::Disconnected(_)) = feed.items.send_timeout(Item::End, LIMIT) {
-            return;
-        }
-    };
-    block_in_place(gone);
+    // The queue, which is still full, goes with the thread.
+    let is_gone = block_in_place(|| {
+        let sent = feed.items.send_timeout(Item::End, LIMIT);
+        matches!(sent, Err(SendTimeoutError::Disconnected(_)))
+    });
+    expect_that!(is_gone, eq(true));
     Ok(())
 }
 
