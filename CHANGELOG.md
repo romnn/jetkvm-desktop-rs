@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.2.1
+
 - **Record a screencast.** `jetkvm-desktop --record demo.mkv` records the other computer's picture as it arrives, and its sound, until you leave the viewer. `--include-microphone` adds your voice in a track of its own, which the other computer does not hear, and `--include-microphone="Desk Mic"` takes another microphone than the default one. When the picture's size or codec changes, the recording goes on in `demo-2.mkv`. ([#372](https://github.com/romnn/jetkvm-desktop-rs/pull/372))
 
 ## v1.2.0
