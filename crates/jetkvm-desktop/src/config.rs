@@ -1650,7 +1650,9 @@ impl Place {
         if existing.is_some() {
             file.as_file()
                 .set_permissions(path.metadata()?.permissions())?;
-            file.persist(&path)?;
+            // Windows lets the standard library replace a file that a process reads at this moment, and not the
+            // function of `tempfile`.
+            std::fs::rename(file.into_temp_path(), &path)?;
         } else {
             // Whatever has taken the place meanwhile stays, and so does a link to a missing file.
             file.persist_noclobber(&path).map_err(|err| err.error)?;
