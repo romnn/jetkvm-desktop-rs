@@ -262,8 +262,10 @@ tasks:
         cmds:
             # A release builds the static FFmpeg anew, and attaches the one source that is there.
             - rm -rf target/ffmpeg/release
+            # GoReleaser would end after an hour, and the six builds can take longer than that.
+            # The workflow has the limit that counts.
             - task: goreleaser
-              vars: { GORELEASER_ARGS: "release --clean" }
+              vars: { GORELEASER_ARGS: "release --clean --timeout 2h" }
 
     # Hugo leaves code blocks plain, and illumine highlights them in the built pages.
     # Both work on the same directory, so the task takes no Hugo arguments that could move its output.
