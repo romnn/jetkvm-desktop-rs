@@ -1261,11 +1261,17 @@ mod tests {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        renderer.draw(
-            &mut target.pass(&mut encoder, None),
-            viewport,
-            Scaling::Bilinear,
-        );
+        let prepared = renderer
+            .prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                viewport,
+                Scaling::Bilinear,
+                0.0,
+            )
+            .or_fail()?;
+        renderer.draw(&mut target.pass(&mut encoder, None), &prepared);
         Ok((target, encoder))
     }
 

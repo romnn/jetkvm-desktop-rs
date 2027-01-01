@@ -928,11 +928,14 @@ impl Viewer {
             reason = "the size of a screen fits an f32"
         )]
         let whole = Viewport::fit(size, size.width as f32, size.height as f32);
-        self.renderer.draw(
-            &mut target.pass(&mut encoder, None),
-            whole,
-            Scaling::default(),
-        );
+        let scaling = Scaling::default();
+        let prepared = self
+            .renderer
+            .prepare(device, queue, &mut encoder, whole, scaling, 0.0);
+        if let Some(prepared) = prepared {
+            let mut pass = target.pass(&mut encoder, None);
+            self.renderer.draw(&mut pass, &prepared);
+        }
         let pixels = target.pixels(&self.gpu, encoder)?;
         self.picture = Some(target);
         let shown = size == self.monitor && has_number(number, &pixels, size);

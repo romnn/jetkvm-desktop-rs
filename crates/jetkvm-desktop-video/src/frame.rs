@@ -94,6 +94,20 @@ pub enum Siting {
     Second,
 }
 
+impl Siting {
+    /// How far a place in the picture lies from where it would be with [`Self::Midway`], in chroma samples.
+    pub(crate) fn offset(self) -> f32 {
+        // Chroma on the first luma sample sits half a luma sample, a quarter of a chroma
+        // sample, before chroma midway between the two, which in chroma coordinates moves every
+        // luma position a quarter sample on; chroma on the second sits as far after.
+        match self {
+            Self::First => 0.25,
+            Self::Midway => 0.0,
+            Self::Second => -0.25,
+        }
+    }
+}
+
 /// A YUV to RGB conversion matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorMatrix {

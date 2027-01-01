@@ -7,6 +7,7 @@
 
 mod blur;
 pub mod decode;
+mod filter;
 pub mod frame;
 pub mod render;
 

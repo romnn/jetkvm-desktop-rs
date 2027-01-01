@@ -49,14 +49,16 @@ pub struct Gpu {
 
 impl Gpu {
     /// Opens a device on the adapter `WGPU_ADAPTER_NAME` names, or else on the default one,
-    /// with those of the `wanted` features the adapter has.
+    /// with those of the `wanted` features the adapter has, through the API that `WGPU_BACKEND`
+    /// names, such as `gl`.
     ///
     /// # Errors
     ///
     /// Returns an error if no adapter or device is available.
     pub fn new(wanted: wgpu::Features) -> Result<Self, Error> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let instance = wgpu::Instance::default();
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = runtime.block_on(wgpu::util::initialize_adapter_from_env_or_default(
             &instance, None,
         ))?;

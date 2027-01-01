@@ -28,7 +28,7 @@ mod common;
 
 /// The sizes each algorithm draws into: down to a pixel, where area's cost per pixel is
 /// largest, the common window sizes, one to one with a 4K picture, and an enlargement.
-const TARGETS: [[u32; 2]; 11] = [
+const TARGETS: [[u32; 2]; 12] = [
     [1, 1],
     [4, 2],
     [16, 9],
@@ -38,6 +38,7 @@ const TARGETS: [[u32; 2]; 11] = [
     [800, 450],
     [1920, 1080],
     [2560, 1440],
+    [3464, 1948],
     [3840, 2160],
     [5120, 2880],
 ];
@@ -137,11 +138,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for &scaling in Scaling::all() {
             let target = Target::new(&gpu, 800, 450, FORMAT);
             let mut encoder = encoder(&gpu);
-            renderer.draw(
-                &mut target.pass(&mut encoder, None),
-                all_of([800, 450]),
-                scaling,
-            );
+            let prepared = renderer
+                .prepare(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut encoder,
+                    all_of([800, 450]),
+                    scaling,
+                    0.0,
+                )
+                .ok_or("there is no picture")?;
+            renderer.draw(&mut target.pass(&mut encoder, None), &prepared);
             let pixels = target.pixels(&gpu, encoder)?;
             let file = std::path::Path::new(directory).join(format!("{scaling}.ppm"));
             let mut ppm = b"P6 800 450 255\n".to_vec();
@@ -231,7 +238,7 @@ fn time(
     let [width, height] = size;
     let viewport = all_of(size);
     let target = Target::new(gpu, width, height, FORMAT);
-    // Begins the time of a blur, whose passes are its own, with next to nothing to clear.
+    // Begins the time before the passes that come before the draw, with next to nothing to clear.
     let start = Target::new(gpu, 1, 1, FORMAT);
     let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
         label: Some("draws"),
@@ -258,17 +265,18 @@ fn time(
             beginning_of_pass_write_index: begin,
             end_of_pass_write_index: end,
         };
-        let (begin, end) = (Some(2 * index), Some(2 * index + 1));
-        if blur > 0.0 {
-            start.pass(&mut encoder, Some(timestamps(begin, None)));
-        }
-        if let Some(blurred) = renderer.blur(&gpu.device, &gpu.queue, &mut encoder, viewport, blur)
-        {
-            let mut pass = target.pass(&mut encoder, Some(timestamps(None, end)));
-            renderer.draw_blurred(&mut pass, viewport, scaling, &blurred);
-        } else {
-            let mut pass = target.pass(&mut encoder, Some(timestamps(begin, end)));
-            renderer.draw(&mut pass, viewport, scaling);
+        start.pass(&mut encoder, Some(timestamps(Some(2 * index), None)));
+        let prepared = renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            viewport,
+            scaling,
+            blur,
+        );
+        let mut pass = target.pass(&mut encoder, Some(timestamps(None, Some(2 * index + 1))));
+        if let Some(prepared) = &prepared {
+            renderer.draw(&mut pass, prepared);
         }
     }
     encoder.resolve_query_set(&queries, 0..2 * draws, &resolved, 0);
