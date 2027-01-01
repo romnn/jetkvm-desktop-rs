@@ -1797,8 +1797,6 @@ mod tests {
         displays: Displays,
         /// Whether that session takes input.
         input_ready: bool,
-        /// Whether the JetKVM was in use before the direct way.
-        jetkvm_stood_in: bool,
         preference: watch::Sender<Preference>,
         video: watch::Sender<VideoChoices>,
         /// What the TV wishes, until this is dropped.
@@ -1912,7 +1910,6 @@ mod tests {
                 outlet,
                 displays: Displays::default(),
                 input_ready: false,
-                jetkvm_stood_in: false,
                 preference,
                 video,
                 needs_h264,
@@ -2016,15 +2013,11 @@ mod tests {
         ///
         /// The JetKVM waits for the direct way only a while, so it may be in use before that.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
-            let mut stood_in = false;
             let (way, session, output, displays, input_ready) = self
                 .next(|event| match event {
                     UserEvent::Session {
                         way: Way::JetKvm, ..
-                    } if wanted == Way::Direct => {
-                        stood_in = true;
-                        None
-                    }
+                    } if wanted == Way::Direct => None,
                     UserEvent::Session {
                         way,
                         session,
@@ -2040,7 +2033,6 @@ mod tests {
             self.output = output;
             self.displays = displays;
             self.input_ready = input_ready;
-            self.jetkvm_stood_in = stood_in;
             Ok(session)
         }
 
@@ -2200,12 +2192,9 @@ mod tests {
             app.takes_input().await?;
             press(&session, SHIFT);
             used.sees(&Seen::Key(SHIFT)).await?;
-            if way == Way::Direct && app.jetkvm_stood_in {
-                // It was left for the direct way, and then stands by anew.
-                jetkvm.sees(&Seen::Left).await?;
-                jetkvm.sees(&Seen::Viewer).await?;
-            }
-            let used = if shows_picture {
+            let used = if way == Way::Direct {
+                // It stands by from now on, also where it was in use before and was left for the direct way.
+                jetkvm.sees(&Seen::VideoPaused(true)).await?;
                 &mut direct
             } else {
                 &mut jetkvm
@@ -3713,7 +3702,7 @@ mod tests {
         let mut app = App::connect_to(address, None, None)?;
         let (_, password) = app.next(question).await?;
 
-        device.stop().await?;
+        let _gone = refusing(device.stop().await?)?;
         let mut computer = StandIn::os_services(other.listen(16)?, true, true)?;
         expect_that!(
             password

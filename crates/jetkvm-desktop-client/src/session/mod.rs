@@ -2664,8 +2664,8 @@ mod tests {
         let (_session, _events) = connect(asking.into(), Some(login.clone())).await?;
         expect_that!(device.accept().await, some(anything()));
 
-        // Only the other one is left, whose own first login has the same cookie
-        device.stop().await?;
+        // Only the other one answers now, whose own first login has the same cookie
+        let _silent = device.stop().await?;
         let asking = Endpoint::from(other.address());
         auth::login(&asking, "another").await?;
         let asked = connect(address, Some(login)).await.err();

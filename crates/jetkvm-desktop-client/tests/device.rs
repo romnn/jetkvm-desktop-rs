@@ -1452,32 +1452,26 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
 async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
     const LIMIT: Duration = Duration::from_secs(1);
 
-    let mut devices = Vec::new();
-    for (options, limit) in [
-        (computer(), LIMIT),
-        (computer(), STEP_LIMIT),
-        (DeviceOptions::default(), LIMIT),
-    ] {
-        let mut device = Device::start(options).await?;
-        let mut options = options_for(&device, None)?;
-        options.video_from_computer = Some(limit);
-        let (client, viewer) = session_with(&mut device, &mut options).await?;
-        devices.push((device, client, viewer));
-    }
-    let [
-        (_, client, viewer),
-        (_, patient, silent),
-        (_, to_jetkvm, jetkvm),
-    ] = devices.as_mut_slice()
-    else {
-        return fail!("expected three sessions");
+    let connect = |options, limit| {
+        Box::pin(async move {
+            let mut device = Device::start(options).await?;
+            let mut options = options_for(&device, None)?;
+            options.video_from_computer = Some(limit);
+            let (client, viewer) = session_with(&mut device, &mut options).await?;
+            googletest::Result::<_>::Ok((device, client, viewer))
+        })
     };
-    silent.fall_silent();
+    let (_patient, mut to_patient, patient) = connect(computer(), STEP_LIMIT).await?;
+    let (_jetkvm, mut to_jetkvm, jetkvm) = connect(DeviceOptions::default(), LIMIT).await?;
+    patient.fall_silent();
     jetkvm.fall_silent();
 
+    // The time runs as soon as the computer is there.
+    let mut last_word = Instant::now();
+    let (_computer, mut client, viewer) = connect(computer(), LIMIT).await?;
     let mut states = client.session.device_state();
     let begun = Instant::now();
-    let (mut last_word, mut word) = (begun, 0);
+    let mut word = 0;
     while last_word < begun + LIMIT * 5 / 4 {
         word += 1;
         let said = Instant::now();
@@ -1496,7 +1490,7 @@ async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
     expect_that!(last_word.elapsed(), ge(LIMIT));
     let silence = CloseReason::Disconnected("nothing arrives from it any more".into());
     expect_that!(reason, eq(&silence));
-    for other in [patient, to_jetkvm] {
+    for other in [&mut to_patient, &mut to_jetkvm] {
         expect_that!(other.events.try_recv().is_err(), eq(true));
     }
     Ok(())

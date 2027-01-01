@@ -478,10 +478,12 @@ async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
 
     let (at_office, answers) = held_back(&office).await?;
     let addresses = [liar.clone(), at_office.clone()];
-    let (paired, ()) = tokio::join!(pair_with(&addresses, &viewer, &code), async {
-        heard.recv().await;
+    let (paired, was_heard) = tokio::join!(pair_with(&addresses, &viewer, &code), async {
+        let was_heard = heard.recv().await.is_some();
         answers.send(()).ok();
+        was_heard
     });
+    expect_that!(was_heard, eq(true));
     let paired = paired??;
     expect_that!(paired.address, eq(&at_office));
     expect_that!(Some(paired.computer.key()), eq(office.key()));
@@ -495,10 +497,12 @@ async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
     };
     let mut options = options(destination, &viewer);
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let (connected, ()) = tokio::join!(Session::connect(&mut options, video, None), async {
-        heard.recv().await;
+    let (connected, was_heard) = tokio::join!(Session::connect(&mut options, video, None), async {
+        let was_heard = heard.recv().await.is_some();
         answers.send(()).ok();
+        was_heard
     });
+    expect_that!(was_heard, eq(true));
     let (session, _events) = connected?;
     expect_that!(session.computer(), eq(office.key()));
     expect_that!(options.acquaintance.proved_at, some(eq(&at_office)));
