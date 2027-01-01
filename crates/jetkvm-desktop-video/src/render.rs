@@ -181,8 +181,7 @@ pub struct VideoRenderer {
     packed: Vec<u8>,
 }
 
-/// A draw of the picture, whose passes before the one into the window [`VideoRenderer::prepare`]
-/// recorded.
+/// A picture ready for the window's render pass.
 #[must_use = "call draw with the pass into the window"]
 pub struct Prepared<'a> {
     renderer: &'a VideoRenderer,
@@ -196,39 +195,33 @@ impl Prepared<'_> {
     /// Draws the picture.
     pub fn draw(self, pass: &mut wgpu::RenderPass<'_>) {
         let Self {
-            renderer:
-                VideoRenderer {
-                    pipelines,
-                    filter,
-                    blur,
-                    ..
-                },
+            renderer,
             drawn,
-            viewport:
-                Viewport {
-                    x,
-                    y,
-                    width,
-                    height,
-                },
+            viewport,
             scaling,
             blurred,
         } = self;
+        let Viewport {
+            x,
+            y,
+            width,
+            height,
+        } = viewport;
         pass.set_viewport(x, y, width, height, 0.0, 1.0);
         if shows_sharp(blurred.as_ref()) {
             if scaling.kernel().is_none() {
-                pass.set_pipeline(pipelines.one_pass(drawn.layout(), scaling));
+                pass.set_pipeline(renderer.pipelines.one_pass(drawn.layout(), scaling));
                 pass.set_bind_group(0, &drawn.bind_group, &[]);
                 pass.draw(0..3, 0..1);
-            } else if let Some(Plan { packed, down, .. }) = filter.plan() {
-                pass.set_pipeline(pipelines.down());
+            } else if let Some(Plan { packed, down, .. }) = renderer.filter.plan() {
+                pass.set_pipeline(renderer.pipelines.down());
                 pass.set_bind_group(0, packed, &[]);
                 pass.set_bind_group(1, down, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
         if let Some(blurred) = blurred {
-            blur.draw(pass, &blurred);
+            renderer.blur.draw(pass, &blurred);
         }
     }
 }
@@ -611,7 +604,7 @@ impl VideoRenderer {
         }
         Some(Prepared {
             renderer: self,
-            drawn: self.drawn.as_ref()?,
+            drawn,
             viewport,
             scaling,
             blurred,
@@ -732,8 +725,6 @@ impl Pipelines {
         }
     }
 
-    /// Returns the pipeline that scales pictures of `layout` in one pass, with area if `scaling` is that
-    /// and bilinear otherwise, and creates it if nothing has yet, as the others do.
     fn one_pass(&self, layout: Layout, scaling: Scaling) -> &wgpu::RenderPipeline {
         let readers = self.readers(layout);
         let area = scaling == Scaling::Area;

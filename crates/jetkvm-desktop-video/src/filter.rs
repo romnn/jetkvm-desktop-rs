@@ -208,11 +208,11 @@ fn taps_down(luma: &Axis, chroma: &Axis, pixels: u32) -> Vec<Tap> {
             // Clamping can put both weights in the same row of luma.
             let (mut even, mut odd) = (0.0, 0.0);
             for (luma_row, share) in luma.by_ref().take(2) {
-                *(if luma_row % 2 == 0 {
-                    &mut even
+                if luma_row % 2 == 0 {
+                    even += share;
                 } else {
-                    &mut odd
-                }) += share;
+                    odd += share;
+                }
             }
             tap([index(row), even, odd, chroma_share])
         })
