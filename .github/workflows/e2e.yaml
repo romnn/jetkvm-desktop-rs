@@ -102,10 +102,25 @@ jobs:
               with:
                   name: programs
                   path: target/e2e-bin
+            # Ubuntu's mirror stands still at times, for longer than a job may take, so only a new runner image
+            # asks it for QEMU.
+            - name: Get the version of the runner image
+              run: echo "RUNNER_IMAGE=$ImageVersion" >> "$GITHUB_ENV"
+            - uses: actions/cache@v6
+              with:
+                  path: ~/qemu
+                  key: qemu-${{ env.RUNNER_IMAGE }}
             - name: Install QEMU
               run: |
-                  sudo apt-get update
-                  sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+                  if [ ! -d ~/qemu ]; then
+                      mkdir -p /tmp/qemu/partial
+                      sudo apt-get update
+                      sudo apt-get install -y --no-install-recommends --download-only \
+                          -o Dir::Cache::archives=/tmp/qemu qemu-system-x86 qemu-utils
+                      mkdir ~/qemu
+                      cp /tmp/qemu/*.deb ~/qemu/
+                  fi
+                  sudo dpkg --install ~/qemu/*.deb
                   # Where there is no such device, the run itself says so.
                   sudo chmod o+rw /dev/kvm || true
             # Saved only when the desktop's sessions passed, so that no image stays on which none can.
