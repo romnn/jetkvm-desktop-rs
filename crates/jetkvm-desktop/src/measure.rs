@@ -7,6 +7,8 @@ use cpu_time::ProcessTime;
 use jetkvm_desktop_client::session::{Statistics, VideoStatistics};
 use jetkvm_desktop_client::state::VideoState;
 
+use crate::side::history::{History, Values};
+
 /// How long a frame took on its way, from the first packet of its access unit.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -246,10 +248,15 @@ impl Meter {
         self.newest = Some(timing);
     }
 
-    /// Forgets the frames, as the user did not see every picture until `now`.
+    /// Forgets the frames, as the user did not see every picture until `now`, and breaks the `history`
+    /// there.
     ///
     /// The next frame can show a change that waited for that and not for the computers.
-    pub fn pause(&mut self, now: Instant) {
+    pub fn pause(&mut self, now: Instant, history: &mut History) {
+        // While nobody sees any picture, one break is enough.
+        if self.change.is_some() || self.newest.is_some() {
+            history.push(now, Values::default());
+        }
         *self = Self {
             before: self.before,
             ..Self::begin(now)
@@ -552,13 +559,30 @@ mod tests {
         meter.record(change(start, 2, 20, 2));
         expect_that!(latency(&mut meter), some(anything()));
         let back = start + Duration::from_secs(300);
-        meter.pause(back);
+        let mut history = History::default();
+        let slow = Values {
+            latency: Some(Latency {
+                encode: None,
+                network: 140.0,
+                decode: 0.0,
+            }),
+            ..Values::default()
+        };
+        history.push(start, slow);
+        meter.pause(back, &mut history);
+        meter.pause(back, &mut history);
+        expect_that!(history.live(), none());
         // One that waited in its slot, and one that repeats it.
         meter.record(change(start + Duration::from_secs(299), 3, 1, 299_000));
         meter.record(change(back, 3, 1, 300_000));
         expect_that!(latency(&mut meter), none());
         meter.record(change(back, 4, 20, 2));
-        expect_that!(latency(&mut meter).map(|all| all.sum()), some(eq(31.0)));
+        let latency = latency(&mut meter);
+        expect_that!(latency.map(|all| all.sum()), some(eq(31.0)));
+        // Nothing from before the pause is in the average, also without a measurement in between.
+        let fresh = Values { latency, ..slow };
+        history.push(back + Duration::from_secs(1), fresh);
+        expect_that!(history.live(), eq(latency));
     }
 
     /// A change that is here before anything says how long the way takes still counts, once that is known.

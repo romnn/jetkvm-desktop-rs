@@ -1781,7 +1781,7 @@ impl App {
         let was_hidden = view.facts.drawable_size().is_none();
         let changed = view.facts.follow_viewer(is_full, event);
         if was_hidden && view.facts.drawable_size().is_some() {
-            self.meter.pause(Instant::now());
+            self.meter.pause(Instant::now(), &mut self.history);
         }
         if !changed {
             return;
@@ -2212,7 +2212,7 @@ impl App {
                 });
                 self.stats.record(self.meter.newest(), presented);
                 if !drew_picture {
-                    self.meter.pause(presented);
+                    self.meter.pause(presented, &mut self.history);
                 } else if let Some(timing) = timing {
                     view.follow_draw(timing);
                 }
