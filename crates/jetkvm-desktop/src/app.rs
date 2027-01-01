@@ -1778,7 +1778,12 @@ impl App {
         let Some(view) = &mut self.view else {
             return;
         };
-        if !view.facts.follow_viewer(is_full, event) {
+        let was_hidden = view.facts.drawable_size().is_none();
+        let changed = view.facts.follow_viewer(is_full, event);
+        if was_hidden && view.facts.drawable_size().is_some() {
+            self.meter.pause(Instant::now());
+        }
+        if !changed {
             return;
         }
         view.hint_until = None;
@@ -2194,17 +2199,21 @@ impl App {
             self.redraw_at = after(next_draw);
             if let Some((unit, handed_out, taken)) = timing {
                 let presented = Instant::now();
-                let timing = unit.as_ref().map(|unit| Timing {
-                    received: unit.received,
-                    encode: unit.message.encode,
-                    network: unit.network(),
-                    change: unit.message.changed,
-                    complete: unit.handed_over.saturating_duration_since(unit.received),
-                    handed_out: handed_out.saturating_duration_since(unit.received),
-                    drawn: presented.saturating_duration_since(unit.received),
+                let timing = unit.as_ref().and_then(|unit| {
+                    Some(Timing {
+                        received: unit.received,
+                        encode: unit.message.encode,
+                        delay: unit.delay()?,
+                        change: unit.message.changed,
+                        complete: unit.handed_over.saturating_duration_since(unit.received),
+                        handed_out: handed_out.saturating_duration_since(unit.received),
+                        drawn: presented.saturating_duration_since(unit.received),
+                    })
                 });
                 self.stats.record(self.meter.newest(), presented);
-                if let Some(timing) = timing {
+                if !drew_picture {
+                    self.meter.pause(presented);
+                } else if let Some(timing) = timing {
                     view.follow_draw(timing);
                 }
                 if let Some(unit) = unit {

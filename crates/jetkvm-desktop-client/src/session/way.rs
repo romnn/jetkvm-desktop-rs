@@ -125,28 +125,31 @@ impl Way {
         self.round_trip = Some((round_trip, self.round_trips.with(now, round_trip)));
     }
 
-    /// Returns how long a picture took that was whole here at `arrived`: from when its last packet left,
-    /// if that has the stamp `left_at`, and otherwise from when its first one did, which was read at
-    /// `first_read`.
+    /// Returns how long the way takes at least, once a round trip is known.
+    pub(super) fn free(&self) -> Option<Duration> {
+        let (newest, least) = self.round_trip?;
+        // Without a stamp, nothing but the round trip itself tells of a queue.
+        let is_stamped = !self.arrivals.values.is_empty();
+        Some(if is_stamped { least } else { newest } / 2)
+    }
+
+    /// Returns how much longer than [`Self::free`] a picture took that was whole here at `arrived`.
     ///
-    /// Returns `None` as long as no round trip is known.
-    pub(super) fn of_picture(
+    /// It counts from when its last packet left, if that has the stamp `left_at`, and otherwise from
+    /// when its first one did, which was read at `first_read`.
+    pub(super) fn delay(
         &mut self,
         first_read: Instant,
         arrived: Instant,
         left_at: Option<u64>,
-    ) -> Option<Duration> {
-        let longer = left_at.map(|stamp| {
-            let since_start = arrived.saturating_duration_since(self.start).as_micros();
-            let arrival = i128::try_from(since_start).unwrap_or(i128::MAX) - i128::from(stamp);
-            let longer = arrival - self.arrivals.with(arrived, arrival);
-            Duration::from_micros(u64::try_from(longer).unwrap_or_default())
-        });
-        let (newest, least) = self.round_trip?;
-        Some(match longer {
-            Some(longer) => least / 2 + longer,
-            None => newest / 2 + arrived.saturating_duration_since(first_read),
-        })
+    ) -> Duration {
+        let Some(stamp) = left_at else {
+            return arrived.saturating_duration_since(first_read);
+        };
+        let since_start = arrived.saturating_duration_since(self.start).as_micros();
+        let arrival = i128::try_from(since_start).unwrap_or(i128::MAX) - i128::from(stamp);
+        let longer = arrival - self.arrivals.with(arrived, arrival);
+        Duration::from_micros(u64::try_from(longer).unwrap_or_default())
     }
 }
 
@@ -160,14 +163,15 @@ mod tests {
         Duration::from_millis(millis)
     }
 
-    /// Returns the way of a picture that is on it for `way` from `after` on, with a clock that is
-    /// `ahead` and as much faster as `drift`, in millionths.
+    /// Returns how long a picture took that is on the way for `took` from `after` on, with a clock there
+    /// that is ahead, and as much faster as `drift`, in millionths.
     fn through(way: &mut Way, after: Duration, took: Duration, drift: u64) -> Option<Duration> {
         const AHEAD: u64 = 7_000_000_000;
         let micros = u64::try_from(after.as_micros()).unwrap_or_default();
         let stamp = AHEAD + micros + micros * drift / 1_000_000;
         let arrived = way.start + after + took;
-        way.of_picture(arrived, arrived, Some(stamp))
+        let delay = way.delay(arrived, arrived, Some(stamp));
+        Some(way.free()? + delay)
     }
 
     /// A queue on the way shows in the very picture that waited in it, however far the clocks are apart,
@@ -213,6 +217,7 @@ mod tests {
         way.measured(way.start, ms(4));
         way.measured(way.start, ms(20));
         let first = way.start + ms(50);
-        expect_that!(way.of_picture(first, first + ms(3), None), some(eq(ms(13))));
+        expect_that!(way.delay(first, first + ms(3), None), eq(ms(3)));
+        expect_that!(way.free(), some(eq(ms(10))));
     }
 }

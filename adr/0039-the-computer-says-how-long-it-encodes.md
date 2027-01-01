@@ -24,7 +24,8 @@ takes next to nothing.
   OS Services gives each picture the moment when the screen showed its change, and a repeated one the moment
   of the picture before, so the viewer tells them apart.
   A change whose first picture was lost counts when a later one shows it.
-  The first picture of a session counts for nothing, as its change can be much older than that.
+  The first picture of a session counts for nothing, as its change can be much older than that, and neither
+  does the first one after the window was hidden or a question covered the picture.
 - **Every moment belongs to one of three parts.**
   *Encode* goes from the change to the start of sending, *network* from there to the whole picture being here,
   and *decode* from there to the GPU having finished the frame.
@@ -44,7 +45,8 @@ takes next to nothing.
   longer the picture took than the fastest one in them.
   So a queue on the way shows in the very picture that waited in it, and the unknown distance of the clocks falls
   out.
-  Their drift, up to 0.1 ms a second, adds at most 3 ms.
+  Clocks that drift apart by 0.1 ms a second, which is much, add up to 3 ms.
+  A queue that never empties, and a way there that is slower than the one back, stay unseen.
 - **The GPU says when it has finished a frame,** to a callback, which runs when the app asks the device about it.
   The app does that each millisecond while a frame is unfinished, without a draw and without waiting.
 - **While the screen stands still, the last latency stands.**

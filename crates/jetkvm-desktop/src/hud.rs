@@ -309,6 +309,7 @@ mod tests {
             Statistics {
                 remote: None,
                 ice_round_trip: Some(Duration::from_micros(1500)),
+                free_way: None,
                 network_hint: None,
                 video: None,
             },

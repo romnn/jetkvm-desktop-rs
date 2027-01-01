@@ -30,6 +30,11 @@ pub struct Statistics {
     /// The round-trip time of the newest ICE connectivity check on the selected candidate
     /// pair, or `None` before one completed.
     pub ice_round_trip: Option<Duration>,
+    /// How long the way from the device takes at least, by an estimate, or `None` before a check
+    /// completed.
+    ///
+    /// [`EncodedFrame::delay`](super::EncodedFrame::delay) has what each picture took longer.
+    pub free_way: Option<Duration>,
     /// What the user can do about an address of the device that macOS let no packet through to,
     /// while the session runs over another one.
     pub network_hint: Option<&'static str>,
@@ -72,6 +77,8 @@ pub(super) struct Collector {
     pub(super) dropped: u64,
     statistics: Statistics,
     way: Way,
+    /// The addresses at both ends of that way, and how many checks it had answered.
+    checked: Option<([SocketAddr; 2], u64)>,
     /// The device's address that a packet last found no route to.
     unreachable: Option<SocketAddr>,
     /// Whether a report arrived since the last snapshot was published.
@@ -87,10 +94,12 @@ impl Collector {
             statistics: Statistics {
                 remote: None,
                 ice_round_trip: None,
+                free_way: None,
                 network_hint: None,
                 video: None,
             },
             way: Way::new(),
+            checked: None,
             unreachable: None,
             reported: false,
             published,
@@ -117,15 +126,23 @@ impl Collector {
     /// which a receive-only session never has, so the ICE checks' round trip is used.
     pub(super) fn on_peer(&mut self, peer: &PeerStats) {
         let pair = peer.selected_candidate_pair.as_ref();
-        let remote = pair.map(|pair| pair.remote.addr.ip());
-        if remote != self.statistics.remote {
-            self.way = Way::new();
-        }
-        self.statistics.remote = remote;
+        self.statistics.remote = pair.map(|pair| pair.remote.addr.ip());
         self.statistics.ice_round_trip = pair.and_then(|pair| pair.current_round_trip_time);
-        if let Some(round_trip) = self.statistics.ice_round_trip {
-            self.way.measured(peer.timestamp, round_trip);
+        if let Some(pair) = pair
+            && let Some(round_trip) = pair.current_round_trip_time
+        {
+            let ends = [pair.local.addr, pair.remote.addr];
+            let checked = Some((ends, pair.responses_received));
+            let before = std::mem::replace(&mut self.checked, checked);
+            if before.is_some_and(|(before, _)| before != ends) {
+                self.way = Way::new();
+            }
+            // Each report has the newest check again.
+            if before != checked {
+                self.way.measured(peer.timestamp, round_trip);
+            }
         }
+        self.statistics.free_way = self.way.free();
         let hint = pair.and_then(|pair| self.hint(pair.remote.addr));
         if let (Some(hint), None) = (hint, self.statistics.network_hint) {
             tracing::warn!("{hint}");
@@ -134,16 +151,16 @@ impl Collector {
         self.reported = true;
     }
 
-    /// Counts a picture that arrived, and returns how long it took through the network, as
-    /// [`Way::of_picture`] does.
+    /// Counts a picture that arrived, and returns how much longer it took than a free way, as
+    /// [`Way::delay`] does.
     pub(super) fn on_picture(
         &mut self,
         first_read: Instant,
         arrived: Instant,
         left_at: Option<u64>,
-    ) -> Option<Duration> {
+    ) -> Duration {
         self.received += 1;
-        self.way.of_picture(first_read, arrived, left_at)
+        self.way.delay(first_read, arrived, left_at)
     }
 
     /// Takes str0m's report on the video's incoming stream, with the session's counts as of

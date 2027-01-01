@@ -15,8 +15,8 @@ pub struct Timing {
     /// Before it, from the change on the target's screen to the target sending the picture, where that is
     /// known.
     pub encode: Option<Duration>,
-    /// From there to the whole access unit being here, once the session can tell.
-    pub network: Option<Duration>,
+    /// From there to the whole access unit being here, without [`Statistics::free_way`].
+    pub delay: Duration,
     /// Which change of the target's screen the picture shows, where that is known.
     pub change: Option<u64>,
     /// To its access unit being complete.
@@ -133,35 +133,35 @@ struct Sum {
     frames: u32,
     /// The times to encode, unless a frame did not say its own.
     encode: Option<Duration>,
-    network: Duration,
+    delay: Duration,
     /// The times from there to the GPU having finished the frame.
     display: Duration,
 }
 
 impl Sum {
-    /// Returns `sum` with one more frame, which took `network` to get here.
-    fn with(sum: Option<Self>, timing: &Timing, network: Duration) -> Self {
+    /// Returns `sum` with one more frame.
+    fn with(sum: Option<Self>, timing: &Timing) -> Self {
         let sum = sum.unwrap_or(Self {
             frames: 0,
             encode: Some(Duration::ZERO),
-            network: Duration::ZERO,
+            delay: Duration::ZERO,
             display: Duration::ZERO,
         });
         let encode = sum.encode.zip(timing.encode);
         Self {
             frames: sum.frames + 1,
             encode: encode.map(|(sum, encode)| sum + encode),
-            network: sum.network + network,
+            delay: sum.delay + timing.delay,
             display: sum.display + timing.drawn.saturating_sub(timing.complete),
         }
     }
 
-    /// Returns the averages.
-    fn latency(&self) -> Option<Latency> {
+    /// Returns the averages, with the `free_way` that each frame took too.
+    fn latency(&self, free_way: Duration) -> Option<Latency> {
         let average = |sum: Duration| sum.checked_div(self.frames).map(milliseconds);
         Some(Latency {
             encode: self.encode.and_then(average),
-            network: average(self.network)?,
+            network: milliseconds(free_way) + average(self.delay)?,
             decode: average(self.display)?,
         })
     }
@@ -193,10 +193,11 @@ pub struct Meter {
     began: Instant,
     /// The change that the last frame showed.
     change: Option<u64>,
-    /// The frames shown since the measurement before.
+    /// The frames shown since the measurement before, or since the first one while nothing says how long
+    /// the way takes.
     shown: Option<Sum>,
-    /// Those of the last measurement that had any.
-    last: Option<Sum>,
+    /// The latency of the last measurement that had one.
+    last: Option<Latency>,
     newest: Option<Timing>,
     /// The counts of the measurement before, from which the next one computes its rates.
     before: Option<Baseline>,
@@ -241,10 +242,18 @@ impl Meter {
                 return;
             }
         }
-        if let Some(network) = timing.network {
-            self.shown = Some(Sum::with(self.shown, &timing, network));
-            self.newest = Some(timing);
-        }
+        self.shown = Some(Sum::with(self.shown, &timing));
+        self.newest = Some(timing);
+    }
+
+    /// Forgets the frames, as the user did not see every picture until `now`.
+    ///
+    /// The next frame can show a change that waited for that and not for the computers.
+    pub fn pause(&mut self, now: Instant) {
+        *self = Self {
+            before: self.before,
+            ..Self::begin(now)
+        };
     }
 
     /// Returns the timing of the newest frame counted.
@@ -261,14 +270,16 @@ impl Meter {
             processor: ProcessTime::try_now().ok(),
         };
         let before = self.before.replace(current);
-        let shown = self.shown.take();
-        self.last = shown.or(self.last);
+        let latency = statistics
+            .free_way
+            .and_then(|free_way| self.shown.take()?.latency(free_way));
+        self.last = latency.or(self.last);
         Measurement {
             taken: current.taken,
             statistics,
             rates: before.map_or_else(Rates::default, |before| Rates::between(&before, &current)),
-            latency: self.last.and_then(|sum| sum.latency()),
-            repeats: shown.is_none(),
+            latency: self.last,
+            repeats: latency.is_none(),
             newest: self.newest,
             cpu: before.and_then(|before| cpu_between(&before, &current)),
         }
@@ -379,6 +390,7 @@ mod tests {
             Statistics {
                 remote: None,
                 ice_round_trip: None,
+                free_way: None,
                 network_hint: None,
                 video: Some(video(start, 100, 1_000_000)),
             },
@@ -395,6 +407,7 @@ mod tests {
             Statistics {
                 remote: None,
                 ice_round_trip: None,
+                free_way: None,
                 network_hint: None,
                 video: Some(video(start + Duration::from_secs(2), 220, 3_000_000)),
             },
@@ -422,6 +435,7 @@ mod tests {
         let peer_only = Statistics {
             remote: None,
             ice_round_trip: Some(Duration::from_millis(2)),
+            free_way: None,
             network_hint: None,
             video: None,
         };
@@ -445,16 +459,17 @@ mod tests {
     const STATISTICS: Statistics = Statistics {
         remote: None,
         ice_round_trip: Some(Duration::from_millis(2)),
+        free_way: Some(Duration::from_millis(1)),
         network_hint: None,
         video: None,
     };
 
-    /// A frame whose first packet was read at `received`, with its times in ms, and 1 ms on the way.
+    /// A frame whose first packet was read at `received`, with its times in ms.
     fn frame(received: Instant, encode: Option<u64>, complete: u64, drawn: u64) -> Timing {
         Timing {
             received,
             encode: encode.map(Duration::from_millis),
-            network: Some(Duration::from_millis(complete + 1)),
+            delay: Duration::from_millis(complete),
             change: None,
             complete: Duration::from_millis(complete),
             handed_out: Duration::from_millis(drawn),
@@ -496,31 +511,70 @@ mod tests {
         expect_that!(latency(&mut meter), some(eq(without_encode)));
     }
 
+    /// A frame of a session with a new OS Services, which shows `change`.
+    fn change(received: Instant, change: u64, encode: u64, delay: u64) -> Timing {
+        Timing {
+            change: Some(change),
+            delay: Duration::from_millis(delay),
+            ..frame(received, Some(encode), 2, 10)
+        }
+    }
+
     /// A still screen that is sent again and again leaves the latency of the last change as it is, and a
     /// change whose first picture was lost counts with the next one, which shows it late.
     #[gtest]
     fn each_change_of_the_screen_counts_once() {
         let start = Instant::now();
         let mut meter = Meter::begin(start);
-        let mut show = |change, encode, network| {
-            meter.record(Timing {
-                change: Some(change),
-                network: Some(Duration::from_millis(network)),
-                ..frame(start, Some(encode), 2, 10)
-            });
+        let mut show = |timing| {
+            meter.record(timing);
             let Measurement {
                 latency, repeats, ..
             } = meter.measure(STATISTICS, Counts::default());
             (latency.map(|latency| latency.sum()), repeats)
         };
         // Nobody knows how long the screen has looked like this.
-        expect_that!(show(1, 900, 3), eq((None, true)));
-        expect_that!(show(2, 20, 3), eq((Some(31.0), false)));
+        expect_that!(show(change(start, 1, 900, 2)), eq((None, true)));
+        expect_that!(show(change(start, 2, 20, 2)), eq((Some(31.0), false)));
         for _ in 0..60 {
-            expect_that!(show(2, 1, 3), eq((Some(31.0), true)));
+            expect_that!(show(change(start, 2, 1, 2)), eq((Some(31.0), true)));
         }
-        // The one that comes again 250 ms later waited there for as long.
-        expect_that!(show(3, 1, 253), eq((Some(262.0), false)));
+        expect_that!(show(change(start, 3, 1, 252)), eq((Some(262.0), false)));
+    }
+
+    /// A change that came while the window was hidden waited for the user, so the first picture after that
+    /// counts for nothing.
+    #[gtest]
+    fn a_change_behind_the_users_back_has_no_latency() {
+        let start = Instant::now();
+        let mut meter = Meter::begin(start);
+        meter.record(change(start, 1, 20, 2));
+        meter.record(change(start, 2, 20, 2));
+        expect_that!(latency(&mut meter), some(anything()));
+        let back = start + Duration::from_secs(300);
+        meter.pause(back);
+        // One that waited in its slot, and one that repeats it.
+        meter.record(change(start + Duration::from_secs(299), 3, 1, 299_000));
+        meter.record(change(back, 3, 1, 300_000));
+        expect_that!(latency(&mut meter), none());
+        meter.record(change(back, 4, 20, 2));
+        expect_that!(latency(&mut meter).map(|all| all.sum()), some(eq(31.0)));
+    }
+
+    /// A change that is here before anything says how long the way takes still counts, once that is known.
+    #[gtest]
+    fn a_change_before_the_first_round_trip_counts() {
+        let start = Instant::now();
+        let mut meter = Meter::begin(start);
+        meter.record(change(start, 1, 20, 2));
+        meter.record(change(start, 2, 20, 2));
+        let unknown = Statistics {
+            free_way: None,
+            ..STATISTICS
+        };
+        expect_that!(meter.measure(unknown, Counts::default()).latency, none());
+        meter.record(change(start, 2, 1, 2));
+        expect_that!(latency(&mut meter).map(|all| all.sum()), some(eq(31.0)));
     }
 
     /// A frame of the source before, which waited for the decoder or the renderer when the source

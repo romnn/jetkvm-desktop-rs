@@ -274,8 +274,9 @@ pub struct EncodedFrame {
     pub received: Instant,
     /// When str0m handed it over complete and the session queued it for the decoder.
     pub handed_over: Instant,
-    /// How long it took through the network, which a session with [`Statistics`] estimates.
-    pub network: Option<Duration>,
+    /// How much longer it took through the network than [`Statistics::free_way`], by an estimate of a
+    /// session that collects these.
+    pub delay: Option<Duration>,
     /// When its last packet left OS Services on a direct connection, in microseconds on the clock there.
     pub left_at: Option<u64>,
     /// How the rest of its packets arrived, while the [`LATENCY_LOG`] is on.
@@ -1564,10 +1565,10 @@ impl Peer {
             }
         });
         let left_at = way::left_at(&media.ext_vals);
-        let network = self
+        let delay = self
             .statistics
             .as_mut()
-            .and_then(|statistics| statistics.on_picture(received, handed_over, left_at));
+            .map(|statistics| statistics.on_picture(received, handed_over, left_at));
         let frame = EncodedFrame {
             codec,
             keyframe: media.is_keyframe(),
@@ -1575,7 +1576,7 @@ impl Peer {
             after_loss: self.lost,
             received,
             handed_over,
-            network,
+            delay,
             left_at,
             intake,
         };
