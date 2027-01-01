@@ -7,9 +7,9 @@
 While the viewer says something over the picture ([ADR 21](0021-a-viewer-and-a-side-window.md)), the
 whole picture behind it is blurred, about as a Gaussian of 4 pixels blurs a picture 1920 wide.
 The blur comes and goes with the words.
-In one pass and without a texture in between, as
-[ADR 12](0012-scaling-in-the-one-video-pass.md) draws the picture, it would take hundreds of samples for
-each pixel of a 4K window.
+In one pass and without a texture in between, as `bilinear` and `area` draw the picture
+([ADR 12](0012-scaling-algorithms-chosen-by-the-user.md)), it would take hundreds of samples for each pixel of a
+4K window.
 
 The latency of the picture comes first ([ADR 9](0009-latency-first-reliable-on-every-machine.md)), and the
 viewer also runs where the CPU draws.
@@ -18,7 +18,6 @@ viewer also runs where the CPU draws.
 
 - **While a banner shows, the picture is drawn through a copy 640 texels wide,** or as wide as the picture
   is drawn where that is less, so that the last draw, with its one sample, never shrinks the copy.
-  This changes ADR 12 for that time: there are passes before the one that draws, and textures in between.
   The scaling algorithm `area` shrinks the picture to the copy, from each plane and in every layout, two
   passes blur the copy, across and down, with four samples each, and the last draw takes one sample for
   each pixel of the window.

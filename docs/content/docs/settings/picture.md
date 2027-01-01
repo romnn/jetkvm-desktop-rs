@@ -13,12 +13,13 @@ In a window much smaller than the picture, `area` is smoother than the default, 
 
 | Algorithm | A 4K picture in a small window | GPU time at 1920x1080 |
 |---|---|---|
-| `bilinear` (default) | jagged, shimmering text | 0.04 ms |
-| `area` | smooth, without a halo | 0.12 to 0.16 ms |
-| `bicubic` | sharper, a faint halo along hard edges | 0.7 to 0.9 ms |
-| `lanczos` | sharpest, a stronger halo | 1.8 to 2.3 ms |
+| `bilinear` (default) | jagged, shimmering text | 0.1 ms |
+| `area` | smooth, without a halo | 0.2 to 0.3 ms |
+| `bicubic` | sharper, a faint halo along hard edges | 0.7 ms |
+| `lanczos` | sharpest, a stronger halo | 0.9 to 1 ms |
 
-The times are those of [one NVIDIA RTX 5060 Ti](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0012-scaling-in-the-one-video-pass.md#measurements).
+The times are those of [an NVIDIA GTX 1080](https://github.com/romnn/jetkvm-desktop-rs/blob/main/adr/0012-scaling-algorithms-chosen-by-the-user.md#measurements), a card from 2016.
+A larger window takes more: 1.6 to 1.7 ms with `lanczos` at 3464x1948.
 Where the CPU draws the windows, `bicubic` and `lanczos` take so long that each picture is late.
 
 Choose one under **Scaling** in the settings of the side window, which saves it, or for one start:

@@ -17,6 +17,7 @@
 - **A picture that could not come over when you left the viewer,** as while files were copied, comes the next time you leave it. ([#350](https://github.com/romnn/jetkvm-desktop-rs/pull/350))
 - **Under X11, a shortcut right after switching to the viewer arrives,** as when a clipboard manager gives the focus back and pastes. It could get lost, or reach the computer without Ctrl. ([#361](https://github.com/romnn/jetkvm-desktop-rs/pull/361))
 - **On Windows, a second viewer that reads the settings or the paired computers at the same moment does not stop them from being saved.** ([#362](https://github.com/romnn/jetkvm-desktop-rs/pull/362))
+- **`lanczos` and `bicubic` take a fraction of the graphics card's time and power,** and the picture looks the same. In a large window on a GTX 1080, `lanczos` takes under 2 ms a picture instead of 8 to 12. ([#366](https://github.com/romnn/jetkvm-desktop-rs/pull/366))
 
 ## v1.1.0
 

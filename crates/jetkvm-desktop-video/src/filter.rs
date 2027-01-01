@@ -123,17 +123,21 @@ impl Axis {
 
     /// The share of each of `texels` in `pixel`, with the texel that it is or repeats.
     ///
-    /// The shares add up to one if `texels` holds all that the kernel reaches.
+    /// They add up to one, so `texels` has to hold all that the kernel reaches.
     fn shares(&self, pixel: u32, texels: Range<i64>) -> Vec<(i64, f64)> {
         let centre = self.centre(pixel);
-        let weigh = |texel| {
-            #[expect(clippy::cast_precision_loss, reason = "a texel of a texture")]
-            let middle = texel as f64 + 0.5;
-            self.kernel.at((middle - centre) / self.unit)
-        };
-        let total: f64 = self.reached(pixel).map(weigh).sum();
-        texels
-            .map(|texel| (texel.clamp(0, self.last), weigh(texel) / total))
+        let weights: Vec<_> = texels
+            .map(|texel| {
+                #[expect(clippy::cast_precision_loss, reason = "a texel of a texture")]
+                let middle = texel as f64 + 0.5;
+                let weight = self.kernel.at((middle - centre) / self.unit);
+                (texel.clamp(0, self.last), weight)
+            })
+            .collect();
+        let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
+        weights
+            .into_iter()
+            .map(|(texel, weight)| (texel, weight / total))
             .collect()
     }
 }

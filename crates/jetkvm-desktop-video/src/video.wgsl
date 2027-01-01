@@ -122,6 +122,11 @@ fn scaled(plane: texture_2d<f32>, mapped: Mapping) -> vec4<f32> {
     }
     let horizontal = covered(mapped.centre.x, mapped.footprint.x);
     let vertical = covered(mapped.centre.y, mapped.footprint.y);
+    // Most pixels, unless the picture shrinks much: a tap that is alone needs no weight.
+    if horizontal.taps == 1u && vertical.taps == 1u {
+        let position = vec2<f32>(area_tap(horizontal, 0u).position, area_tap(vertical, 0u).position);
+        return textureSampleLevel(plane, picture_sampler, position / mapped.size, 0.0);
+    }
     var sum = vec4<f32>(0.0);
     for (var row = 0u; row < vertical.taps; row++) {
         let y = area_tap(vertical, row);
