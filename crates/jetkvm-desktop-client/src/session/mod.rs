@@ -138,6 +138,9 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// none.
 const SILENCE_LIMIT: Duration = Duration::from_secs(2);
 
+/// How long the last look for a word of a silent computer takes, which is enough for one that is there.
+const LAST_LOOK: Duration = Duration::from_millis(10);
+
 /// How long a graceful close waits for the releasing HID reports to flush through SCTP.
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -1307,13 +1310,14 @@ impl Peer {
                         )))
                     } else if silence_deadline.is_some_and(|deadline| deadline <= now) {
                         // After a time in which this task did not run, what arrived meanwhile
-                        // still waits in the socket.
-                        match udp.try_recv_from(buffer) {
-                            Ok((length, source)) => {
+                        // still waits in the socket, or is about to come from a computer that
+                        // stood still as well.
+                        match tokio::time::timeout(LAST_LOOK, udp.recv_from(buffer)).await {
+                            Ok(Ok((length, source))) => {
                                 self.handle_udp(buffer, length, source);
                                 Ok(())
                             }
-                            Err(_) => Err(CloseReason::Disconnected(
+                            _ => Err(CloseReason::Disconnected(
                                 "nothing arrives from it any more".into(),
                             )),
                         }
@@ -2482,6 +2486,7 @@ mod tests {
     use str0m::crypto::dtls::SrtpProfile;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -2818,38 +2823,49 @@ mod tests {
     }
 
     /// Where a computer has to be, its time covers the introduction too, however long the handshake took.
+    /// Anything else has all of the time for its introduction.
+    ///
+    /// So of two that connect one after the other, and get through their handshakes in that order too, the
+    /// second one is given up first if only that has to be a computer.
     #[gtest]
     #[tokio::test]
     async fn a_silent_computer_has_no_more_time_than_a_quick_one() -> googletest::Result<()> {
-        const HANDSHAKE: Duration = Duration::from_secs(2);
-
-        let given_up_after = async |expected, limit| -> googletest::Result<Duration> {
+        /// Connects to a stand-in, and returns what that is asked for signaling with.
+        async fn begin(
+            expected: Expected,
+        ) -> googletest::Result<(JoinHandle<Result<Opened, ConnectError>>, TcpStream)> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let address = DeviceAddress::from(Endpoint::from(listener.local_addr()?));
-            let begun = Instant::now();
-            let device = async {
-                let (stream, _) = listener.accept().await?;
-                tokio::time::sleep(HANDSHAKE).await;
-                Ok(tokio_tungstenite::accept_async(stream).await?)
-            };
-            let opens = async {
-                let opened = open_at(&address, expected, None).await;
-                (opened.err(), begun.elapsed())
-            };
-            // On a busy computer both can be late, and then the one that is due first still wins.
-            let opens = tokio::time::timeout(limit, opens);
-            let (given_up, socket): (_, googletest::Result<_>) = tokio::join!(opens, device);
-            let _socket = socket?;
-            let (refused, after) = given_up?;
-            expect_that!(refused, some(matches_pattern!(ConnectError::Timeout)));
-            Ok(after)
+            let opens = tokio::spawn(async move { open_at(&address, expected, None).await });
+            let (stream, _) = listener.accept().await?;
+            // The time for a computer runs once this is there.
+            stream.readable().await?;
+            Ok((opens, stream))
+        }
+
+        // Tells the deadlines apart, which are as far from each other at least.
+        let apart = || tokio::time::sleep(Duration::from_millis(100));
+        let (any, stream) = begin(Expected::Any).await?;
+        apart().await;
+        let (computer, to_computer) = begin(Expected::Computer(None)).await?;
+        apart().await;
+        let mut first = tokio_tungstenite::accept_async(stream).await?;
+        // The viewer answers only once it waits for the introduction.
+        first.send(Message::Ping(tungstenite::Bytes::new())).await?;
+        let waits = first.next().await.or_fail()??;
+        expect_that!(waits.is_pong(), eq(true));
+        apart().await;
+        let _second = tokio_tungstenite::accept_async(to_computer).await?;
+
+        let given_up = tokio::select! {
+            biased;
+            given_up = computer => given_up?,
+            _ = any => return fail!("the computer had more time"),
         };
-        let (computer, any) = tokio::join!(
-            given_up_after(Expected::Computer(None), SETUP_STEP_TIMEOUT + HANDSHAKE / 2),
-            given_up_after(Expected::Any, 2 * SETUP_STEP_TIMEOUT)
+        expect_that!(
+            given_up.err(),
+            some(matches_pattern!(ConnectError::Timeout))
         );
-        computer?;
-        expect_that!(any?, ge(SETUP_STEP_TIMEOUT + HANDSHAKE));
         Ok(())
     }
 

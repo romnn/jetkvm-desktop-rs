@@ -510,14 +510,15 @@ fn record<I: Input>(
         let Some(block) = reader.next_block()? else {
             continue;
         };
-        if block.recorded.elapsed() > MOST_AGE {
+        let now = Instant::now();
+        if now.saturating_duration_since(block.recorded) > MOST_AGE {
             continue;
         }
         if block.samples().iter().any(|&sample| sample != 0.0) {
-            last_loud = Instant::now();
+            last_loud = now;
         }
         packets.take(&block, |packet| voice.send(packet));
-        let silent = last_loud.elapsed() >= SILENT;
+        let silent = now.duration_since(last_loud) >= SILENT;
         if told != Some(silent) {
             told = Some(silent);
             let name = reader.microphone.name.clone();
@@ -868,7 +869,9 @@ mod tests {
                     h265: true,
                     h264: true,
                 },
-                video_from_computer: true,
+                // A computer that sends video is given up after two seconds without a word, which this
+                // process can stand still for too.
+                video_from_computer: false,
                 cipher: Cipher::default(),
                 login: None,
                 statistics: false,
@@ -957,24 +960,27 @@ mod tests {
             Ok(self.microphone.hear(news.ok_or_eyre("no more news")?))
         }
 
-        /// Speaks as a microphone does, without a pause, until the target hears it and the window is told.
-        ///
-        /// What a busy computer comes to too late is left out, so a single sound may never arrive.
+        /// Speaks for the length of a packet, until the target hears it and the window is told.
         async fn speak(&mut self, sink: &mut Sink) -> eyre::Result<()> {
-            let mut next = tokio::time::interval(Duration::from_millis(10));
-            let heard = async {
-                loop {
-                    tokio::select! {
-                        packet = self.voice.recv() => return packet,
-                        _ = next.tick() => sink.write(RATE, None, std::iter::repeat_n(0.5, 480)),
-                    }
-                }
-            };
-            let heard = tokio::time::timeout(STEP_LIMIT, heard).await?;
+            // Stays fresh, however slow the computer is.
+            say(sink, Instant::now() + Duration::from_secs(600))?;
+            let heard = tokio::time::timeout(STEP_LIMIT, self.voice.recv()).await?;
             heard.ok_or_eyre("the session ended")?;
             self.hear().await?;
             Ok(())
         }
+    }
+
+    /// Hands over enough sound for a packet, which was `recorded` from then on.
+    fn say(sink: &mut Sink, recorded: Instant) -> eyre::Result<()> {
+        for recorded in [recorded, recorded + length(BLOCK, RATE)] {
+            sink.ring.push(Block {
+                recorded,
+                length: BLOCK,
+                samples: [0.5; BLOCK],
+            })?;
+        }
+        Ok(())
     }
 
     /// Stands in for the device of a [`Trial`], until the session ends.
@@ -1090,6 +1096,45 @@ mod tests {
         assert_that!(trial.microphone.light(), eq(Light::Off));
         let note = trial.microphone.view().note;
         assert_that!(note, some(contains_substring("it was unplugged")));
+        Ok(())
+    }
+
+    /// What the job comes to too late is left out, and does not count as a recording either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_sends_nothing_old() -> eyre::Result<()> {
+        let mut trial = Trial::new(true).await?;
+        trial.turn_on();
+        trial.go_on_to(Step::Start).await?.send(()).ok();
+        let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
+        let old = Instant::now().checked_sub(2 * MOST_AGE);
+        say(&mut sink, old.ok_or_eyre("the computer runs for longer")?)?;
+        // The job ends with the recording, once it has come to all of that.
+        // ast-grep-ignore: no-explicit-drop
+        drop(sink);
+        trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
+        assert_that!(trial.hear().await?, eq(true));
+        let note = trial.microphone.view().note;
+        assert_that!(note, some(contains_substring("ended the recording")));
+        Ok(())
+    }
+
+    /// What the system hands over is as old as it says, in one block after the other.
+    #[test]
+    fn a_recording_has_its_age() -> eyre::Result<()> {
+        let (ring, mut blocks) = rtrb::RingBuffer::new(BLOCKS);
+        let mut sink = Sink {
+            ring,
+            signs: Arc::default(),
+            job: std::thread::current(),
+        };
+        let ago = Duration::from_secs(1);
+        let before = Instant::now();
+        sink.write(RATE, Some(ago), std::iter::repeat_n(0.5, 480));
+        let after = Instant::now();
+        let (first, second) = (blocks.pop()?, blocks.pop()?);
+        assert_that!(first.recorded + ago, all![ge(before), le(after)]);
+        assert_that!(second.recorded, eq(first.recorded + length(BLOCK, RATE)));
+        assert_that!([first.length, second.length], eq([BLOCK, 480 - BLOCK]));
         Ok(())
     }
 

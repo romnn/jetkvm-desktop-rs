@@ -523,24 +523,30 @@ mod tests {
     /// Even a graph that asks for another frame immediately has to wait for the window.
     #[gtest]
     fn a_hidden_window_waits_for_its_new_size() {
-        let gate = gate();
+        let gate = Arc::new(gate());
         gate.put_size(None);
+        gate.set_reader(true);
         gate.wake();
-        std::thread::scope(|scope| {
-            let (send, receive) = std::sync::mpsc::channel();
-            let gate = &gate;
-            scope.spawn(move || {
-                let _ = send.send(gate.wait(Duration::ZERO, || {}));
-            });
-            let early = receive.recv_timeout(Duration::from_millis(30));
-            let size = PhysicalSize::new(500, 700);
-            gate.put_size(Some(size));
-            expect_that!(early, err(anything()));
-            expect_that!(
-                receive.recv_timeout(Duration::from_secs(1)),
-                ok(some(eq(size)))
-            );
+        let (read, is_read) = std::sync::mpsc::channel();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let gate = Arc::clone(&gate);
+            move || {
+                let size = gate.wait(Duration::ZERO, || {
+                    read.send(()).ok();
+                });
+                send.send(size).ok();
+            }
         });
+        // Only a window that gets no frame answers its reader.
+        expect_that!(is_read.recv(), ok(eq(())));
+        // Most likely it waits again after this, and would miss a size that wakes nobody.
+        std::thread::sleep(Duration::from_millis(30));
+        let size = PhysicalSize::new(500, 700);
+        gate.put_size(Some(size));
+        // The limit ends a wait that misses the size.
+        let waited = receive.recv_timeout(Duration::from_secs(10));
+        expect_that!(waited, ok(some(eq(size))));
     }
 
     /// A reader can ask again while the compositor withholds the next frame.

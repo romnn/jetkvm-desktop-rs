@@ -175,10 +175,16 @@ mod tests {
 
         let device = TcpListener::bind("127.0.0.1:0").await?;
         let address = device.local_addr()?;
-        let limit = Duration::from_secs(4);
-        let connected =
-            tokio::time::timeout(limit, connect(vec![silent_at, address], limit)).await?;
-        assert_that!(connected.or_fail()?.peer_addr()?, eq(address));
+        let limit = Duration::from_secs(60);
+        // The clock runs ahead while the first address says nothing, and not while the next one answers.
+        tokio::time::pause();
+        let share_ends = async {
+            tokio::time::sleep(limit / 2).await;
+            tokio::time::resume();
+        };
+        let connects = tokio::time::timeout(limit, connect(vec![silent_at, address], limit));
+        let (connected, ()) = tokio::join!(connects, share_ends);
+        assert_that!(connected?.or_fail()?.peer_addr()?, eq(address));
         Ok(())
     }
 }

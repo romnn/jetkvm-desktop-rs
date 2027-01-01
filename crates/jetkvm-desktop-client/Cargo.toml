@@ -44,7 +44,7 @@ workspace = true
 color-eyre = "0.6.5"
 googletest = "0.14.4"
 jetkvm-desktop-device.workspace = true
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util", "time"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

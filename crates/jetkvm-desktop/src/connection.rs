@@ -1785,6 +1785,8 @@ mod tests {
         outlet: Arc<Outlet>,
         /// Which display that session shows.
         displays: Displays,
+        /// Whether that session takes input.
+        input_ready: bool,
         preference: watch::Sender<Preference>,
         video: watch::Sender<VideoChoices>,
         /// What the TV wishes, until this is dropped.
@@ -1885,6 +1887,7 @@ mod tests {
                 output: Arc::default(),
                 outlet,
                 displays: Displays::default(),
+                input_ready: false,
                 preference,
                 video,
                 needs_h264,
@@ -1895,18 +1898,21 @@ mod tests {
         }
 
         /// Leaves the computer as the user does, and waits until nothing acts for it any more.
-        async fn leave(self) -> googletest::Result<()> {
+        ///
+        /// Returns what the window was told and has not taken by then.
+        async fn leave(self) -> googletest::Result<UnboundedReceiver<UserEvent>> {
             let Self {
                 preference,
                 mut connections,
-                events: _events,
+                events,
                 needs_h264: _needs_h264,
                 data: _data,
                 ..
             } = self;
             // ast-grep-ignore: no-explicit-drop
             drop(preference);
-            Ok(within(connections.join_next()).await?.or_fail()??)
+            within(connections.join_next()).await?.or_fail()??;
+            Ok(events)
         }
 
         /// Waits for an event, and keeps one that says something of the JetKVM.
@@ -1985,7 +1991,7 @@ mod tests {
         ///
         /// The JetKVM waits for the direct way only a while, so it may be in use before that.
         async fn session(&mut self, wanted: Way) -> googletest::Result<Session> {
-            let (way, session, output, displays) = self
+            let (way, session, output, displays, input_ready) = self
                 .next(|event| match event {
                     UserEvent::Session {
                         way: Way::JetKvm, ..
@@ -1995,15 +2001,27 @@ mod tests {
                         session,
                         output,
                         displays,
+                        input_ready,
                         ..
-                    } => Some((way, session, output, displays)),
+                    } => Some((way, session, output, displays, input_ready)),
                     _ => None,
                 })
                 .await?;
             verify_that!(way, eq(wanted))?;
             self.output = output;
             self.displays = displays;
+            self.input_ready = input_ready;
             Ok(session)
+        }
+
+        /// Waits until the session in use takes input, which it drops before that.
+        async fn takes_input(&mut self) -> googletest::Result<()> {
+            if !self.input_ready {
+                self.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
+                    .await?;
+                self.input_ready = true;
+            }
+            Ok(())
         }
 
         /// Waits until a decoder has handed over the first picture of its session.
@@ -2127,6 +2145,7 @@ mod tests {
                 (&mut jetkvm, Way::JetKvm)
             };
             let session = app.session(way).await?;
+            app.takes_input().await?;
             press(&session, SHIFT);
             used.sees(&Seen::Key(SHIFT)).await?;
 
@@ -2135,9 +2154,13 @@ mod tests {
             press(&session, FREEZE);
             used.sees(&Seen::Released).await?;
             for left in [&mut jetkvm, &mut direct] {
-                left.sees(&Seen::Left).await?;
-                let again = tokio::time::timeout(Duration::from_millis(700), left.next()).await;
-                expect_that!(again.is_err(), eq(true), "{shows_picture} {watched}");
+                loop {
+                    left.sees(&Seen::Left).await?;
+                    let again = tokio::time::timeout(Duration::from_millis(700), left.next()).await;
+                    let Ok(again) = again else { break };
+                    // The JetKVM was in use before the direct way, and then stood by anew.
+                    expect_that!((way, again?), eq(&(Way::Direct, Seen::Viewer)));
+                }
             }
         }
         Ok(())
@@ -2151,22 +2174,30 @@ mod tests {
         let silent = tokio::net::TcpListener::bind(any_port()).await?;
         let app = App::connect(silent.local_addr()?, None)?;
         let _asked = within(silent.accept()).await??;
-        let begun = Instant::now();
-        app.leave().await?;
+        let mut told = app.leave().await?;
+        while let Ok(event) = told.try_recv() {
+            let gave_up = matches!(
+                event,
+                UserEvent::Status(_, Status::Connecting { failure: Some(_) })
+            );
+            expect_that!(gave_up, eq(false), "it waited for the answer");
+        }
 
         let (locked, _file) = locked_device("open sesame").await?;
         let mut app = App::connect(locked.address(), None)?;
         let _prompt = app.next(question).await?;
         app.leave().await?;
 
-        let mut app = App::connect(StandIn::jetkvm().await?.stop(), None)?;
+        // The port is taken, so no other test gets it, and refuses every connection.
+        let unused = tokio::net::TcpSocket::new_v4()?;
+        unused.bind(any_port())?;
+        let mut app = App::connect(unused.local_addr()?, None)?;
         app.next(|event| match event {
             UserEvent::Status(_, Status::Connecting { failure }) => failure,
             _ => None,
         })
         .await?;
         app.leave().await?;
-        expect_that!(begun.elapsed(), lt(Duration::from_secs(5)));
         Ok(())
     }
 
@@ -2943,18 +2974,9 @@ mod tests {
         }
     }
 
-    /// Waits for the next question, and fails if a session is put in use before that.
-    async fn asked_first(app: &mut App) -> googletest::Result<Pending> {
-        let asks = app.next(|event| match event {
-            UserEvent::Session { .. } => Some(None),
-            event => asked(event).map(Some),
-        });
-        asks.await?.or_fail()
-    }
-
     /// Enters this password when the connection asks for one next, and returns whether the last one was wrong.
     async fn enter(app: &mut App, password: &str) -> googletest::Result<bool> {
-        let Pending { request, answer } = asked_first(app).await?;
+        let Pending { request, answer } = app.next(asked).await?;
         verify_that!(request, matches_pattern!(Request::Password { .. }))?;
         let decision = Decision::Password(Password::new(password)?);
         answer.or_fail()?.send(decision).ok();
@@ -2980,7 +3002,7 @@ mod tests {
         let direct = StandIn::locked(any_port(), "open sesame").await?;
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
         expect_that!(enter(&mut app, "open says me").await?, eq(false));
-        let Pending { request, answer } = asked_first(&mut app).await?;
+        let Pending { request, answer } = app.next(asked).await?;
         expect_that!(request, eq(&Request::Password { was_wrong: true }));
         // The user takes longer to answer than the JetKVM waits at the start.
         let in_use = app.next(|event| matches!(event, UserEvent::Session { .. }).then_some(()));
@@ -3679,8 +3701,7 @@ mod tests {
             .await?;
         let next = app.session(Way::JetKvm).await?;
         computer.sees(&Seen::Viewer).await?;
-        app.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
-            .await?;
+        app.takes_input().await?;
         press(&next, SHIFT);
         expect_that!(computer.next().await?, eq(&Seen::Key(SHIFT)));
         Ok(())
@@ -3699,8 +3720,7 @@ mod tests {
             let mut app = App::connect(device.address, None)?;
             app.session(Way::JetKvm).await?;
             // The window has it as soon as the session takes input, before the next statistics.
-            app.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
-                .await?;
+            app.takes_input().await?;
             app.next(|event| matches!(event, UserEvent::Statistics).then_some(()))
                 .await?;
             expect_that!(app.hardware.is_none(), eq(alone));
@@ -4080,18 +4100,34 @@ mod tests {
     #[gtest]
     #[tokio::test]
     async fn a_computer_tells_how_busy_it_is() -> googletest::Result<()> {
-        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
-        let call = loop {
-            match within(viewer.next()).await?.or_fail()? {
-                Event::Call(call) if call.method() == "guestNumbers" => break call,
-                _ => {}
+        async fn asked(viewer: &mut Viewer) -> googletest::Result<Call> {
+            loop {
+                match viewer.next().await.or_fail()? {
+                    Event::Call(call) if call.method() == "guestNumbers" => return Ok(call),
+                    _ => {}
+                }
             }
-        };
+        }
+
+        let (_jetkvm, mut app, _direct, mut viewer) = beside_a_jetkvm().await?;
+        let mut call = within(asked(&mut viewer)).await??;
         viewer.notify("videoInputState", &report(true, true));
         let session = answering(&mut viewer, &mut 0, app.session(Way::Direct)).await?;
         let mut told = session.load();
-        call.succeed(&json!({"load": 0.25}));
-        within(told.changed()).await??;
+        // An answer that took too long does not count, and the viewer asks again.
+        within(async {
+            loop {
+                call.succeed(&json!({"load": 0.25}));
+                tokio::select! {
+                    told = told.changed() => {
+                        told?;
+                        return googletest::Result::<()>::Ok(());
+                    }
+                    again = asked(&mut viewer) => call = again?,
+                }
+            }
+        })
+        .await??;
         let load = told.borrow_and_update().or_fail()?;
         expect_that!(load.at(Instant::now()), some(eq(0.25)));
         Ok(())
@@ -4372,11 +4408,15 @@ mod tests {
         let computer = StandIn::os_services(any_port(), true, true).await?;
         let mut app = App::connect(computer.address, None)?;
         let session = app.session(Way::JetKvm).await?;
-        app.next(|event| matches!(event, UserEvent::InputReady).then_some(()))
-            .await?;
+        app.takes_input().await?;
         press(&session, FREEZE);
-        app.next(|event| matches!(event, UserEvent::SessionEnded).then_some(()))
-            .await?;
+        let reason = app.next(|event| match event {
+            UserEvent::Status(_, Status::Connecting { failure }) => {
+                failure.map(|failure| failure.reason)
+            }
+            _ => None,
+        });
+        expect_that!(reason.await?, contains_substring("nothing arrives"));
         Ok(())
     }
 

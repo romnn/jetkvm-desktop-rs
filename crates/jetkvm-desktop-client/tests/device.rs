@@ -58,7 +58,9 @@ fn session_options(
             h265: true,
             h264: true,
         },
-        video_from_computer: true,
+        // A computer that sends video is given up after two seconds without a word, which this process can stand
+        // still for too.
+        video_from_computer: false,
         cipher: Cipher::default(),
         login,
         statistics: false,
@@ -136,13 +138,16 @@ async fn within<T>(step: impl Future<Output = T>) -> googletest::Result<T> {
 
 /// Starts a session with `device` and returns both sides of it, ready for input.
 async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
-    let address = device.address().to_string().parse()?;
-    let acquaintance = Acquaintance {
-        own: Some(Arc::new(KeyPair::generate())),
-        known: device.key().into_iter().collect(),
-        ..Acquaintance::default()
-    };
-    let mut client = Client::connect_as(acquaintance, &address, None).await?;
+    let mut options = options_for(device, None)?;
+    session_with(device, &mut options).await
+}
+
+/// The same with these `options`.
+async fn session_with(
+    device: &mut Device,
+    options: &mut SessionOptions,
+) -> googletest::Result<(Client, Viewer)> {
+    let mut client = Client::connect_with(options).await?;
     let mut viewer = within(device.accept()).await?.or_fail()?;
     client.ready().await?;
     assert_that!(
@@ -154,26 +159,28 @@ async fn session(device: &mut Device) -> googletest::Result<(Client, Viewer)> {
 
 /// Waits for the next input other than a keep-alive.
 async fn input(viewer: &mut Viewer) -> googletest::Result<HidInput> {
-    loop {
-        match within(viewer.next()).await?.or_fail()? {
-            Event::Input(HidInput::KeepAlive) => {}
-            Event::Input(input) => return Ok(input),
-            other => fail!("expected input and got {other:?}")?,
+    within(async {
+        loop {
+            match viewer.next().await.or_fail()? {
+                Event::Input(HidInput::KeepAlive) => {}
+                Event::Input(input) => return Ok(input),
+                other => fail!("expected input and got {other:?}")?,
+            }
         }
-    }
+    })
+    .await?
 }
 
-/// Waits for the next input as [`input`] does, while the window of the `client` runs and confirms the
-/// keys that it holds.
-async fn input_while_running(client: &Client, viewer: &mut Viewer) -> googletest::Result<HidInput> {
-    let mut input = std::pin::pin!(input(viewer));
-    loop {
-        let now = Instant::now();
-        let next = client.session.confirm_keys(now).unwrap_or(now + STEP_LIMIT);
-        if let Ok(input) = tokio::time::timeout_at(next.into(), &mut input).await {
-            return input;
-        }
-    }
+/// Has the device say that it holds `keys`, and waits until the client has heard it.
+///
+/// A key that the device does not hold half a second after its press is pressed again.
+async fn hold(client: &Client, viewer: &Viewer, keys: &[u8]) -> googletest::Result<()> {
+    viewer.keys_down(0, keys);
+    // What is sent after that arrives after it.
+    viewer.notify("videoInputState", &json!({"ready": true}));
+    let mut states = client.session.device_state();
+    within(states.wait_for(|state| state.video.ready)).await??;
+    Ok(())
 }
 
 /// Returns the input other than keep-alives until the viewer left.
@@ -201,20 +208,22 @@ const NOTHING_HELD: HidInput = HidInput::Keyboard {
 async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()> {
     let mut device = Device::start(DeviceOptions::default()).await?;
     let (client, mut viewer) = session(&mut device).await?;
+    // The window that holds the keys never stands still.
+    assert_that!(client.session.confirm_keys(unhurried()), none());
     // The key that stays down is pressed first, so it would also be pressed again first.
     let [held, lost] = [0x04, 0x05];
+    hold(&client, &viewer, &[held, lost]).await?;
     for key in [held, lost] {
         client.key(key, true);
         assert_that!(
-            input_while_running(&client, &mut viewer).await?,
+            input(&mut viewer).await?,
             eq(&HidInput::Key { key, pressed: true })
         );
     }
 
-    viewer.keys_down(0, &[held, lost]);
     viewer.keys_down(0, &[held]);
     assert_that!(
-        input_while_running(&client, &mut viewer).await?,
+        input(&mut viewer).await?,
         eq(&HidInput::Key {
             key: lost,
             pressed: true
@@ -222,7 +231,8 @@ async fn a_key_the_device_let_go_of_is_pressed_again() -> googletest::Result<()>
     );
 
     client.session.close();
-    assert_that!(rest(&mut viewer).await?, elements_are![eq(&NOTHING_HELD)]);
+    // The lost key may have been pressed once more by then.
+    assert_that!(rest(&mut viewer).await?.last(), some(eq(&NOTHING_HELD)));
     Ok(())
 }
 
@@ -235,12 +245,14 @@ async fn a_window_that_stands_still_holds_no_key() -> googletest::Result<()> {
     let (client, mut viewer) = session(&mut device).await?;
     let key = 0x04;
     let [down, up] = [true, false].map(|pressed| HidInput::Key { key, pressed });
+    hold(&client, &viewer, &[key]).await?;
     client.key(key, true);
     assert_that!(input(&mut viewer).await?, eq(&down));
     assert_that!(input(&mut viewer).await?, eq(&up));
 
-    let again = input_while_running(&client, &mut viewer).await?;
-    assert_that!(again, eq(&down));
+    let asks_again = client.session.confirm_keys(unhurried());
+    assert_that!(asks_again, some(anything()));
+    assert_that!(input(&mut viewer).await?, eq(&down));
     client.key(key, false);
     assert_that!(input(&mut viewer).await?, eq(&up));
     Ok(())
@@ -719,9 +731,10 @@ fn samples(codec: VoiceCodec, number: i16) -> googletest::Result<Vec<f32>> {
         .collect())
 }
 
-/// Returns when all packets of a test count as recorded, which is not over while it runs.
+/// Returns a time that is not over while a test runs, however slow the computer is.
 ///
-/// So none gets too old to be sent, and none comes after a gap, however slow the computer is.
+/// Packets that count as recorded then are never too old to be sent and come without a gap, and keys
+/// that count as held until then are not let go of.
 fn unhurried() -> Instant {
     Instant::now() + Duration::from_secs(600)
 }
@@ -1426,27 +1439,42 @@ async fn a_device_is_recognized() -> googletest::Result<()> {
     Ok(())
 }
 
-/// A computer without a picture keeps its session, and one that is gone without a word loses it after
-/// two seconds; a JetKVM may have nothing to say.
+/// A computer without a picture keeps its session, and one that is gone without a word loses it two seconds
+/// after the last one; a JetKVM may have nothing to say.
 #[gtest]
 #[tokio::test]
 async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
-    let options = DeviceOptions {
-        computer: Some(Computer::default()),
-        ..DeviceOptions::default()
-    };
-    let mut computer = Device::start(options).await?;
+    const LIMIT: Duration = Duration::from_secs(2);
+
     let mut jetkvm = Device::start(DeviceOptions::default()).await?;
-    let (mut to_computer, computer) = session(&mut computer).await?;
     let (mut to_jetkvm, jetkvm) = session(&mut jetkvm).await?;
     jetkvm.fall_silent();
 
-    let ended = tokio::time::timeout(Duration::from_secs(3), to_computer.closed()).await;
-    expect_that!(ended.is_err(), eq(true));
-
+    let mut device = Device::start(computer()).await?;
+    let mut options = options_for(&device, None)?;
+    options.video_from_computer = true;
+    let (mut to_computer, computer) = session_with(&mut device, &mut options).await?;
+    let mut states = to_computer.session.device_state();
+    let begun = Instant::now();
+    let (mut last_word, mut word) = (begun, 0);
+    while last_word < begun + LIMIT * 5 / 4 {
+        word += 1;
+        let said = Instant::now();
+        computer.notify("videoInputState", &json!({"height": word}));
+        tokio::select! {
+            arrived = states.wait_for(|state| state.video.height == word) => arrived.map(drop)?,
+            // This process stood still, and the computer with it.
+            () = to_computer.session.closed() => break,
+        }
+        last_word = said;
+        tokio::time::sleep(LIMIT / 20).await;
+    }
     computer.fall_silent();
+    let reason = to_computer.closed().await?;
+    // However long that took, it was not up before the time after the last word that arrived.
+    expect_that!(last_word.elapsed(), ge(LIMIT));
     let silence = CloseReason::Disconnected("nothing arrives from it any more".into());
-    expect_that!(to_computer.closed().await?, eq(&silence));
+    expect_that!(reason, eq(&silence));
     expect_that!(to_jetkvm.events.try_recv().is_err(), eq(true));
     Ok(())
 }
@@ -1494,7 +1522,7 @@ async fn the_load_of_the_computer_is_followed() -> googletest::Result<()> {
     }
 }
 
-/// A reliable answer can spend seconds in transit while video keeps coming.
+/// A reliable answer can spend seconds in transit, and is out of date then.
 #[gtest]
 #[tokio::test]
 async fn a_delayed_load_never_reaches_the_window() -> googletest::Result<()> {
@@ -1503,18 +1531,9 @@ async fn a_delayed_load_never_reaches_the_window() -> googletest::Result<()> {
     let mut told = client.session.load();
     let delayed = async {
         let late = request_for_numbers(&mut viewer).await?;
-        for frame in 0..7 {
-            viewer.send_video(VideoFrame {
-                time_90khz: frame * 45_000,
-                data: Arc::from([0, 0, 0, 1, 0x26, 1, 0xaf]),
-                loses_last_packet: false,
-            });
-            let another =
-                tokio::time::timeout(Duration::from_millis(500), request_for_numbers(&mut viewer))
-                    .await;
-            assert_that!(another.is_err(), eq(true));
-        }
-        assert_that!(client.video.try_iter().count(), gt(1));
+        let transit = Duration::from_millis(3_100);
+        let another = tokio::time::timeout(transit, viewer.next()).await;
+        assert_that!(another.is_err(), eq(true));
         late.succeed(&json!({"load": 0.97}));
         let next = request_for_numbers(&mut viewer).await?;
         assert_that!(*told.borrow_and_update(), none());

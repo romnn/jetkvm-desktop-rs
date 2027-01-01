@@ -236,13 +236,15 @@ mod tests {
         };
         let (session, _events) = command::connect(&mut attempt, &keyring).await?;
         let viewer = device.accept().await.or_fail()?;
+        let mut offer = std::pin::pin!(wait_for_offer(&session));
+        expect_that!(offer.as_mut().now_or_never(), none());
         viewer.notify("videoInputState", &json!({"source": "guest"}));
         let mut states = session.device_state();
         states
             .wait_for(|state| !state.video.source.is_empty())
             .await?;
         expect_that!(
-            wait_for_offer(&session).now_or_never(),
+            offer.now_or_never(),
             some(err(displays_as(contains_substring("allow-terminal"))))
         );
         Ok(())
