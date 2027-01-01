@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.2.0
+
 - **Ask for a password on top of the pairing.** `ipkvm-os-services --set-password` on the other computer sets one, with OS Services newer than 1.1.0. Every viewer then asks for it each time that you connect directly, and so do the `machine` commands. A viewer from before this has to be updated for such a computer. ([#356](https://github.com/romnn/jetkvm-desktop-rs/pull/356))
 - **Lock the viewer itself with a password.** `jetkvm-desktop --set-password` sets one, which the viewer asks for each time that it starts, before it connects to anything, and so do the `machine` commands and `--print-key`. It encrypts the private key of the viewer, so a copy of that is of no use without it. With a password, those no longer run unattended. ([#359](https://github.com/romnn/jetkvm-desktop-rs/pull/359))
 - **Breaking: the viewer does not start with a key file that it cannot use,** also for a JetKVM. That is one that is damaged, that other users can get at, or that leads nowhere. The viewer says what is wrong, and leaves the file as it is. ([#359](https://github.com/romnn/jetkvm-desktop-rs/pull/359))
