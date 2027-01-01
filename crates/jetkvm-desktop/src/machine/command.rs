@@ -309,7 +309,7 @@ pub(super) async fn connect(
             h265: true,
             h264: true,
         },
-        video_from_computer: false,
+        video_from_computer: None,
         login: attempt.login.clone(),
         statistics: false,
         tap: None,
@@ -494,7 +494,6 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::Duration;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
@@ -638,15 +637,11 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new()?;
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0"))?;
         let address = listener.local_addr()?;
-        let requests = runtime.spawn(async move {
-            let mut heads = Vec::new();
+        let (tell, requests) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
             // It gives up on a viewer that does not.
-            while heads.len() < 8 {
-                let accepted = tokio::time::timeout(Duration::from_secs(1), listener.accept());
-                let Ok(accepted) = accepted.await else {
-                    break;
-                };
-                let (mut stream, _) = accepted?;
+            for _ in 0..8 {
+                let (mut stream, _) = listener.accept().await?;
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") && !request.ends_with(b"}") {
                     stream.read_buf(&mut request).await?;
@@ -657,11 +652,12 @@ mod tests {
                 } else {
                     "401 Unauthorized"
                 };
+                // The viewer goes on with the answer, and then this request counts already.
+                tell.send(if is_login { "login" } else { "session" }).ok();
                 let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
                 stream.write_all(answer.as_bytes()).await?;
-                heads.push(if is_login { "login" } else { "session" });
             }
-            std::io::Result::Ok(heads)
+            std::io::Result::Ok(())
         });
         let data = tempfile::tempdir()?;
         let text = formatdoc! {r#"
@@ -681,9 +677,8 @@ mod tests {
             refused,
             some(contains_substring("the JetKVM requires a password"))
         );
-        let requests = runtime.block_on(requests)??;
         expect_that!(
-            requests,
+            requests.try_iter().collect::<Vec<_>>(),
             elements_are![eq(&"session"), eq(&"login"), eq(&"session")]
         );
         Ok(())

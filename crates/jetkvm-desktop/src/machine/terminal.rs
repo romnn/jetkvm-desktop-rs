@@ -206,8 +206,7 @@ async fn show_output(mut reader: TerminalReader<'_>) -> eyre::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
+    use futures_util::FutureExt as _;
     use googletest::prelude::*;
     use jetkvm_desktop_client::session::{Cipher, Destination};
     use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
@@ -237,13 +236,17 @@ mod tests {
         };
         let (session, _events) = command::connect(&mut attempt, &keyring).await?;
         let viewer = device.accept().await.or_fail()?;
+        let mut offer = std::pin::pin!(wait_for_offer(&session));
+        expect_that!(offer.as_mut().now_or_never(), none());
         viewer.notify("videoInputState", &json!({"source": "guest"}));
-        let asked = Instant::now();
+        let mut states = session.device_state();
+        states
+            .wait_for(|state| !state.video.source.is_empty())
+            .await?;
         expect_that!(
-            wait_for_offer(&session).await,
-            err(displays_as(contains_substring("allow-terminal")))
+            offer.now_or_never(),
+            some(err(displays_as(contains_substring("allow-terminal"))))
         );
-        expect_that!(asked.elapsed(), lt(OFFER_TIMEOUT / 2));
         Ok(())
     }
 }

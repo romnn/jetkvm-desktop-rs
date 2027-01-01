@@ -452,7 +452,7 @@ mod tests {
     use crate::moonlight::identity::Identity;
     use googletest::prelude::*;
 
-    /// Whoever drops it gets on soon, however long the thread is still busy.
+    /// Whoever drops it gets on while the thread is still busy.
     #[test]
     fn dropping_it_does_not_wait_for_a_busy_thread() -> googletest::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -467,17 +467,19 @@ mod tests {
             received: Instant::now(),
         };
         let (busy, is_busy) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel();
         let (cast, _feed) = Cast::start(options, silence, move |_| {
             busy.send(()).ok();
-            std::thread::sleep(10 * QUIT);
+            // The limit ends a drop that waits for the thread, which would never let it go.
+            held.recv_timeout(100 * QUIT).ok();
         })?;
         // It reports that it is off, which keeps it busy.
         cast.look(false);
         is_busy.recv()?;
 
-        let dropped = Instant::now();
         std::mem::drop(cast);
-        assert_that!(dropped.elapsed(), lt(5 * QUIT));
+        // The thread has not ended, as it still listens.
+        assert_that!(let_go.send(()), ok(eq(())));
         Ok(())
     }
 

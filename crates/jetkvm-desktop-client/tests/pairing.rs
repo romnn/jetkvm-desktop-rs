@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use googletest::prelude::*;
@@ -14,8 +14,8 @@ use jetkvm_desktop_client::session::{
     PairedAt, Session, SessionEvent, SessionOptions, VideoCodecs, pair,
 };
 use jetkvm_desktop_device::{Computer, Device, DeviceOptions};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame};
 
@@ -37,7 +37,9 @@ fn options(destination: Destination, acquaintance: &Acquaintance) -> SessionOpti
             h265: true,
             h264: true,
         },
-        video_from_computer: true,
+        // A computer that sends video is given up after two seconds without a word, which this process can stand
+        // still for too.
+        video_from_computer: None,
         cipher: Cipher::default(),
         login: None,
         statistics: false,
@@ -347,8 +349,9 @@ async fn somebody_who_came_back_is_not_replaced_again() -> googletest::Result<()
     // The tablet replaces the laptop at the first address, and does not hear of it.
     tablet.take_over = Some(place(&tablet).await?);
     let (relay, cut) = relay(&device).await?;
+    let (later, answers) = held_back(&device).await?;
     let both = Destination {
-        addresses: vec![relay, address_of(&device)?],
+        addresses: vec![relay, later],
         expected: Expected::Computer(device.key()),
     };
     let takes = tokio::spawn(connect(options(both, &tablet)));
@@ -359,6 +362,7 @@ async fn somebody_who_came_back_is_not_replaced_again() -> googletest::Result<()
     laptop.take_over = Some(place(&laptop).await?);
     let (_session, mut events) = connect(options(destination.clone(), &laptop)).await?;
     cut.send(()).ok();
+    answers.send(()).ok();
     let refused = takes.await?;
     expect_that!(
         refused.err(),
@@ -397,23 +401,24 @@ async fn relay(device: &Device) -> googletest::Result<(DeviceAddress, oneshot::S
 #[gtest]
 #[tokio::test]
 async fn the_first_known_computer_is_the_one() -> googletest::Result<()> {
-    let forgetful = start(Computer {
-        viewers: Some(HashMap::new()),
-        ..Computer::default()
-    })
-    .await?;
+    let forgetful = start(Computer::default()).await?;
     let other = start(Computer::default()).await?;
     let mut viewer = viewer();
     let known = [forgetful.key(), other.key()];
     viewer.known.extend(known.into_iter().flatten());
     for expected in [Expected::Any, Expected::Computer(None)] {
+        let (at_forgetful, mut heard) = turning_away(&forgetful).await?;
+        let (at_other, answers) = held_back(&other).await?;
         let destination = Destination {
-            addresses: vec![address_of(&forgetful)?, address_of(&other)?],
+            addresses: vec![at_forgetful, at_other],
             expected,
         };
         let (video, _) = std::sync::mpsc::sync_channel(1);
         let mut options = options(destination, &viewer);
-        let refused = Session::connect(&mut options, video, None).await;
+        let (refused, ()) = tokio::join!(Session::connect(&mut options, video, None), async move {
+            heard.recv().await;
+            answers.send(()).ok();
+        });
         let expected = Expected::Computer(forgetful.key());
         expect_that!(options.destination.expected, eq(expected));
         expect_that!(
@@ -437,13 +442,18 @@ async fn a_stranger_does_not_speak_for_a_known_computer() -> googletest::Result<
     .await?;
     let mut viewer = viewer();
     viewer.known.extend(forgetful.key());
+    let (at_stranger, mut heard) = turning_away(&stranger).await?;
+    let (at_forgetful, answers) = held_back(&forgetful).await?;
     let destination = Destination {
-        addresses: vec![address_of(&stranger)?, address_of(&forgetful)?],
+        addresses: vec![at_stranger, at_forgetful],
         expected: Expected::Computer(None),
     };
     let mut options = options(destination, &viewer);
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let refused = Session::connect(&mut options, video, None).await;
+    let (refused, ()) = tokio::join!(Session::connect(&mut options, video, None), async {
+        heard.recv().await;
+        answers.send(()).ok();
+    });
     expect_that!(
         refused.err().or_fail()?,
         matches_pattern!(ConnectError::Ended(eq(&CloseReason::NotKnown)))
@@ -463,39 +473,60 @@ async fn who_cannot_prove_a_key_is_passed_over() -> googletest::Result<()> {
         ..Computer::default()
     })
     .await?;
-    let addresses = [liar(&office).await?, address_of(&office)?];
+    let (liar, mut heard) = turning_away(&office).await?;
     let mut viewer = viewer();
 
-    let paired = pair_with(&addresses, &viewer, &code).await??;
-    let [_, at_office] = &addresses;
-    expect_that!(paired.address, eq(at_office));
+    let (at_office, answers) = held_back(&office).await?;
+    let addresses = [liar.clone(), at_office.clone()];
+    let (paired, was_heard) = tokio::join!(pair_with(&addresses, &viewer, &code), async {
+        let was_heard = heard.recv().await.is_some();
+        answers.send(()).ok();
+        was_heard
+    });
+    expect_that!(was_heard, eq(true));
+    let paired = paired??;
+    expect_that!(paired.address, eq(&at_office));
     expect_that!(Some(paired.computer.key()), eq(office.key()));
 
     viewer.known.extend(office.key());
+    while heard.try_recv().is_ok() {}
+    let (at_office, answers) = held_back(&office).await?;
     let destination = Destination {
-        addresses: addresses.to_vec(),
+        addresses: vec![liar, at_office.clone()],
         expected: Expected::Computer(office.key()),
     };
     let mut options = options(destination, &viewer);
     let (video, _) = std::sync::mpsc::sync_channel(1);
-    let (session, _events) = Session::connect(&mut options, video, None).await?;
+    let (connected, was_heard) = tokio::join!(Session::connect(&mut options, video, None), async {
+        let was_heard = heard.recv().await.is_some();
+        answers.send(()).ok();
+        was_heard
+    });
+    expect_that!(was_heard, eq(true));
+    let (session, _events) = connected?;
     expect_that!(session.computer(), eq(office.key()));
-    expect_that!(options.acquaintance.proved_at, some(eq(at_office)));
+    expect_that!(options.acquaintance.proved_at, some(eq(&at_office)));
     Ok(())
 }
 
 /// Starts something that says what `device` says of itself, and turns every viewer away after that.
-async fn liar(device: &Device) -> googletest::Result<DeviceAddress> {
+///
+/// Returns its address, and what tells of each viewer that has made an offer or left.
+async fn turning_away(
+    device: &Device,
+) -> googletest::Result<(DeviceAddress, UnboundedReceiver<()>)> {
     let url = format!("ws://{}/webrtc/signaling/client", device.address());
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
     let first = socket.next().await.or_fail()??;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string().parse()?;
+    let (tell, heard) = unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let mut socket = tokio_tungstenite::accept_async(stream).await?;
             socket.send(first.clone()).await?;
             socket.next().await;
+            tell.send(()).ok();
             let frame = CloseFrame {
                 code: 4401.into(),
                 reason: "".into(),
@@ -504,16 +535,35 @@ async fn liar(device: &Device) -> googletest::Result<DeviceAddress> {
         }
         Ok::<_, tungstenite::Error>(())
     });
-    Ok(address)
+    Ok((address, heard))
+}
+
+/// Starts something that takes one connection and passes it on to `device` once it is told to, so that
+/// another device answers before this one on any computer.
+async fn held_back(device: &Device) -> googletest::Result<(DeviceAddress, oneshot::Sender<()>)> {
+    let device = device.address();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string().parse()?;
+    let (answers, is_to_answer) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut viewer, _) = listener.accept().await?;
+        if is_to_answer.await.is_ok() {
+            let mut device = TcpStream::connect(device).await?;
+            tokio::io::copy_bidirectional(&mut viewer, &mut device).await?;
+        }
+        std::io::Result::Ok(())
+    });
+    Ok((address, answers))
 }
 
 /// Of several addresses, the first where the right computer answers counts.
 #[gtest]
 #[tokio::test]
 async fn addresses_are_tried_in_order() -> googletest::Result<()> {
-    let gone = start(Computer::default()).await?;
-    let nobody = address_of(&gone)?;
-    gone.stop().await;
+    // The port is taken, so no other test gets it, and refuses every connection.
+    let unused = TcpSocket::new_v4()?;
+    unused.bind("127.0.0.1:0".parse()?)?;
+    let nobody: DeviceAddress = unused.local_addr()?.to_string().parse()?;
     let (first, second) = (
         start(Computer::default()).await?,
         start(Computer::default()).await?,
@@ -527,27 +577,36 @@ async fn addresses_are_tried_in_order() -> googletest::Result<()> {
         expected,
     };
     let (at_first, at_second) = (address_of(&first)?, address_of(&second)?);
-    let addresses = [&nobody, &at_first, &at_second];
+    let (later, _answers) = held_back(&second).await?;
+    let addresses = [&nobody, &at_first, &later];
     let (session, _events) = connect(options(to(addresses, Expected::Any), &viewer)).await?;
     expect_that!(session.computer(), eq(first.key()));
 
     // Somebody else has the first one now, or a JetKVM.
     let expected = Expected::Computer(second.key());
     let jetkvm = Device::start(DeviceOptions::default()).await?;
-    for other in [&at_first, &address_of(&jetkvm)?] {
-        let to = to([&nobody, other, &at_second], expected);
-        let (session, _events) = connect(options(to, &viewer)).await?;
+    for other in [&first, &jetkvm] {
+        let (other, mut heard) = turning_away(other).await?;
+        let (later, answers) = held_back(&second).await?;
+        let to = to([&nobody, &other, &later], expected);
+        let (connected, ()) = tokio::join!(connect(options(to, &viewer)), async move {
+            heard.recv().await;
+            answers.send(()).ok();
+        });
+        let (session, _events) = connected?;
         expect_that!(session.computer(), eq(second.key()));
-        expect_that!(session.passed_over(), elements_are![eq(other)]);
+        expect_that!(session.passed_over(), elements_are![eq(&other)]);
     }
 
-    // Something that never answers, as an address of another network, holds up nothing.
+    // Something that never answers, as an address of another network, has a head start and holds up nothing.
     let silent = TcpListener::bind("127.0.0.1:0").await?;
     let silent: DeviceAddress = silent.local_addr()?.to_string().parse()?;
     let to_silent = to([&silent, &silent, &at_second], expected);
     let connected = connect(options(to_silent, &viewer));
+    let begun = Instant::now();
     let (session, _events) = tokio::time::timeout(Duration::from_secs(5), connected).await??;
     expect_that!(session.computer(), eq(second.key()));
+    expect_that!(begun.elapsed(), ge(2 * Duration::from_millis(250)));
 
     // It is nowhere, and that somebody else answers says more than that nobody does.
     let refused = connect(options(

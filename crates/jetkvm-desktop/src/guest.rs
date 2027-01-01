@@ -1983,11 +1983,9 @@ mod tests {
             self.press(PasteShortcut::ControlV).await.err()
         }
 
-        /// Lets everything run to its end, as nothing in it waits for the world outside.
+        /// Lets everything run to its end, as the clock moves on only once nothing is left to do.
         async fn settle(&self) {
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
         fn assert(&self, local: &str, target: &str) {
@@ -2264,7 +2262,7 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_picture_crosses_in_both_directions_without_coming_back() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2286,7 +2284,7 @@ mod tests {
     }
 
     /// Formatting and length go over whole both ways, and nothing comes back that was sent.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_long_text_and_its_formatting_go_both_ways() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2332,7 +2330,7 @@ mod tests {
     }
 
     /// What was copied there while a long text was on its way is newer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_long_text_replaces_nothing_newer() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2355,7 +2353,7 @@ mod tests {
 
     /// Escapes can make a text too long for one message that is short enough by itself, which the
     /// call that sends it says.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_text_with_many_escapes_goes_over_whole() {
         let text = "\"".repeat(10);
         let mut shared = Shared::new(&text, "there");
@@ -2373,7 +2371,7 @@ mod tests {
 
     /// A text that the look at the target returned complete comes by itself, also where the call
     /// that sends it back would not take it and the channel is busy.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_complete_text_comes_without_a_channel() {
         let text = "\"".repeat(40_000);
         let mut shared = Shared::new("here", "there");
@@ -2387,7 +2385,7 @@ mod tests {
     }
 
     /// A text that is too long even for the channel stays here, and the user is told why once.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_text_too_long_for_the_channel_stays_here() {
         let mut local = Text::new("");
         local.whole_limit = 8;
@@ -2411,7 +2409,7 @@ mod tests {
 
     /// A newer copy on the target wins over a copy that did not get there, also when a look at the
     /// target fails between the tries, and still comes here.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_look_forgets_nothing_that_was_seen_there() {
         for emptied in [false, true] {
             let mut shared = Shared::new("here", "seen");
@@ -2445,7 +2443,7 @@ mod tests {
 
     /// A newer copy on the target also wins over a short text that did not get there, and over the
     /// next try of any copy after the user was away.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_newer_copy_there_wins_over_the_next_try() {
         for picture in [false, true] {
             let mut shared = Shared::new("here", "there");
@@ -2473,7 +2471,7 @@ mod tests {
     /// A copy that came from the target whole is known here by the count of its write, so it never
     /// goes back over something newer: neither when this computer keeps only its plain text, nor
     /// when the clipboard here is busy as the user returns to the viewer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_copy_from_there_is_known_by_its_count() {
         for busy in [false, true] {
             let mut shared = Shared::new("here", "there");
@@ -2501,7 +2499,7 @@ mod tests {
 
     /// A text whose formatting did not go along is still the one that was sent after a reconnect, so
     /// it does not come back and replace the copy here that has its formatting.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reconnect_does_not_bring_a_text_back_without_its_formatting() {
         let mut local = Text::new("");
         local.formatting_limit = 8;
@@ -2523,7 +2521,7 @@ mod tests {
     }
 
     /// The next paste tries again after somebody copied during the first look at the target.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_look_without_a_count_is_repeated() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2536,7 +2534,7 @@ mod tests {
     }
 
     /// A copy stays the one that it is when its formatting is too long to go along.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lost_formatting_makes_no_other_copy() {
         let mut local = Text::new("");
         local.formatting_limit = 8;
@@ -2559,7 +2557,7 @@ mod tests {
 
     /// The same words with a link are another copy, also after a plain text went by the call, which
     /// answers with no count.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_same_words_with_a_link_come_back() {
         let mut shared = Shared::new("Project", "there");
         shared.target.direct = true;
@@ -2572,7 +2570,7 @@ mod tests {
 
     /// After a reconnect, a long text there may be the one from before or another one, so it stays,
     /// and nothing is pasted until the user copies again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reconnect_does_not_replace_a_long_text_that_may_be_new() {
         let mut shared = Shared::new("", "a long one there");
         shared.target.direct = true;
@@ -2596,7 +2594,7 @@ mod tests {
     }
 
     /// What is copied there right after a restart is newer than what the viewer wants to restore.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_restored_copy_replaces_nothing_newer() {
         let shared = Shared::new("here", "");
         shared.target.empty();
@@ -2622,7 +2620,7 @@ mod tests {
     }
 
     /// A computer that takes no formatting gets the plain text, as before.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_older_computer_gets_the_plain_text() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2639,7 +2637,7 @@ mod tests {
         assert_that!(*shared.target.html.lock(), none());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_new_target_copy_can_be_pasted_after_a_picture_upload_fails() {
         let local = Shared::new("", "old");
         local.local.copy_image(b"oversized", false);
@@ -2698,7 +2696,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_jetkvm_cannot_confirm_that_an_old_picture_changed() {
         let mut shared = Shared::new("", "");
         shared.target.direct = true;
@@ -2716,7 +2714,7 @@ mod tests {
         assert_eq!(shared.paste().await, Some(Message::NOT_PASTED_KIND));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reconnect_preserves_a_target_copy_and_resends_to_an_empty_clipboard() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2754,16 +2752,16 @@ mod tests {
         assert_eq!(shared.paste().await, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_text_paste_goes_through_while_the_viewer_is_fetching_picture_bytes() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
         let reading = shared.local.transfer.lock().await;
         shared.local.copy_image(b"screenshot", false);
-        shared.set(true, true).await;
-        tokio::time::timeout(Duration::from_secs(3), shared.local.transferring.notified())
-            .await
-            .unwrap();
+        // The clock stands still while the picture is read, so this cannot wait until all is done.
+        let target = Some(shared.target.clone());
+        Usage::update(&shared.usage, true, target, Some(ALLOWS));
+        shared.local.transferring.notified().await;
 
         shared.local.copy("newer");
         assert_eq!(shared.paste().await, None);
@@ -2771,7 +2769,7 @@ mod tests {
         drop(reading);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_marked_picture_stays_local_and_a_later_copy_wins() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2796,7 +2794,7 @@ mod tests {
         assert_eq!(shared.target.get().as_deref(), Some("newer"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_picture_from_one_computer_can_be_pasted_on_the_next() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2814,7 +2812,7 @@ mod tests {
     }
 
     /// Its channel is refused while files are copied, for example.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_picture_that_did_not_come_back_comes_the_next_time() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2832,7 +2830,7 @@ mod tests {
         until(|| shared.local.png.lock().is_some()).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_new_local_copy_cancels_the_picture_coming_back() {
         let mut shared = Shared::new("here", "there");
         shared.target.direct = true;
@@ -2855,7 +2853,7 @@ mod tests {
 
     /// The local text goes to a target that comes up while the viewer has the focus, and none of
     /// what the target held before comes back, even when there is no text here to send.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_first_use_brings_nothing_back() {
         for (local, sent) in [("here", "here"), ("", "old")] {
             let shared = Shared::new(local, "old");
@@ -2868,7 +2866,7 @@ mod tests {
 
     /// Only what was copied on the target during a use comes back at its end, also when the
     /// session was lost in between, and it is not sent over a later text there.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_was_copied_meanwhile_comes_back() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -2888,7 +2886,7 @@ mod tests {
 
     /// A text that is too long stays where it was copied, on either side, and the user is told why until
     /// one is shared again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_text_that_is_too_long_stays_where_it_is() {
         let mut shared = Shared::new("", "a long one there");
         shared.target.limit = 8;
@@ -2915,7 +2913,7 @@ mod tests {
     /// A password stays here, and the user is told why until a text is shared again.
     ///
     /// What the target held before does not replace it, and what is copied there later does.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_password_stays_here() {
         let shared = Shared::new("", "old");
         shared.local.copy_password("password");
@@ -2945,7 +2943,7 @@ mod tests {
 
     /// What was copied for a question goes nowhere, neither while it stands nor afterwards, whether the
     /// user entered it or not, and the next text that is copied does.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_was_copied_for_a_question_stays_here() {
         for copied in [
             "4821 5093",
@@ -2978,7 +2976,7 @@ mod tests {
     }
 
     /// The same where the question was one of the window before, so nobody saw it stand.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_question_that_goes_unseen_keeps_its_text_here() {
         let shared = Shared::new("4821 5093", "old");
         drop(shared.clipboard.ask());
@@ -2988,7 +2986,7 @@ mod tests {
 
     /// Neither does another computer get it, however the question ended and whichever window asked, until
     /// something else is copied.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn what_was_copied_for_a_question_stays_here_after_a_switch() {
         for leaves_with_question in [true, false] {
             let shared = Shared::new("here", "old");
@@ -3019,7 +3017,7 @@ mod tests {
     }
 
     /// The fields of every window go through the owner of the clipboard, not through egui's own.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_field_pastes_what_another_one_copied() -> googletest::Result<()> {
         use crate::clipboard::Pastes;
         use crate::picker::preview::press;
@@ -3056,7 +3054,7 @@ mod tests {
     }
 
     /// The first viewer to present may already be the second computer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_secret_before_the_first_picture_stays_here() {
         let local = Text::new("");
         local.copy_password("password");
@@ -3068,7 +3066,7 @@ mod tests {
     }
 
     /// Permission to paste a marked secret applies only to copies made after the switch.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_secret_stays_here_after_a_switch() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3091,7 +3089,7 @@ mod tests {
 
     /// A text that cannot be read as the question closes, as while another program has the clipboard open,
     /// is not sent once it can.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreadable_text_stays_here_after_a_question() {
         for secrets in [true, false] {
             let shared = Shared::new("4821 5093", "old").switch("old", secrets);
@@ -3111,7 +3109,7 @@ mod tests {
     }
 
     /// A new session does not get what a question leaves here either, also where the last one had it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_new_session_does_not_get_the_text_of_a_question() {
         let mut shared = Shared::new("4821 5093", "old");
         shared.set(true, true).await;
@@ -3128,7 +3126,7 @@ mod tests {
 
     /// What was copied here since does not give way to an older text of the target that could not be
     /// read when the focus left, even if the target cannot have it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_late_text_replaces_nothing_newer() {
         for password in [true, false] {
             let mut shared = Shared::new("here", "old");
@@ -3155,7 +3153,7 @@ mod tests {
 
     /// Neither does it if the viewer loses the focus and gets it back while the target still takes
     /// the last text.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_use_that_goes_unseen_replaces_nothing_newer() {
         let shared = Shared::new("here", "old");
         let slow = Arc::clone(&shared.target.slow).lock_owned().await;
@@ -3172,7 +3170,7 @@ mod tests {
     }
 
     /// A session that comes back while the viewer is not in use leaves the local clipboard alone.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_reconnect_brings_nothing_back() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3187,7 +3185,7 @@ mod tests {
     /// A target that restarted gets the shared text again, unless it holds something else by then.
     ///
     /// Its new session alone tells of the restart, since the time without one can go unseen.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_restart_does_not_lose_the_shared_text() {
         for (held, nothing, after) in [
             ("", true, "here"),
@@ -3204,7 +3202,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_after_a_restart_still_blocks_the_paste() {
         let mut shared = Shared::new("here", "there");
         shared.set(true, true).await;
@@ -3223,7 +3221,7 @@ mod tests {
     }
 
     /// A clipboard that is emptied while the session goes on stays empty.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_emptied_clipboard_stays_empty() {
         let mut shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3238,7 +3236,7 @@ mod tests {
 
     /// The first use of a session that ends before the target has answered sends nothing, and
     /// neither does the next one; a use that ends before the target is asked leaves it to that.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_target_is_asked_once_for_the_lost_text() {
         for (asks, after) in [(true, ""), (false, "here")] {
             let target = Text::new("");
@@ -3607,7 +3605,7 @@ mod tests {
     }
 
     /// The local clipboard can change while the other computer answers a read on focus loss.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_copy_during_a_remote_read_wins() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3623,7 +3621,7 @@ mod tests {
     }
 
     /// Recovering a local read must not send the old text over a newer remote copy.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_read_is_not_a_copy() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3638,7 +3636,7 @@ mod tests {
     }
 
     /// The same paste after a failed transfer must try the write again.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_write_never_releases_the_paste() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;
@@ -3733,7 +3731,7 @@ mod tests {
     }
 
     /// What could not be read when the focus left comes back the next time.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreadable_text_comes_back_later() {
         let shared = Shared::new("here", "old");
         shared.set(true, true).await;

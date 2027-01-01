@@ -21,7 +21,7 @@ use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::pointer;
 use jetkvm_desktop_client::power::Action as PowerAction;
 use jetkvm_desktop_client::reach::Reach;
-use jetkvm_desktop_client::session::{Cipher, Session, Statistics};
+use jetkvm_desktop_client::session::{Cipher, SILENCE_LIMIT, Session, Statistics};
 use jetkvm_desktop_client::state::{DeviceState, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_client::system_state::{self, Broker, Feed, SystemState};
 use jetkvm_desktop_video::{GraphicsDevice, Scaling, TooLarge, VideoRenderer, Viewport};
@@ -3316,6 +3316,7 @@ impl App {
                 preference: self.preference.subscribe(),
                 video: self.video.subscribe(),
                 cipher: self.cipher,
+                silence_limit: SILENCE_LIMIT,
                 broker,
                 audio: self.playback.allow_sound.then(|| Arc::clone(&self.muted)),
                 microphone: self.playback.allow_microphone,

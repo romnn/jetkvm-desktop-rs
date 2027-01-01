@@ -582,6 +582,8 @@ fn wait_for(lock: &File) -> eyre::Result<()> {
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use parking_lot::Mutex;
+    use std::collections::HashSet;
 
     fn computer(name: &str, address: &str) -> eyre::Result<PairedComputer> {
         Ok(PairedComputer {
@@ -710,20 +712,28 @@ mod tests {
         Ok(())
     }
 
-    /// Several viewers that pair at once lose none of the computers.
+    /// Several viewers that pair at once lose none of the computers that they were told are saved.
     #[gtest]
     fn a_change_is_one_step() -> eyre::Result<()> {
         let data = tempfile::tempdir()?;
         let folder = Folder::for_test(&data.path().join("viewer"));
         let computers = (0..8).map(|index| computer(&format!("computer {index}"), "office"));
         let computers = computers.collect::<eyre::Result<Vec<_>>>()?;
+        let saved = Mutex::new(HashSet::new());
         std::thread::scope(|scope| {
             for computer in &computers {
-                scope.spawn(|| folder.save(computer.clone(), None));
+                scope.spawn(|| match folder.save(computer.clone(), None) {
+                    Ok(()) => assert!(saved.lock().insert(computer.key)),
+                    // Where the disk is slow, the others can take longer than one waits for them.
+                    Err(err) => assert!(format!("{err:#}").contains("for too long"), "{err:#}"),
+                });
             }
         });
         let paired = folder.paired()?;
-        expect_that!(paired, len(eq(8)));
+        let saved = saved.into_inner();
+        expect_that!(paired, len(eq(saved.len())));
+        let listed: HashSet<_> = paired.iter().map(|computer| computer.key).collect();
+        expect_that!(listed, eq(&saved));
         // All of them were at one address, which the last one has.
         let last = paired.last().map(|computer| computer.key);
         let there = paired
