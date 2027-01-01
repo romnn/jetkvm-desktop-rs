@@ -568,7 +568,7 @@ mod tests {
             }),
             ..Values::default()
         };
-        history.push(start, slow);
+        history.push(start + Duration::from_secs(299), slow);
         meter.pause(back, &mut history);
         meter.pause(back, &mut history);
         expect_that!(history.live(), none());
