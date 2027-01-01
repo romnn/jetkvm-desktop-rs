@@ -1,4 +1,4 @@
-//! The wgpu pass that draws a decoded frame.
+//! The wgpu passes that draw a decoded frame.
 //!
 //! The renderer knows nothing about windows: the app creates the device and the surface,
 //! hands it each new frame, and records the draw into its own render pass.
@@ -12,9 +12,10 @@ use wgpu::util::DeviceExt as _;
 
 use crate::blur::{Blur, Blurred};
 use crate::decode::platform;
+use crate::filter::{Filter, Kernel, PACKED_FORMAT, Plan, Scaled};
 use crate::frame::{
     ChromaSiting, ColorMatrix, ColorSpace, DecodedFrame, FrameSize, HostPlanes, Layout, Picture,
-    Plane, PlaneTextures, Planes, Siting,
+    Plane, PlaneTextures, Planes,
 };
 
 /// A rectangle of the render target, in physical pixels.
@@ -52,13 +53,19 @@ impl Viewport {
         }
     }
 
-    /// Makes it the place that `pass` draws to, or returns `false` where it has no pixel.
-    fn enter(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let has_pixels = self.width >= 1.0 && self.height >= 1.0;
-        if has_pixels {
-            pass.set_viewport(self.x, self.y, self.width, self.height, 0.0, 1.0);
-        }
-        has_pixels
+    /// Whether there is a pixel to draw.
+    fn has_pixels(&self) -> bool {
+        self.width >= 1.0 && self.height >= 1.0
+    }
+
+    /// Returns its width and height.
+    fn pixels(&self) -> [u32; 2] {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the size of a window"
+        )]
+        [self.width, self.height].map(|side| side as u32)
     }
 
     /// Whether `(x, y)` lies in the viewport.
@@ -90,9 +97,8 @@ impl Viewport {
 
 /// How the picture is scaled to the size it is drawn at.
 ///
-/// Each algorithm filters every plane at its own resolution, in the one draw, and the
-/// smoothing filters widen by the downscale factor, so that they filter the reduced
-/// picture instead of aliasing.
+/// Each algorithm filters every plane at its own resolution, and the smoothing filters widen
+/// by the downscale factor, so that they filter the reduced picture instead of aliasing.
 #[derive(
     Debug,
     Clone,
@@ -136,13 +142,12 @@ impl Scaling {
         self.into()
     }
 
-    /// The value of `video.wgsl`'s `SCALING` constant that selects the algorithm.
-    fn constant(self) -> f64 {
+    /// The kernel of the algorithms that take two passes.
+    fn kernel(self) -> Option<Kernel> {
         match self {
-            Self::Bilinear => 0.0,
-            Self::Area => 1.0,
-            Self::Bicubic => 2.0,
-            Self::Lanczos => 3.0,
+            Self::Bilinear | Self::Area => None,
+            Self::Bicubic => Some(Kernel::CatmullRom),
+            Self::Lanczos => Some(Kernel::Lanczos),
         }
     }
 }
@@ -163,35 +168,93 @@ pub struct TooLarge {
 
 /// Draws decoded frames.
 pub struct VideoRenderer {
-    nv12: Arc<Pipelines>,
-    planar: Arc<Pipelines>,
+    pipelines: Arc<Pipelines>,
     sampler: wgpu::Sampler,
     conversion: wgpu::Buffer,
     color_space: ColorSpace,
     /// The picture drawn, once one arrived.
     drawn: Option<Drawn>,
+    filter: Filter,
     blur: Blur,
     /// Where the rows of a host plane that are not back to back are packed for upload,
     /// kept from picture to picture.
     packed: Vec<u8>,
 }
 
-/// The pipelines that draw pictures of one [`Layout`], one per [`Scaling`], and what they are created
-/// from.
+/// A picture ready for the window's render pass.
+#[must_use = "call draw with the pass into the window"]
+pub struct Prepared<'a> {
+    renderer: &'a VideoRenderer,
+    drawn: &'a Drawn,
+    viewport: Viewport,
+    scaling: Scaling,
+    blurred: Option<Blurred>,
+}
+
+impl Prepared<'_> {
+    /// Draws the picture.
+    pub fn draw(self, pass: &mut wgpu::RenderPass<'_>) {
+        let Self {
+            renderer,
+            drawn,
+            viewport,
+            scaling,
+            blurred,
+        } = self;
+        let Viewport {
+            x,
+            y,
+            width,
+            height,
+        } = viewport;
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        if shows_sharp(blurred.as_ref()) {
+            if scaling.kernel().is_none() {
+                pass.set_pipeline(renderer.pipelines.one_pass(drawn.layout(), scaling));
+                pass.set_bind_group(0, &drawn.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            } else if let Some(Plan { packed, down, .. }) = renderer.filter.plan() {
+                pass.set_pipeline(renderer.pipelines.down());
+                pass.set_bind_group(0, packed, &[]);
+                pass.set_bind_group(1, down, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        if let Some(blurred) = blurred {
+            renderer.blur.draw(pass, &blurred);
+        }
+    }
+}
+
+/// Whether some of the picture shows as it is, with `blurred` over it.
+fn shows_sharp(blurred: Option<&Blurred>) -> bool {
+    blurred.is_none_or(Blurred::shows_sharp)
+}
+
+/// The pipelines that draw pictures, and what they are created from.
 ///
 /// A draw and the thread of [`VideoRenderer::create_ahead`] can both need one that is not there yet:
 /// one of them creates it, and the other waits.
 struct Pipelines {
-    bilinear: OnceLock<wgpu::RenderPipeline>,
-    area: OnceLock<wgpu::RenderPipeline>,
-    bicubic: OnceLock<wgpu::RenderPipeline>,
-    lanczos: OnceLock<wgpu::RenderPipeline>,
-    bind_group_layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
-    layout: Layout,
+    nv12: Readers,
+    planar: Readers,
+    /// The second pass of the algorithms with a kernel, whatever the layout of the picture was.
+    down: OnceLock<wgpu::RenderPipeline>,
+    down_layout: wgpu::PipelineLayout,
     target_format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
     device: wgpu::Device,
+}
+
+/// The pipelines that read the planes of pictures of one [`Layout`].
+struct Readers {
+    bilinear: OnceLock<wgpu::RenderPipeline>,
+    area: OnceLock<wgpu::RenderPipeline>,
+    /// The first pass of the algorithms with a kernel.
+    across: OnceLock<wgpu::RenderPipeline>,
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    across_layout: wgpu::PipelineLayout,
 }
 
 /// The picture drawn, with the bind group that samples its planes.
@@ -239,13 +302,27 @@ const CHROMA_BINDING: u32 = 1;
 const SAMPLER_BINDING: u32 = 2;
 
 /// Where `video.wgsl` reads the colour conversion, in every layout.
-const CONVERSION_BINDING: u32 = 3;
+pub(crate) const CONVERSION_BINDING: u32 = 3;
 
 /// Where `video.wgsl` reads the blue chroma plane of planar pictures.
 const BLUE_BINDING: u32 = 4;
 
 /// Where `video.wgsl` reads the red chroma plane of planar pictures.
 const RED_BINDING: u32 = 5;
+
+/// How a bind group has the colour conversion.
+pub(crate) fn conversion_entry() -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: CONVERSION_BINDING,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
 
 impl Layout {
     /// The bindings of the layout's planes in `video.wgsl`, in the order of its planes.
@@ -261,6 +338,14 @@ impl Layout {
         match self {
             Self::Nv12 => "fragment_nv12",
             Self::Planar => "fragment_planar",
+        }
+    }
+
+    /// The same for the first of two passes.
+    fn across_entry_point(self) -> &'static str {
+        match self {
+            Self::Nv12 => "across_nv12",
+            Self::Planar => "across_planar",
         }
     }
 }
@@ -282,9 +367,6 @@ impl VideoRenderer {
     /// The target should not be an sRGB format: decoded video is already gamma-encoded.
     #[must_use]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
-        let [nv12, planar] = [Layout::Nv12, Layout::Planar]
-            .map(|layout| Arc::new(Pipelines::new(device, &shader, target_format, layout)));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("video"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -301,9 +383,10 @@ impl VideoRenderer {
             contents: bytemuck::bytes_of(&conversion_for(initial_color_space)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let filter = Filter::new(device, conversion.clone());
         Self {
-            nv12,
-            planar,
+            pipelines: Arc::new(Pipelines::new(device, target_format, &filter)),
+            filter,
             blur: Blur::new(device, target_format, sampler.clone()),
             sampler,
             conversion,
@@ -320,18 +403,24 @@ impl VideoRenderer {
     /// A process that returns from `main` meanwhile can crash in the driver's exit handlers.
     #[must_use = "whoever closes the surface has to wait for the thread with OpenGL"]
     pub fn create_ahead(&self, first: Scaling) -> Option<JoinHandle<()>> {
-        let layouts = [Arc::downgrade(&self.nv12), Arc::downgrade(&self.planar)];
+        let pipelines = Arc::downgrade(&self.pipelines);
         let started = std::thread::Builder::new()
             .name("shaders".into())
             .spawn(move || {
-                for scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
-                    for pipelines in &layouts {
-                        let Some(pipelines) = pipelines.upgrade() else {
-                            return;
-                        };
-                        pipelines.scaled(*scaling);
+                let create_all = || {
+                    for &scaling in [first, Scaling::Area].iter().chain(Scaling::all()) {
+                        for layout in [Layout::Nv12, Layout::Planar] {
+                            if scaling.kernel().is_some() {
+                                pipelines.upgrade()?.across(layout);
+                                pipelines.upgrade()?.down();
+                            } else {
+                                pipelines.upgrade()?.one_pass(layout, scaling);
+                            }
+                        }
                     }
-                }
+                    Some(())
+                };
+                create_all();
             });
         started
             .inspect_err(|err| {
@@ -391,7 +480,7 @@ impl VideoRenderer {
             return Err(TooLarge { size, most });
         }
         let color_space = frame.color_space();
-        self.pipelines(frame.layout()).scaled(Scaling::Area);
+        self.pipelines.one_pass(frame.layout(), Scaling::Area);
         match frame.picture {
             Picture::Host(picture) => self.install_host(device, queue, size, &picture.planes()),
             Picture::Gpu(picture) => {
@@ -453,70 +542,73 @@ impl VideoRenderer {
         }
     }
 
-    /// Blurs the picture for [`Self::draw_blurred`] into `viewport`, by a Gaussian of the standard
-    /// deviation `blur`, a share of the picture's width of at most 1/480.
+    /// Prepares to draw the picture into `viewport`, scaled with `scaling` and blurred by a Gaussian of
+    /// the standard deviation `blur`, a share of the picture's width of at most 1/480.
     ///
-    /// The passes for it go into `encoder`, so before the one that draws.
-    /// Returns `None`, and does nothing, for a blur of 0 and before the first picture.
-    pub fn blur(
+    /// What takes passes of its own goes into `encoder`, so before the one that draws.
+    /// Returns `None` where nothing is to be drawn: before the first picture, and without a pixel.
+    pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         viewport: Viewport,
-        blur: f32,
-    ) -> Option<Blurred> {
-        let drawn = self.drawn.as_ref().filter(|_| blur > 0.0)?;
-        let pipelines = match drawn.layout() {
-            Layout::Nv12 => &self.nv12,
-            Layout::Planar => &self.planar,
-        };
-        {
-            let mut pass = self
-                .blur
-                .shrink(device, encoder, drawn.size, viewport.width);
-            pass.set_pipeline(pipelines.scaled(Scaling::Area));
-            pass.set_bind_group(0, &drawn.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.blur.filter(queue, encoder, blur)
-    }
-
-    /// Draws the current picture into `viewport` of the pass's target, scaled with
-    /// `scaling`; draws nothing before the first picture.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport, scaling: Scaling) {
-        let Some(drawn) = &self.drawn else {
-            return;
-        };
-        if viewport.enter(pass) {
-            pass.set_pipeline(self.pipelines(drawn.layout()).scaled(scaling));
-            pass.set_bind_group(0, &drawn.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-
-    /// Draws the current picture as [`Self::draw`] does, but `blurred` as [`Self::blur`] left it.
-    pub fn draw_blurred(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        viewport: Viewport,
         scaling: Scaling,
-        blurred: &Blurred,
-    ) {
-        if blurred.shows_sharp() {
-            self.draw(pass, viewport, scaling);
+        blur: f32,
+    ) -> Option<Prepared<'_>> {
+        let drawn = self.drawn.as_ref().filter(|_| viewport.has_pixels())?;
+        let blurred = if blur > 0.0 {
+            {
+                let mut pass = self
+                    .blur
+                    .shrink(device, encoder, drawn.size, viewport.width);
+                pass.set_pipeline(self.pipelines.one_pass(drawn.layout(), Scaling::Area));
+                pass.set_bind_group(0, &drawn.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.blur.filter(queue, encoder, blur)
+        } else {
+            None
+        };
+        let kernel = scaling.kernel();
+        if kernel.is_none() {
+            self.filter.clear();
         }
-        if viewport.enter(pass) {
-            self.blur.draw(pass, blurred);
+        if let Some(kernel) = kernel.filter(|_| shows_sharp(blurred.as_ref())) {
+            let scaled = Scaled {
+                kernel,
+                picture: drawn.size,
+                siting: self.color_space.chroma_siting,
+                pixels: viewport.pixels(),
+            };
+            let Plan {
+                across, between, ..
+            } = self.filter.prepare(device, queue, scaled);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("video across"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: between,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..wgpu::RenderPassDescriptor::default()
+            });
+            pass.set_pipeline(self.pipelines.across(drawn.layout()));
+            pass.set_bind_group(0, &drawn.bind_group, &[]);
+            pass.set_bind_group(1, across, &[]);
+            pass.draw(0..3, 0..1);
         }
-    }
-
-    /// Returns the pipelines that draw pictures of `layout`.
-    fn pipelines(&self, layout: Layout) -> &Pipelines {
-        match layout {
-            Layout::Nv12 => &self.nv12,
-            Layout::Planar => &self.planar,
-        }
+        Some(Prepared {
+            renderer: self,
+            drawn,
+            viewport,
+            scaling,
+            blurred,
+        })
     }
 
     /// Binds `textures`, the planes of a picture, with the sampler and the conversion.
@@ -543,7 +635,7 @@ impl VideoRenderer {
         let bind = |entries: &[wgpu::BindGroupEntry<'_>]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("video"),
-                layout: &self.pipelines(layout).bind_group_layout,
+                layout: &self.pipelines.readers(layout).bind_group_layout,
                 entries,
             })
         };
@@ -565,14 +657,8 @@ impl VideoRenderer {
     }
 }
 
-impl Pipelines {
-    /// Creates what the pipelines that draw pictures of `layout` with `shader` share.
-    fn new(
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        target_format: wgpu::TextureFormat,
-        layout: Layout,
-    ) -> Self {
+impl Readers {
+    fn new(device: &wgpu::Device, layout: Layout, weights_layout: &wgpu::BindGroupLayout) -> Self {
         let textures = layout
             .bindings()
             .iter()
@@ -586,66 +672,109 @@ impl Pipelines {
                 },
                 count: None,
             });
-        let shared = [
-            wgpu::BindGroupLayoutEntry {
-                binding: SAMPLER_BINDING,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: CONVERSION_BINDING,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ];
-        let entries: Vec<_> = textures.chain(shared).collect();
+        let sampler = wgpu::BindGroupLayoutEntry {
+            binding: SAMPLER_BINDING,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let entries: Vec<_> = textures.chain([sampler, conversion_entry()]).collect();
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("video"),
             entries: &entries,
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("video"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
         Self {
             bilinear: OnceLock::new(),
             area: OnceLock::new(),
-            bicubic: OnceLock::new(),
-            lanczos: OnceLock::new(),
+            across: OnceLock::new(),
+            pipeline_layout: pipeline_layout(device, &[Some(&bind_group_layout)]),
+            across_layout: pipeline_layout(
+                device,
+                &[Some(&bind_group_layout), Some(weights_layout)],
+            ),
             bind_group_layout,
-            pipeline_layout,
-            layout,
+        }
+    }
+}
+
+impl Pipelines {
+    fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        Filter {
+            weights_layout,
+            packed_layout,
+            ..
+        }: &Filter,
+    ) -> Self {
+        Self {
+            nv12: Readers::new(device, Layout::Nv12, weights_layout),
+            planar: Readers::new(device, Layout::Planar, weights_layout),
+            down: OnceLock::new(),
+            down_layout: pipeline_layout(device, &[Some(packed_layout), Some(weights_layout)]),
             target_format,
-            shader: shader.clone(),
+            shader: device.create_shader_module(wgpu::include_wgsl!("video.wgsl")),
             device: device.clone(),
         }
     }
 
-    /// Returns the pipeline that scales with `scaling`, and creates it if nothing has yet.
-    fn scaled(&self, scaling: Scaling) -> &wgpu::RenderPipeline {
-        let pipeline = match scaling {
-            Scaling::Bilinear => &self.bilinear,
-            Scaling::Area => &self.area,
-            Scaling::Bicubic => &self.bicubic,
-            Scaling::Lanczos => &self.lanczos,
-        };
-        pipeline.get_or_init(|| self.create(scaling))
+    fn readers(&self, layout: Layout) -> &Readers {
+        match layout {
+            Layout::Nv12 => &self.nv12,
+            Layout::Planar => &self.planar,
+        }
     }
 
-    fn create(&self, scaling: Scaling) -> wgpu::RenderPipeline {
+    fn one_pass(&self, layout: Layout, scaling: Scaling) -> &wgpu::RenderPipeline {
+        let readers = self.readers(layout);
+        let area = scaling == Scaling::Area;
+        let pipeline = if area {
+            &readers.area
+        } else {
+            &readers.bilinear
+        };
+        pipeline.get_or_init(|| {
+            self.create(
+                &readers.pipeline_layout,
+                layout.fragment_entry_point(),
+                &[("AREA", f64::from(area))],
+                self.target_format,
+            )
+        })
+    }
+
+    /// Returns the pipeline of the first of two passes for pictures of `layout`.
+    fn across(&self, layout: Layout) -> &wgpu::RenderPipeline {
+        let readers = self.readers(layout);
+        readers.across.get_or_init(|| {
+            self.create(
+                &readers.across_layout,
+                layout.across_entry_point(),
+                &[],
+                PACKED_FORMAT,
+            )
+        })
+    }
+
+    /// Returns the pipeline of the second of two passes.
+    fn down(&self) -> &wgpu::RenderPipeline {
+        self.down
+            .get_or_init(|| self.create(&self.down_layout, "down", &[], self.target_format))
+    }
+
+    fn create(
+        &self,
+        layout: &wgpu::PipelineLayout,
+        entry_point: &str,
+        constants: &[(&str, f64)],
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
         let started = Instant::now();
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("video"),
-                layout: Some(&self.pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &self.shader,
                     entry_point: Some("vertex_main"),
@@ -654,12 +783,12 @@ impl Pipelines {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &self.shader,
-                    entry_point: Some(self.layout.fragment_entry_point()),
+                    entry_point: Some(entry_point),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("SCALING", scaling.constant())],
+                        constants,
                         ..wgpu::PipelineCompilationOptions::default()
                     },
-                    targets: &[Some(self.target_format.into())],
+                    targets: &[Some(format.into())],
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -668,13 +797,24 @@ impl Pipelines {
                 cache: None,
             });
         tracing::debug!(
-            layout = ?self.layout,
-            %scaling,
+            entry_point,
+            ?constants,
             took = ?started.elapsed(),
             "created a video pipeline"
         );
         pipeline
     }
+}
+
+fn pipeline_layout(
+    device: &wgpu::Device,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("video"),
+        bind_group_layouts,
+        immediate_size: 0,
+    })
 }
 
 /// Creates one texture per plane of `layout` for host pictures of `size`.
@@ -777,18 +917,10 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
             blue_from_cb: 1.772,
         },
     };
-    // Chroma on the first luma sample sits half a luma sample, a quarter of a chroma
-    // sample, before chroma midway between the two, which in chroma coordinates moves every
-    // luma position a quarter sample on; chroma on the second sits as far after.
-    let offset = |siting| match siting {
-        Siting::First => 0.25,
-        Siting::Midway => 0.0,
-        Siting::Second => -0.25,
-    };
     Conversion {
         chroma_offset: [
-            offset(color_space.chroma_siting.horizontal),
-            offset(color_space.chroma_siting.vertical),
+            color_space.chroma_siting.horizontal.offset(),
+            color_space.chroma_siting.vertical.offset(),
             0.0,
             0.0,
         ],
@@ -816,6 +948,7 @@ fn conversion_for(color_space: ColorSpace) -> Conversion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Siting;
     use googletest::prelude::*;
     use jetkvm_desktop_offscreen::{Gpu, Target};
 
@@ -961,19 +1094,22 @@ mod tests {
     }
 
     /// Draws the picture `renderer` shows into `viewport` of a target of `width` by
-    /// `height` pixels with `scaling`, and returns the target's RGBA pixels in rows.
+    /// `height` pixels with `scaling`, blurred by `blur`, and returns the target's RGBA pixels in rows.
     fn draw_into(
         gpu: &Gpu,
-        renderer: &VideoRenderer,
+        renderer: &mut VideoRenderer,
         [width, height]: [u32; 2],
         viewport: Viewport,
         scaling: Scaling,
+        blur: f32,
     ) -> Vec<[u8; 4]> {
+        let Gpu { device, queue, .. } = gpu;
         let target = Target::new(gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        renderer.draw(&mut target.pass(&mut encoder, None), viewport, scaling);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let prepared = renderer
+            .prepare(device, queue, &mut encoder, viewport, scaling, blur)
+            .expect("a picture and a pixel to draw it on");
+        prepared.draw(&mut target.pass(&mut encoder, None));
         target.pixels(gpu, encoder).expect("the target reads back")
     }
 
@@ -992,23 +1128,10 @@ mod tests {
         gpu: &Gpu,
         renderer: &mut VideoRenderer,
         size: [u32; 2],
+        scaling: Scaling,
         blur: f32,
     ) -> Vec<[u8; 4]> {
-        let [width, height] = size;
-        let target = Target::new(gpu, width, height, wgpu::TextureFormat::Rgba8Unorm);
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let blurred = renderer
-            .blur(&gpu.device, &gpu.queue, &mut encoder, all_of(size), blur)
-            .expect("a picture and a blur");
-        renderer.draw_blurred(
-            &mut target.pass(&mut encoder, None),
-            all_of(size),
-            Scaling::Area,
-            &blurred,
-        );
-        target.pixels(gpu, encoder).expect("the target reads back")
+        draw_into(gpu, renderer, size, all_of(size), scaling, blur)
     }
 
     /// Returns all of a target of `size`.
@@ -1024,8 +1147,13 @@ mod tests {
     }
 
     /// Draws the picture `renderer` shows over all of a target of `size` with `scaling`.
-    fn draw(gpu: &Gpu, renderer: &VideoRenderer, size: [u32; 2], scaling: Scaling) -> Vec<[u8; 4]> {
-        draw_into(gpu, renderer, size, all_of(size), scaling)
+    fn draw(
+        gpu: &Gpu,
+        renderer: &mut VideoRenderer,
+        size: [u32; 2],
+        scaling: Scaling,
+    ) -> Vec<[u8; 4]> {
+        draw_into(gpu, renderer, size, all_of(size), scaling, 0.0)
     }
 
     /// Opens a device on the test adapter.
@@ -1065,7 +1193,7 @@ mod tests {
                     show(&gpu, &mut renderer, &picture, layout, color_space);
                     for &scaling in Scaling::all() {
                         for target in [[5, 3], [13, 9], [101, 67]] {
-                            for pixel in draw(&gpu, &renderer, target, scaling) {
+                            for pixel in draw(&gpu, &mut renderer, target, scaling) {
                                 for channel in &pixel[..3] {
                                     assert_that!(
                                         f64::from(*channel),
@@ -1120,14 +1248,25 @@ mod tests {
     fn reference_line(values: &[f64], pixels: usize, scaling: Scaling) -> Vec<f64> {
         #[expect(clippy::cast_precision_loss, reason = "short test lines")]
         let footprint = values.len() as f64 / pixels as f64;
+        reference_axis(values, footprint, 0.0, pixels, scaling)
+    }
+
+    /// The same for pixels that each cover `footprint` texels, the first from `shift` on.
+    fn reference_axis(
+        values: &[f64],
+        footprint: f64,
+        shift: f64,
+        pixels: usize,
+        scaling: Scaling,
+    ) -> Vec<f64> {
         let last = values.len() - 1;
         let end = i64::try_from(values.len()).expect("a short line");
         (0..pixels)
             .map(|pixel| {
                 #[expect(clippy::cast_precision_loss, reason = "short test lines")]
-                let centre = (pixel as f64 + 0.5) * footprint;
+                let centre = (pixel as f64 + 0.5) * footprint + shift;
                 // Every texel the widest kernel reaches, the repeated ones included.
-                let (sum, total) = (-16..=end + 16)
+                let (sum, total) = (-17..=end + 17)
                     .map(|texel| {
                         #[expect(clippy::cast_precision_loss, reason = "short test lines")]
                         let distance = texel as f64 + 0.5 - centre;
@@ -1142,11 +1281,108 @@ mod tests {
             .collect()
     }
 
+    /// Noise in every plane, whose kernels overlap in both directions at once, matches a CPU reference
+    /// at every pixel up to the corners, for every algorithm, both layouts and every siting, in a
+    /// picture of an odd size, one to one, enlarged and shrunk beyond where the kernels stop widening.
+    #[test]
+    #[ignore = "draws on a GPU adapter"]
+    fn noise_matches_the_kernels_in_both_directions() {
+        const SIZE: FrameSize = FrameSize {
+            width: 37,
+            height: 23,
+        };
+        let gpu = gpu();
+        let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+        // From 64 to 191, so that little clips.
+        let noise = |x: u32, y: u32, plane: u32| {
+            let mixed = (x + 64 * y + 4096 * plane + 1).wrapping_mul(2_654_435_761);
+            64 + (mixed >> 25) as u8
+        };
+        let picture = TestPicture::new(
+            SIZE,
+            |x, y| noise(x, y, 0),
+            |x, y| [noise(x, y, 1), noise(x, y, 2)],
+        );
+        // Filters a plane along its rows, and then what that makes along its columns.
+        let plane = |values: &[u8],
+                     columns: u32,
+                     per_luma: f64,
+                     shifts: [f64; 2],
+                     target: [u32; 2],
+                     scaling| {
+            let [width, height] = target;
+            let footprints = [
+                per_luma * f64::from(SIZE.width) / f64::from(width),
+                per_luma * f64::from(SIZE.height) / f64::from(height),
+            ];
+            let rows: Vec<Vec<f64>> = values
+                .chunks(columns as usize)
+                .map(|row| {
+                    let row: Vec<f64> = row.iter().copied().map(f64::from).collect();
+                    reference_axis(&row, footprints[0], shifts[0], width as usize, scaling)
+                })
+                .collect();
+            let columns: Vec<Vec<f64>> = (0..width as usize)
+                .map(|x| {
+                    let column: Vec<f64> = rows.iter().map(|row| row[x]).collect();
+                    reference_axis(&column, footprints[1], shifts[1], height as usize, scaling)
+                })
+                .collect();
+            move |x: usize, y: usize| columns[x][y]
+        };
+        let sitings = [Siting::First, Siting::Midway, Siting::Second];
+        for (horizontal, vertical) in sitings
+            .into_iter()
+            .flat_map(|one| sitings.map(|two| (one, two)))
+        {
+            let color_space = ColorSpace {
+                chroma_siting: ChromaSiting {
+                    horizontal,
+                    vertical,
+                },
+                ..FULL_RANGE
+            };
+            let shifts = [horizontal, vertical].map(|siting| f64::from(siting.offset()));
+            for &scaling in Scaling::all() {
+                // A sampler blends two texels in steps of 1/256, in each direction, and some round them
+                // down.
+                let tolerance = if scaling.kernel().is_some() { 1.0 } else { 3.5 };
+                for target in [[37, 23], [33, 20], [19, 46], [101, 67], [5, 3], [1, 1]] {
+                    let chroma = SIZE.chroma().width;
+                    let luma = plane(&picture.luma, SIZE.width, 1.0, [0.0; 2], target, scaling);
+                    let blue = plane(&picture.blue, chroma, 0.5, shifts, target, scaling);
+                    let red = plane(&picture.red, chroma, 0.5, shifts, target, scaling);
+                    for layout in [Layout::Nv12, Layout::Planar] {
+                        show(&gpu, &mut renderer, &picture, layout, color_space);
+                        let drawn = draw(&gpu, &mut renderer, target, scaling);
+                        for (index, pixel) in drawn.iter().enumerate() {
+                            let (x, y) = (index % target[0] as usize, index / target[0] as usize);
+                            let (level, cb, cr) =
+                                (luma(x, y), blue(x, y) - 128.0, red(x, y) - 128.0);
+                            // BT.709
+                            let expected = [
+                                level + 1.5748 * cr,
+                                level - 0.1873 * cb - 0.4681 * cr,
+                                level + 1.8556 * cb,
+                            ];
+                            for (channel, expected) in pixel.iter().zip(expected) {
+                                assert_that!(
+                                    f64::from(*channel),
+                                    near(expected.clamp(0.0, 255.0), tolerance),
+                                    "{scaling} {layout:?} {horizontal:?} {vertical:?} at {x}, {y} \
+                                     of {target:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A sharp luma edge, whose filtered values swing negative weights across it, matches a
     /// CPU reference of each algorithm's kernel at every pixel phase, shrunk as 3840 to 2560
-    /// pixels do and further, down to one pixel, and enlarged, along each axis: folding two
-    /// texels into one bilinear tap keeps the kernel exact, and area weighs every texel a
-    /// pixel covers.
+    /// pixels do and further, down to one pixel, and enlarged, along each axis.
     #[test]
     #[ignore = "draws on a GPU adapter"]
     fn edges_match_the_kernels() {
@@ -1190,7 +1426,7 @@ mod tests {
                     );
                     show(&gpu, &mut renderer, &picture, Layout::Planar, color_space);
                     #[expect(clippy::cast_possible_truncation, reason = "short test lines")]
-                    let drawn = draw(&gpu, &renderer, target.map(|side| side as u32), scaling);
+                    let drawn = draw(&gpu, &mut renderer, target.map(|side| side as u32), scaling);
                     for (pixel, expected) in expected.iter().enumerate() {
                         let [red, ..] = if across {
                             drawn[pixel]
@@ -1270,7 +1506,7 @@ mod tests {
         for pixels in [1, 2] {
             let expected = reference_spread(&values, pixels);
             #[expect(clippy::cast_possible_truncation, reason = "two pixels")]
-            let drawn = draw(&gpu, &renderer, [pixels as u32, 4], Scaling::Area);
+            let drawn = draw(&gpu, &mut renderer, [pixels as u32, 4], Scaling::Area);
             for (pixel, expected) in expected.iter().enumerate() {
                 let [red, ..] = drawn[pixel];
                 assert_that!(
@@ -1333,7 +1569,7 @@ mod tests {
                 for &scaling in Scaling::all() {
                     let mut drawn = |picture| {
                         show(&gpu, &mut renderer, picture, layout, color_space);
-                        draw(&gpu, &renderer, [17, 15], scaling)
+                        draw(&gpu, &mut renderer, [17, 15], scaling)
                     };
                     let middle = blue(&drawn(&flat), 8, 8);
                     let across = drawn(&columns);
@@ -1413,7 +1649,13 @@ mod tests {
             show(&gpu, &mut renderer, &picture, layout, FULL_RANGE);
             for (width, height) in [(960_u16, 540_u16), (1920, 1080), (3840, 2160)] {
                 let size = [width.into(), height.into()];
-                let pixels = draw_blurred(&gpu, &mut renderer, size, 4.0 / f32::from(WIDTH));
+                let pixels = draw_blurred(
+                    &gpu,
+                    &mut renderer,
+                    size,
+                    Scaling::Area,
+                    4.0 / f32::from(WIDTH),
+                );
                 let row = &pixels[usize::from(height / 2) * usize::from(width)..];
                 let reference = reference_gaussian(&line, width.into(), 4.0);
                 for (x, (pixel, expected)) in row.iter().zip(reference).enumerate() {
@@ -1454,7 +1696,8 @@ mod tests {
                     );
                     show(&gpu, &mut renderer, &picture, layout, FULL_RANGE);
                     let size = [target, height];
-                    let pixels = draw_blurred(&gpu, &mut renderer, size, strength / 480.0);
+                    let pixels =
+                        draw_blurred(&gpu, &mut renderer, size, Scaling::Area, strength / 480.0);
                     // Away from the ends of the line
                     let (target, height) = (target as usize, height as usize);
                     for pixel in &pixels[height / 2 * target + target / 8..][..target * 3 / 4] {
@@ -1476,28 +1719,35 @@ mod tests {
     #[ignore = "draws on a GPU adapter"]
     fn the_blur_begins_at_the_sharp_picture() {
         const STEPS: u8 = 100;
+        // Shrunk, as the algorithms all draw the same one to one.
+        const TARGET: [u32; 2] = [1500, 47];
         let gpu = gpu();
         let mut renderer = VideoRenderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
         let size = FrameSize {
             width: 1920,
-            height: 1080,
+            height: 60,
         };
         let stripes = |x: u32, _| if x % 60 < 30 { 24 } else { 226 };
         let picture = TestPicture::new(size, stripes, |_, _| [128, 128]);
         show(&gpu, &mut renderer, &picture, Layout::Nv12, FULL_RANGE);
-        let sharp = draw(&gpu, &renderer, [1920, 1080], Scaling::Bilinear);
-        let mut before = sharp.clone();
-        for step in 1..=STEPS {
-            let blur = f32::from(step) / f32::from(STEPS) / 480.0;
-            let pixels = draw_blurred(&gpu, &mut renderer, [1920, 1080], blur);
-            for (x, (pixel, before)) in pixels.iter().zip(&before).take(1920).enumerate() {
-                let [level, before] = [pixel, before].map(|&[level, ..]| f64::from(level));
-                assert_that!(level, near(before, 6.0), "at {x} in step {step}");
+        for &scaling in Scaling::all() {
+            let sharp = draw(&gpu, &mut renderer, TARGET, scaling);
+            let mut before = sharp.clone();
+            for step in 1..=STEPS {
+                let blur = f32::from(step) / f32::from(STEPS) / 480.0;
+                let pixels = draw_blurred(&gpu, &mut renderer, TARGET, scaling, blur);
+                for (x, (pixel, before)) in pixels.iter().zip(&before).take(1500).enumerate() {
+                    let [level, before] = [pixel, before].map(|&[level, ..]| f64::from(level));
+                    assert_that!(level, near(before, 6.0), "{scaling} at {x} in step {step}");
+                }
+                before = pixels;
             }
-            before = pixels;
+            let after = draw(&gpu, &mut renderer, TARGET, scaling);
+            assert!(
+                after == sharp,
+                "a plain draw with {scaling} is not the plain picture"
+            );
         }
-        let after = draw(&gpu, &renderer, [1920, 1080], Scaling::Bilinear);
-        assert!(after == sharp, "a plain draw is not the plain picture");
     }
 
     /// A picture letterboxed one to one into a viewport at an odd origin keeps every pixel,
@@ -1538,7 +1788,7 @@ mod tests {
         for layout in [Layout::Nv12, Layout::Planar] {
             show(&gpu, &mut renderer, &picture, layout, color_space);
             for &scaling in Scaling::all() {
-                let pixels = draw_into(&gpu, &renderer, [40, 30], viewport, scaling);
+                let pixels = draw_into(&gpu, &mut renderer, [40, 30], viewport, scaling, 0.0);
                 for (y, row) in pixels.chunks(40).enumerate() {
                     for (x, pixel) in row.iter().enumerate() {
                         let expected = if !(3..36).contains(&x) || !(5..24).contains(&y) {

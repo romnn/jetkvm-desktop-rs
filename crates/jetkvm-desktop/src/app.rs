@@ -2718,7 +2718,7 @@ enum Choice {
 #[derive(Clone, Copy)]
 struct Look {
     scaling: Scaling,
-    /// See [`VideoRenderer::blur`].
+    /// See [`VideoRenderer::prepare`].
     blur: f32,
 }
 
@@ -2918,11 +2918,18 @@ impl View {
             &jobs,
             &screen,
         );
-        let look = look.and_then(|look| Some((look, self.viewport()?)));
-        let blurred = look.and_then(|(Look { blur, .. }, viewport)| {
-            self.video
-                .blur(&self.device, &self.queue, &mut encoder, viewport, blur)
+        let prepared = look.and_then(|Look { scaling, blur }| {
+            let viewport = self.viewport()?;
+            self.video.prepare(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                viewport,
+                scaling,
+                blur,
+            )
         });
+        let draws_picture = prepared.is_some();
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2942,14 +2949,8 @@ impl View {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            if let Some((Look { scaling, .. }, viewport)) = look {
-                match blurred {
-                    Some(blurred) => {
-                        self.video
-                            .draw_blurred(&mut pass, viewport, scaling, &blurred);
-                    }
-                    None => self.video.draw(&mut pass, viewport, scaling),
-                }
+            if let Some(prepared) = prepared {
+                prepared.draw(&mut pass);
             }
             self.egui_renderer.render(&mut pass, &jobs, &screen);
         }
@@ -2961,7 +2962,7 @@ impl View {
         }
         self.queue.present(surface_texture);
         self.free_textures(output.textures_delta);
-        look.is_some()
+        draws_picture
     }
 
     /// Takes the output of a pass that nothing is drawn of.

@@ -25,7 +25,8 @@ The video is drawn by our own shader, which also converts the decoder's YUV plan
 ## Consequences
 
 - The panels look plainer than GPUI's.
-- Overlays, scaling filters and experimental codecs are more shaders in the same pass.
+- Overlays and experimental codecs are more shaders in the same pass, and a scaling filter takes one or two
+  ([ADR 12](0012-scaling-algorithms-chosen-by-the-user.md)).
 - The renderer does not depend on winit or egui (see [ADR 2](0002-only-the-app-crate-knows-the-ui-toolkit.md)), so it can later be hosted in iced's `Shader` widget or a gpui-ce texture surface if a richer UI is wanted.
 - egui 0.38 pins wgpu 30 and winit 0.30, so those upgrade together with egui.
 

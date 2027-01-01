@@ -67,7 +67,9 @@ Covering the viewer hung the app.
   it was measured on.
 - With OpenGL, a picture may wait for the compositor or the driver before it shows.
 - Under Wayland, the compositor paces what the app submits, and a driver can still block in a swap.
-- `wgpu` asks EGL for a single buffer on Wayland, which NVIDIA's `egl-wayland` refuses.
+- The app does not draw with NVIDIA's OpenGL: `wgpu` wants an EGL configuration that is natively renderable,
+  and that driver has none, and on Wayland `wgpu` also asks for a single buffer, which NVIDIA's `egl-wayland`
+  refuses.
   The viewer can still draw with Vulkan on the processor if available.
 - A video decoder that keeps its pictures on the GPU needs Vulkan, so with OpenGL they pass through
   main memory, from NVDEC, VAAPI or the CPU.

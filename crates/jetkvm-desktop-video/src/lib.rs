@@ -7,12 +7,12 @@
 
 mod blur;
 pub mod decode;
+mod filter;
 pub mod frame;
 pub mod render;
 
-pub use blur::Blurred;
 pub use decode::{
     Acceleration, DecodeError, Decoder, GraphicsDevice, VideoContext, request_device,
 };
 pub use frame::{AccessUnit, Codec, DecodedFrame, FrameSize, Layout};
-pub use render::{Scaling, TooLarge, VideoRenderer, Viewport};
+pub use render::{Prepared, Scaling, TooLarge, VideoRenderer, Viewport};
