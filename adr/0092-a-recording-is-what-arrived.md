@@ -34,7 +34,7 @@ A screencast shows how somebody uses the other computer, with their voice in a t
   decoder needs in front.
   Both are Rust alone, so the file is the same on every system.
   Which elements go where is ours, as no established crate does that for H.265.
-- **What a player needs is in front, and then comes a whole cluster every second.**
+- **What a player needs is in front, with a directory of it, and then comes a whole cluster every second.**
   A clean end adds the index of the keyframes behind them, and fills in the duration and the place of the index in
   front, where room of a fixed size was left.
   So a viewer that was killed costs the last second, the duration and the index, and the file still plays from its
@@ -43,7 +43,9 @@ A screencast shows how somebody uses the other computer, with their voice in a t
 - **Ctrl+C ends the viewer as closing its window does,** but only while it records: without a recording, the system
   ends the viewer at once, as before.
   A second Ctrl+C ends it at once.
-- **The end of the viewer waits two seconds for the disk at most.**
+- **The end of the viewer waits two seconds for the disk at most,** whichever way it ends.
+  A file counts as complete once the system says that the disk has all of it.
+  What the disk does not manage in time counts as a failure.
 - **The video is written as it arrives.**
 - **The sound is written as samples of 16 bits at 48 kHz,** the computer's in stereo and the microphone's in mono.
   A track has one codec, and the sound comes in three.
@@ -71,6 +73,7 @@ A screencast shows how somebody uses the other computer, with their voice in a t
   playback of [ADR 13](0013-audio-plays-only-where-it-cannot-loop.md) does.
   No sample of a stream is left out or added for that.
 - A stream begins anew with a session, with another codec, and after more than a second without sound.
+  Before that, and before each silence, all that the resampler still holds goes into the file.
 - A new session goes on in the same file.
   The last picture stands until the first new one, the computer is silent, and the microphone goes on.
 
@@ -81,7 +84,7 @@ A screencast shows how somebody uses the other computer, with their voice in a t
   What a slower disk leaves no room for is lost to the recording alone.
 - **After a picture is missing, the file goes on with the next keyframe,** and the last picture stands until then, as
   in the viewer.
-  The start and a new session are the same case.
+  The start and a new session are the same case, and a new session also uses no parameter sets of the last one.
 - **The recording asks for a keyframe when the session has sent none yet, and when the last one is a minute old,**
   whoever asked for that.
   Without any, a player that jumps to minute 30 decodes half an hour first.
@@ -102,6 +105,8 @@ An OS Services that does not know the call, and a JetKVM, have it in the picture
   The sound server of Linux, Core Audio and the shared mode of Windows let two readers have one microphone.
 - **It is recorded also where `allow-microphone` is off,** which is about what the other computer may hear.
   `--no-audio` leaves out all sound of this run, and does not go with the option.
+- **The window opens once the microphone has given its first samples,** as some systems only say then that it does
+  not work.
 - **It is recorded as it is,** without cancelling the echo of the speakers.
 - macOS asks for its permission at the start, in the name of the terminal.
 
@@ -112,6 +117,7 @@ An OS Services that does not know the call, and a JetKVM, have it in the picture
   A recording without a picture leaves no file.
 - **Later, the viewer goes on without the recording,** as on a full disk or when the microphone is unplugged.
   The terminal says so at once, a short notice over the picture too, and the program ends with an error.
+  While the user is on the way to another computer, the next viewer says it.
   The file is good up to there, and after a full disk it is one without an end.
 - **Only the user can read the file** on Linux and macOS, as it has whatever the screen showed.
   On Windows it has the permissions of its folder.

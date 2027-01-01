@@ -3112,6 +3112,7 @@ dependencies = [
  "color-eyre",
  "cpal",
  "cpu-time",
+ "crossbeam-channel",
  "crossterm",
  "crossterm_winapi",
  "dirs",

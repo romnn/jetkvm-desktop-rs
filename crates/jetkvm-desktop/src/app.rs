@@ -2477,6 +2477,11 @@ impl App {
         self.notices.report(Message::left(message));
     }
 
+    /// Shows in the same way that the recording broke off while there was no viewer.
+    pub fn report_lost_recording(&mut self) {
+        self.notices.report(Message::RECORDING_STOPPED);
+    }
+
     /// Takes the `status` of the connection on `way`, and asks what that asks.
     fn on_status(&mut self, way: Way, status: Status) {
         let asks = matches!(status, Status::Asking(_));

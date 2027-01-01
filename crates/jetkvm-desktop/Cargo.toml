@@ -19,6 +19,7 @@ age = { version = "0.13.0", default-features = false, features = ["armor"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 color-eyre = "0.6.5"
 cpu-time = "1.0.0"
+crossbeam-channel = "0.5.17"
 crossterm = { version = "0.29.0", default-features = false, features = ["windows"] }
 dirs = "6"
 egui = { version = "0.38.0", features = ["bytemuck", "default_fonts"] }

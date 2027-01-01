@@ -283,6 +283,8 @@ impl Matroska {
             index,
         };
         self.file.write_all(&beginning(Some(&ending))?)?;
+        // Some disks tell only now that there was no room.
+        self.file.sync_all()?;
         Ok(self.sound)
     }
 
@@ -336,27 +338,34 @@ fn beginning(ending: Option<&Ending>) -> eyre::Result<Vec<u8>> {
         Element::MuxingApp(crate::NAME.into()),
         Element::WritingApp(format!("{} {}", crate::NAME, crate::VERSION)),
     ];
-    let mut children = Vec::new();
-    if let Some(Ending { duration, index }) = ending {
-        info.push(Element::Duration(duration.as_secs_f64() * 1000.0));
-        let cues = 0x1c53_bb6b_u32;
-        children.push(Element::SeekHead(Master::Full(vec![Element::Seek(
-            Master::Full(vec![
-                Element::SeekID(cues.to_be_bytes().into()),
-                Element::SeekPosition(*index),
-            ]),
-        )])));
-    }
-    children.push(Element::Info(Master::Full(info)));
-
-    let mut writer = WebmWriter::new(header()?);
+    let header = header()?;
+    let begin = header.len() + SEGMENT;
+    let mut writer = WebmWriter::new(header);
     writer.write_advanced(
         &Element::Segment(Master::Start),
         WriteOptions::is_unknown_sized_element(),
     )?;
-    for child in &children {
-        writer.write(child)?;
+    // Where the three elements are that a player needs besides the pictures and the sound
+    let (info_id, tracks_id, cues_id) = (0x1549_a966_u32, 0x1654_ae6b_u32, 0x1c53_bb6b_u32);
+    let mut places = vec![(tracks_id, u64::try_from(BEGINNING - begin)?)];
+    if let Some(Ending { duration, index }) = ending {
+        info.push(Element::Duration(duration.as_secs_f64() * 1000.0));
+        places.push((cues_id, *index));
     }
+    let directory = |info: u64| {
+        let places = std::iter::once((info_id, info)).chain(places.iter().copied());
+        let places = places.map(|(id, place)| {
+            Element::Seek(Master::Full(vec![
+                Element::SeekID(id.to_be_bytes().into()),
+                Element::SeekPosition(place),
+            ]))
+        });
+        Element::SeekHead(Master::Full(places.collect()))
+    };
+    // The information follows on the directory itself, which is as long with any place below 256.
+    let length = encode(&directory(u8::MAX.into()))?.len();
+    writer.write(&directory(u64::try_from(length)?))?;
+    writer.write(&Element::Info(Master::Full(info)))?;
     // An element without a meaning takes the rest, behind a name of one byte and a size of two.
     let rest = (BEGINNING - 3)
         .checked_sub(writer.get_ref().len())

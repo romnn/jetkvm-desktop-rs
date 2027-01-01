@@ -17,6 +17,7 @@ The video is stored as it arrives, so recording takes no quality and next to no 
 > Nobody has recorded a real session yet, only test clips and generated sound on Linux.
 
 - **To end it,** close the viewer or press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal.
+  The viewer then waits for the disk for up to two seconds, and ends with an error if that is not enough.
 - **The file has to be new.**
   The viewer never writes over one, and its name has to end in `.mkv`.
 - **It goes on while you reconnect or switch computers.**
@@ -44,6 +45,7 @@ jetkvm-desktop --record demo.mkv --include-microphone="Desk Mic" office
 
 Your voice gets a track of its own, so that you can edit it apart from the other computer's sound.
 A wrong name lists the microphones that there are.
+If the microphone gives no sound, the viewer says so instead of starting.
 
 - **The other computer does not hear it.**
   That is up to [the microphone button]({{< ref "/docs/use/sound-and-microphone.md#microphone" >}}), which you can use at the same time.

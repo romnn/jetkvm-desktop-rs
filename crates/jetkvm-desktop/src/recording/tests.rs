@@ -2,15 +2,20 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::atomic::AtomicU64;
 
 use googletest::prelude::*;
 use jetkvm_desktop_client::session::VideoCodec;
+use jetkvm_desktop_video::decode::VideoContext;
+use jetkvm_desktop_video::{AccessUnit, Codec};
 use tokio::task::block_in_place;
 use webm_iterable::WebmIterator;
+use webm_iterable::errors::TagIteratorError;
 use webm_iterable::matroska_spec::{Master, MatroskaSpec as Element, SimpleBlock};
 
 use super::sound::RATE;
 use super::*;
+use color_eyre::eyre::OptionExt as _;
 
 /// An encoded picture with its parameter sets, and one that needs only that before it.
 pub struct Clip {
@@ -98,6 +103,11 @@ pub struct Movie {
     pub microphone: Vec<f32>,
     /// The time of each keyframe in the index, with that of the cluster it leads to.
     pub index: Vec<[u64; 2]>,
+    /// Where each cluster begins in the file, and where each block in them ends.
+    clusters: Vec<usize>,
+    ends: Vec<usize>,
+    /// How many blocks there are, also the last one of a file that was cut off.
+    blocks: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +115,8 @@ pub struct Picture {
     /// In milliseconds.
     pub time: i64,
     pub is_keyframe: bool,
+    /// As the file has it, each part of it behind its length.
+    data: Vec<u8>,
 }
 
 impl Movie {
@@ -112,43 +124,63 @@ impl Movie {
         Self::read(&std::fs::read(path)?)
     }
 
-    /// Reads a file, whose last cluster may be cut off.
+    /// Reads a file, which may be cut off.
     ///
-    /// Fails or panics when a track of sound has a gap or a step back, or when something is not where the file
-    /// says.
+    /// Fails or panics when it has anything wrong before that, such as a track of sound with a gap or a step
+    /// back, or something that is not where the file says.
     fn read(bytes: &[u8]) -> eyre::Result<Self> {
         let mut movie = Self::default();
         let mut elements = WebmIterator::new(Cursor::new(bytes), &[]);
-        // Places count from the beginning of the segment, and the index belongs where the file says.
-        let (mut segment, mut index) = (0, None);
-        // Where each cluster is, and its time
-        let mut clusters = HashMap::new();
-        let (mut cluster, mut begin, mut jump) = (0, 0, 0);
+        // The file names its parts by their place from the beginning of the segment on.
+        let (mut segment, mut named, mut name) = (0, HashMap::new(), Vec::new());
+        // The time of each cluster by its place
+        let mut times = HashMap::new();
+        let (mut place, mut begin, mut jump) = (0, 0, 0);
+        let mut block_at = None;
         while let Some(element) = elements.next() {
-            // The cluster that was being written
-            let Ok(element) = element else { break };
-            let offset = u64::try_from(elements.last_emitted_tag_offset())?;
+            let element = match element {
+                Err(TagIteratorError::UnexpectedEOF { .. }) => break,
+                element => element?,
+            };
+            let offset = elements.last_emitted_tag_offset();
+            // The end of an element has the place of its beginning.
+            if block_at.is_some_and(|block| block < offset) {
+                movie.ends.push(offset);
+                block_at = None;
+            }
+            let is_named = |id: u32| {
+                let place = named.get(id.to_be_bytes().as_slice());
+                assert_that!(place, some(eq(&u64::try_from(offset - segment).unwrap())));
+            };
             match element {
                 Element::Segment(Master::Start) => segment = offset + SEGMENT,
-                Element::SeekPosition(place) => index = Some(place),
+                Element::SeekID(id) => name = id,
+                Element::SeekPosition(place) => {
+                    named.insert(std::mem::take(&mut name), place);
+                }
+                Element::Info(Master::Start) => is_named(0x1549_a966),
+                Element::Tracks(Master::Start) => is_named(0x1654_ae6b),
+                // A file without its end does not name it yet.
+                Element::Cues(Master::Start) if movie.duration.is_some() => is_named(0x1c53_bb6b),
                 Element::Duration(duration) => movie.duration = Some(duration),
                 Element::CodecID(codec) if movie.codec.is_empty() => movie.codec = codec,
                 Element::PixelWidth(width) => movie.size[0] = width,
                 Element::PixelHeight(height) => movie.size[1] = height,
-                Element::Cluster(Master::Start) => cluster = offset - segment,
+                Element::Cluster(Master::Start) => {
+                    movie.clusters.push(offset);
+                    place = u64::try_from(offset - segment)?;
+                }
                 Element::Timestamp(time) => {
                     begin = time;
-                    clusters.insert(cluster, time);
+                    times.insert(place, time);
                 }
                 Element::SimpleBlock(block) => {
+                    block_at = Some(offset);
                     movie.take(&SimpleBlock::try_from(&block)?, begin)?;
-                }
-                Element::Cues(Master::Start) if index.is_some() => {
-                    assert_that!(index, some(eq(offset - segment)));
                 }
                 Element::CueTime(time) => jump = time,
                 Element::CueClusterPosition(place) => {
-                    let found = clusters.get(&place);
+                    let found = times.get(&place);
                     let found = found.ok_or_else(|| eyre::eyre!("no cluster is at {place}"))?;
                     movie.index.push([jump, *found]);
                 }
@@ -158,13 +190,58 @@ impl Movie {
         Ok(movie)
     }
 
+    /// Returns when the pictures are, in milliseconds.
+    fn times(&self) -> Vec<i64> {
+        self.pictures.iter().map(|picture| picture.time).collect()
+    }
+
+    /// Returns the size of the picture that a decoder makes of each keyframe of the index, without any other.
+    pub fn decode_index(&self) -> eyre::Result<Vec<[u64; 2]>> {
+        let codec = match self.codec.as_str() {
+            "V_MPEG4/ISO/AVC" => Codec::H264,
+            _ => Codec::H265,
+        };
+        let decoded = self.index.iter().map(|&[time, _]| {
+            let time = i64::try_from(time)?;
+            let mut pictures = self.pictures.iter();
+            let keyframe = pictures.find(|picture| picture.time == time && picture.is_keyframe);
+            let mut rest = keyframe
+                .ok_or_eyre("the index leads to no keyframe")?
+                .data
+                .as_slice();
+            let mut data = Vec::new();
+            while let Some((length, parts)) = rest.split_first_chunk() {
+                let (part, others) = parts.split_at(usize::try_from(u32::from_be_bytes(*length))?);
+                data.extend([&[0, 0, 0, 1], part].concat());
+                rest = others;
+            }
+            let mut decoder = jetkvm_desktop_video::decode::Decoder::with_context(
+                &VideoContext::software(),
+                Arc::new(AtomicU64::new(0)),
+            );
+            decoder.decode(AccessUnit {
+                codec,
+                data: &data,
+                after_loss: false,
+                tag: 0,
+            })?;
+            let size = decoder.take_picture()?.ok_or_eyre("no picture")?.size();
+            Ok([size.width.into(), size.height.into()])
+        });
+        decoded.collect()
+    }
+
     /// Takes in a block of the cluster that begins then.
     fn take(&mut self, block: &SimpleBlock<'_>, begin: u64) -> eyre::Result<()> {
+        self.blocks += 1;
         let time = i64::try_from(begin)? + i64::from(block.timestamp);
         let (track, channels) = match block.track {
             1 => {
-                let is_keyframe = block.keyframe;
-                self.pictures.push(Picture { time, is_keyframe });
+                self.pictures.push(Picture {
+                    time,
+                    is_keyframe: block.keyframe,
+                    data: block.raw_frame_data().to_vec(),
+                });
                 return Ok(());
             }
             2 => (&mut self.computer, 2),
@@ -180,7 +257,7 @@ impl Movie {
 }
 
 /// How many bytes the element has that begins the segment.
-const SEGMENT: u64 = 12;
+const SEGMENT: usize = 12;
 
 /// A recording in a folder of its own, of what arrives at times of choice.
 struct Trial {
@@ -207,7 +284,7 @@ impl Trial {
     /// Lets a picture arrive, and the recording have it at once.
     fn picture(&mut self, milliseconds: u64, data: &[u8], keyframe: bool) -> eyre::Result<()> {
         let frame = frame(self.at(milliseconds), data, keyframe);
-        self.recording.picture(&frame, true)
+        self.recording.picture(&frame, Gap::None)
     }
 
     fn start(&mut self, clip: &Clip) -> eyre::Result<()> {
@@ -241,7 +318,7 @@ fn frame(arrived: Instant, data: &[u8], keyframe: bool) -> EncodedFrame {
 /// The samples of a packet of [`tone`].
 const PACKET: u64 = 160;
 
-/// Returns the packet with this `number` of a tone in PCMU that rises from 200 Hz by 20 Hz a second, so that
+/// Returns the packet with this `number` of a tone in PCMU that rises from 200 Hz by 60 Hz a second, so that
 /// no packet is like another, and that `arrived` then.
 fn tone(number: u64, arrived: Instant) -> EncodedAudio {
     let mut levels = Vec::new();
@@ -254,7 +331,7 @@ fn tone(number: u64, arrived: Instant) -> EncodedAudio {
     };
     let wave = |sample: u64| {
         let time = Duration::from_micros(sample * 125).as_secs_f64();
-        0.5 * (std::f64::consts::TAU * (200.0 + 10.0 * time) * time).sin()
+        0.5 * (std::f64::consts::TAU * (200.0 + 30.0 * time) * time).sin()
     };
     let samples = number * PACKET..(number + 1) * PACKET;
     EncodedAudio {
@@ -295,7 +372,7 @@ fn even_tone(packets: u64) -> eyre::Result<Vec<f32>> {
     trial.start(&SMALL)?;
     for number in 0..packets {
         let packet = tone(number, trial.at(number * 20));
-        trial.recording.sound(&packet, number > 0)?;
+        trial.recording.sound(&packet, number == 0)?;
     }
     Ok(trial.close(packets * 20)?.computer)
 }
@@ -314,7 +391,7 @@ fn a_burst_after_a_stall_is_whole_and_in_place() -> eyre::Result<()> {
             let sent = number * 20;
             let is_held = (1_000..1_000 + stall).contains(&sent);
             let arrived = trial.at(if is_held { 1_000 + stall } else { sent });
-            trial.recording.sound(&tone(number, arrived), number > 0)?;
+            trial.recording.sound(&tone(number, arrived), number == 0)?;
         }
         let uneven = trial.close(6_000)?.computer;
         expect_that!(uneven.len().abs_diff(even.len()), le(480), "{stall}");
@@ -333,7 +410,7 @@ fn a_lost_packet_is_silence_of_its_length() -> eyre::Result<()> {
     trial.start(&SMALL)?;
     for number in (0..100).filter(|number| !(50..53).contains(number)) {
         let packet = tone(number, trial.at(number * 20));
-        trial.recording.sound(&packet, number > 0)?;
+        trial.recording.sound(&packet, number == 0)?;
     }
     let lossy = trial.close(2_000)?.computer;
     expect_that!(lossy.len(), eq(even.len()));
@@ -357,12 +434,12 @@ fn a_pause_lasts_as_long_as_it_did() -> eyre::Result<()> {
         trial.start(&SMALL)?;
         for number in 0..50 {
             let packet = tone(number, trial.at(number * 20));
-            trial.recording.sound(&packet, number > 0)?;
+            trial.recording.sound(&packet, number == 0)?;
         }
         for number in 50..100 {
             let position = if follows { pause / 20 } else { 77_777 };
             let packet = tone(number + position, trial.at(number * 20 + pause));
-            trial.recording.sound(&packet, follows || number > 50)?;
+            trial.recording.sound(&packet, !follows && number == 50)?;
         }
         let sound = trial.close(2_000 + pause)?.computer;
         let heard: Vec<_> = (0..sound.len())
@@ -408,14 +485,14 @@ fn another_clock_does_not_drift_away() -> eyre::Result<()> {
 fn the_file_goes_on_while_nothing_comes() -> eyre::Result<()> {
     let mut trial = Trial::new(None)?;
     trial.start(&SMALL)?;
-    trial.recording.sound(&tone(0, trial.at(0)), false)?;
+    trial.recording.sound(&tone(0, trial.at(0)), true)?;
     trial.recording.advance(trial.at(40_000))?;
     let waiting = trial.movie("demo.mkv")?;
     expect_that!(waiting.computer.len() / 48, eq(36_000));
 
     trial
         .recording
-        .sound(&tone(9_999, trial.at(41_000)), false)?;
+        .sound(&tone(9_999, trial.at(41_000)), true)?;
     trial.picture(41_000, SMALL.next, false)?;
     let movie = trial.close(42_000)?;
     expect_that!(movie.computer.len() / 48, eq(42_000));
@@ -449,12 +526,13 @@ fn parameter_sets_can_come_apart_from_the_keyframe() -> eyre::Result<()> {
     trial.picture(60, LARGE.sets, false)?;
     trial.picture(80, LARGE.keyframe, true)?;
     let movie = trial.close(100)?;
-    let picture = |time, is_keyframe| Picture { time, is_keyframe };
     expect_that!(movie.size, eq(SMALL.size));
-    expect_that!(movie.pictures, eq(&[picture(0, true), picture(20, false)]));
+    expect_that!(movie.times(), eq(&[0, 20]));
+    expect_that!(movie.decode_index()?, eq(&[SMALL.size]));
     let next = trial.movie("demo-2.mkv")?;
     expect_that!(next.size, eq(LARGE.size));
-    expect_that!(next.pictures, eq(&[picture(0, true)]));
+    expect_that!(next.times(), eq(&[0]));
+    expect_that!(next.decode_index()?, eq(&[LARGE.size]));
     Ok(())
 }
 
@@ -472,19 +550,16 @@ fn another_size_goes_on_in_a_file_of_its_own() -> eyre::Result<()> {
             // Its first packet came long before its last one.
             let mut keyframe = frame(trial.at(1_700), &LARGE.start(), true);
             keyframe.handed_over = trial.at(2_000);
-            trial.recording.picture(&keyframe, true)?;
+            trial.recording.picture(&keyframe, Gap::None)?;
         }
         // The sound comes a little late.
         let packet = tone(number, trial.at(number * 20 + 5));
-        trial.recording.sound(&packet, number > 0)?;
+        trial.recording.sound(&packet, number == 0)?;
     }
     let first = trial.close(4_000)?;
     expect_that!(std::fs::read_to_string(&taken)?, eq("somebody else's"));
     let next = trial.movie("demo-3.mkv")?;
-    expect_that!(
-        next.pictures.first().map(|picture| picture.time),
-        some(eq(0))
-    );
+    expect_that!(next.times(), eq(&[0]));
     expect_that!(first.computer.len(), eq(96_000));
     let both = [first.computer, next.computer].concat();
     expect_that!(shift(&even, &both[240..], 0..185_000), some(le(2)));
@@ -502,7 +577,7 @@ fn another_codec_goes_on_in_a_file_of_its_own() -> eyre::Result<()> {
     ] {
         let mut picture = frame(trial.at(time), &data, is_keyframe);
         picture.codec = VideoCodec::H264;
-        trial.recording.picture(&picture, true)?;
+        trial.recording.picture(&picture, Gap::None)?;
     }
     let first = trial.close(2_000)?;
     expect_that!(first.codec, eq("V_MPEGH/ISO/HEVC"));
@@ -511,6 +586,7 @@ fn another_codec_goes_on_in_a_file_of_its_own() -> eyre::Result<()> {
     expect_that!(next.codec, eq("V_MPEG4/ISO/AVC"));
     expect_that!(next.size, eq(H264.size));
     expect_that!(next.pictures.len(), eq(2));
+    expect_that!(next.decode_index()?, eq(&[H264.size]));
     Ok(())
 }
 
@@ -520,16 +596,96 @@ fn a_missing_picture_leaves_no_broken_ones() -> eyre::Result<()> {
     let mut trial = Trial::new(None)?;
     trial.start(&SMALL)?;
     let missed = frame(trial.at(20), SMALL.next, false);
-    trial.recording.picture(&missed, false)?;
+    trial.recording.picture(&missed, Gap::Loss)?;
     trial.picture(40, SMALL.next, false)?;
     trial.picture(60, SMALL.keyframe, true)?;
     trial.picture(80, SMALL.next, false)?;
-    let times = trial
-        .close(100)?
-        .pictures
-        .into_iter()
-        .map(|picture| picture.time);
-    expect_that!(times.collect::<Vec<_>>(), eq(&[0, 60, 80]));
+    let movie = trial.close(100)?;
+    expect_that!(movie.times(), eq(&[0, 60, 80]));
+    expect_that!(movie.decode_index()?, eq(&[SMALL.size; 2]));
+    Ok(())
+}
+
+/// The last sample before each edge is in the file, where it belongs, and nothing of it comes later.
+#[gtest]
+fn no_sound_is_lost_at_an_edge() -> eyre::Result<()> {
+    /// What comes after the sample.
+    #[derive(Debug, Clone, Copy)]
+    enum Edge {
+        End,
+        Session,
+        Codec,
+        /// So many milliseconds without sound.
+        Pause(u64),
+    }
+    // The codes of silence and of the loudest sample
+    let mut click = vec![0xff; 160];
+    click[159] = 0x80;
+    let packet = |data: Vec<u8>, position, arrived| EncodedAudio {
+        codec: AudioCodec::Pcmu,
+        data: data.into(),
+        position,
+        contiguous: true,
+        received: arrived,
+    };
+    for edge in [
+        Edge::End,
+        Edge::Session,
+        Edge::Codec,
+        Edge::Pause(20),
+        Edge::Pause(700),
+        Edge::Pause(9_000),
+    ] {
+        let mut trial = Trial::new(Some(44_100))?;
+        trial.start(&SMALL)?;
+        // Both end after 100 ms, the microphone's with a part of what its resampler takes at once.
+        for number in 0..5 {
+            let data = if number == 4 {
+                click.clone()
+            } else {
+                vec![0xff; 160]
+            };
+            let packet = packet(data, number * PACKET, trial.at(number * 20));
+            trial.recording.sound(&packet, number == 0)?;
+        }
+        let mut voice = vec![[0.0]; 4_410];
+        voice[4_409] = [1.0];
+        for (number, part) in voice.chunks(256).enumerate() {
+            let recorded = trial.at(0) + microphone::length(number * 256, 44_100);
+            trial.recording.voice(recorded, part)?;
+        }
+        let after = match edge {
+            Edge::End => None,
+            Edge::Session => Some((100, packet(vec![0xff; 160], 0, trial.at(100)), true)),
+            Edge::Codec => {
+                let mut packet = packet(Vec::new(), 5 * PACKET, trial.at(100));
+                packet.codec = AudioCodec::Opus;
+                Some((100, packet, false))
+            }
+            Edge::Pause(pause) => {
+                let position = 5 * PACKET + pause * 8;
+                let packet = packet(vec![0xff; 160], position, trial.at(100 + pause));
+                Some((100 + pause, packet, false))
+            }
+        };
+        let end = after.as_ref().map_or(100, |(time, ..)| time + 20);
+        if let Some((time, packet, begins)) = after {
+            trial.recording.sound(&packet, begins)?;
+            let recorded = trial.at(time);
+            trial.recording.voice(recorded, &[[0.0]; 256])?;
+        }
+        let movie = trial.close(end)?;
+        for sound in [movie.computer, movie.microphone] {
+            let loud = |range: std::ops::Range<usize>| {
+                let samples = sound[range].iter().map(|sample| sample.abs());
+                samples.fold(0.0, f32::max)
+            };
+            expect_that!(sound.len(), ge(4_800), "{edge:?}");
+            expect_that!(loud(4_775..4_800), gt(0.5), "{edge:?}");
+            expect_that!(loud(0..4_700), lt(0.1), "{edge:?}");
+            expect_that!(loud(4_800..sound.len()), lt(0.5), "{edge:?}");
+        }
+    }
     Ok(())
 }
 
@@ -547,42 +703,51 @@ fn the_index_is_complete() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Wherever the writer is stopped, the file has all that was written before.
+/// Wherever the writer is stopped, the file has exactly what was written before.
 #[gtest]
 fn a_file_without_its_end_plays() -> eyre::Result<()> {
     let mut trial = Trial::new(Some(RATE))?;
     let path = trial.folder.path().join("demo.mkv");
     trial.start(&SMALL)?;
-    let mut states = Vec::new();
-    for number in 1..500_u64 {
+    let mut lengths = Vec::new();
+    for number in 1..250_u64 {
         trial
             .recording
-            .sound(&tone(number, trial.at(number * 20)), number > 1)?;
+            .sound(&tone(number, trial.at(number * 20)), number == 1)?;
         trial.picture(number * 20, SMALL.next, false)?;
-        states.push(std::fs::read(&path)?);
+        lengths.push(usize::try_from(path.metadata()?.len())?);
     }
-    // It grows once a second.
-    states.dedup();
-    let unfinished = states.last().cloned().unwrap_or_default();
-    let whole = trial.close(10_000)?;
-    let finished = std::fs::read(&path)?;
-    // The index is there, and the beginning does not say so yet.
-    let (beginning, _) = unfinished.split_at(matroska::BEGINNING);
-    let (_, rest) = finished.split_at(matroska::BEGINNING);
-    states.push([beginning, rest].concat());
-    // Anywhere within the last clusters
-    states.extend((1..200).map(|cut| unfinished[..unfinished.len() - cut * 97].to_vec()));
+    lengths.dedup();
+    let beginning = std::fs::read(&path)?[..matroska::BEGINNING].to_vec();
+    let whole = trial.close(5_000)?;
+    expect_that!(whole.pictures.len(), eq(250));
+    expect_that!(whole.microphone.len(), eq(whole.computer.len()));
+    expect_that!(whole.ends.len(), eq(whole.blocks));
 
-    for state in states {
-        let movie = Movie::read(&state)?;
+    // The index is there, and the beginning does not say so yet.
+    let mut unfinished = std::fs::read(&path)?;
+    unfinished[..matroska::BEGINNING].copy_from_slice(&beginning);
+    // It grew by whole clusters.
+    expect_that!(lengths.len(), ge(4));
+    for length in &lengths {
+        expect_that!(whole.clusters, contains(eq(length)));
+    }
+    // A disk can lose the end of one, anywhere.
+    let within = whole
+        .clusters
+        .iter()
+        .flat_map(|at| [at + 1, at + 9, at + 5_000]);
+    let all = unfinished.len();
+    for length in lengths.into_iter().chain(within).chain([all]) {
+        let movie = Movie::read(&unfinished[..length])?;
+        let blocks = whole.ends.partition_point(|end| *end <= length);
+        expect_that!(movie.blocks, eq(blocks), "{length} of {all} bytes");
         expect_that!(movie.size, eq(SMALL.size));
         expect_that!(movie.duration, none());
         expect_that!(whole.pictures.starts_with(&movie.pictures), eq(true));
         expect_that!(whole.computer.starts_with(&movie.computer), eq(true));
+        expect_that!(whole.microphone.starts_with(&movie.microphone), eq(true));
     }
-    expect_that!(Movie::read(&unfinished)?.pictures.len(), ge(400));
-    expect_that!(whole.pictures.len(), eq(500));
-    expect_that!(whole.microphone.len(), eq(480_000));
     Ok(())
 }
 
@@ -610,61 +775,89 @@ fn keyframes_are_asked_for_once_a_minute() {
     expect_that!(are_due(113, false, true), eq(false));
 }
 
+/// A feed whose queue has room for so many items, with the queue and the news.
+fn feed(room: usize) -> (Feed, Receiver<Item>, Receiver<News>) {
+    let (items, queue) = crossbeam_channel::bounded(room);
+    let (tell, news) = crossbeam_channel::unbounded();
+    let feed = Feed {
+        items,
+        progress: Mutex::default(),
+        tell: Arc::new(move |news| tell.send(news).unwrap_or_default()),
+    };
+    (feed, queue, news)
+}
+
+impl Trial {
+    /// Takes in the pictures that wait in the `queue`.
+    fn drain(&mut self, queue: &Receiver<Item>) -> eyre::Result<()> {
+        queue.try_iter().try_for_each(|item| match item {
+            Item::Picture { frame, gap, lost } => {
+                self.recording.lost += lost;
+                self.recording.picture(&frame, gap)
+            }
+            _ => Ok(()),
+        })
+    }
+}
+
 /// What finds no room in the queue is lost to the recording alone: whoever hands it over goes on, no keyframe
 /// is asked for, and the file goes on with the next one.
 #[gtest]
 fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
-    let (items, queue) = mpsc::sync_channel(3);
-    let (tell, news) = mpsc::channel();
-    let feed = Feed {
-        items,
-        missed: AtomicBool::new(false),
-        keyframes: Mutex::default(),
-        tell: Box::new(move |news| tell.send(news).unwrap_or_default()),
-    };
+    let (feed, queue, news) = feed(3);
     let mut trial = Trial::new(None)?;
-    let hand_over = |trial: &Trial, number: u64, keyframe| {
-        let data = if keyframe {
-            SMALL.start()
-        } else {
-            SMALL.next.into()
-        };
-        feed.picture(
-            &frame(trial.at(number * 20), &data, keyframe),
-            number > 0,
-            number > 0,
-        );
+    let hand_over = |trial: &Trial, number: u64, data: &[u8], keyframe| {
+        let frame = frame(trial.at(number * 20), data, keyframe);
+        feed.picture(&frame, number > 0, number > 0);
     };
-    for number in 0..10 {
-        hand_over(&trial, number, number == 0);
-        feed.sound(&tone(number, trial.at(number * 20)), number > 0);
+    hand_over(&trial, 0, &SMALL.start(), true);
+    feed.sound(&tone(0, trial.at(0)), false);
+    for number in 1..10 {
+        hand_over(&trial, number, SMALL.next, false);
+        feed.sound(&tone(number, trial.at(number * 20)), true);
     }
-    let drain = |trial: &mut Trial| {
-        queue.try_iter().try_for_each(|item| match item {
-            Item::Picture { frame, contiguous } => trial.recording.picture(&frame, contiguous),
-            _ => Ok(()),
-        })
-    };
-    drain(&mut trial)?;
-    hand_over(&trial, 10, false);
-    hand_over(&trial, 11, true);
-    hand_over(&trial, 12, false);
-    drain(&mut trial)?;
-    let times = trial
-        .close(300)?
-        .pictures
-        .into_iter()
-        .map(|picture| picture.time);
-    expect_that!(times.collect::<Vec<_>>(), eq(&[0, 20, 220, 240]));
+    trial.drain(&queue)?;
+    hand_over(&trial, 10, SMALL.next, false);
+    trial.drain(&queue)?;
+    expect_that!(trial.recording.lost, eq(17));
+    // The session is the same, so the next keyframe needs no new parameter sets.
+    hand_over(&trial, 11, SMALL.keyframe, true);
+    hand_over(&trial, 12, SMALL.next, false);
+    trial.drain(&queue)?;
+    expect_that!(trial.recording.lost, eq(0));
+    expect_that!(trial.close(300)?.times(), eq(&[0, 20, 220, 240]));
     expect_that!(news.try_iter().count(), eq(0));
     Ok(())
 }
 
-/// Ends a recording however long the disk takes, as a busy computer may take longer than the app waits.
-fn finish(mut recorder: Recorder) -> eyre::Result<()> {
-    let thread = recorder.thread.take();
-    thread.map_or(Ok(()), |thread| end(&recorder.feed, thread))
+/// The parameter sets of a session are never used for the next one, also when its first picture, or its first
+/// packet of sound, finds no room.
+#[gtest]
+fn a_session_begins_anew_also_with_a_full_queue() -> eyre::Result<()> {
+    let (feed, queue, _news) = feed(1);
+    let mut trial = Trial::new(None)?;
+    feed.picture(&frame(trial.at(0), &SMALL.start(), true), true, false);
+    // The next session, whose first ones are lost.
+    feed.picture(&frame(trial.at(20), SMALL.sets, false), true, false);
+    feed.sound(&tone(0, trial.at(20)), false);
+    trial.drain(&queue)?;
+    feed.sound(&tone(1, trial.at(30)), true);
+    let item = queue.try_recv()?;
+    expect_that!(matches!(item, Item::Sound { begins: true, .. }), eq(true));
+    for (time, data, is_keyframe) in [
+        (40, SMALL.keyframe.to_vec(), true),
+        (60, SMALL.start(), true),
+        (80, SMALL.next.to_vec(), false),
+    ] {
+        feed.picture(&frame(trial.at(time), &data, is_keyframe), true, true);
+        trial.drain(&queue)?;
+    }
+    expect_that!(trial.close(100)?.times(), eq(&[0, 60, 80]));
+    Ok(())
 }
+
+/// How long a busy computer may take for what has to happen.
+const LIMIT: Duration = Duration::from_secs(60);
 
 /// Stands in for a microphone of this computer, until it is dropped.
 struct Microphone;
@@ -675,12 +868,12 @@ impl Input for Microphone {
     }
 }
 
-/// Opens a [`Microphone`], whose recording comes from whoever gets the sink.
-fn quiet(sinks: mpsc::Sender<Sink>) -> impl FnOnce(Sink) -> eyre::Result<Opened<Microphone>> {
-    move |sink| {
-        sinks
-            .send(sink)
-            .map_err(|_| eyre::eyre!("nobody wants it"))?;
+/// Opens a [`Microphone`] that gives a tenth of a second at once, and then whatever comes into the sink that
+/// `sinks` gets.
+fn voice(sinks: Sender<Sink>) -> impl FnOnce(Sink) -> eyre::Result<Opened<Microphone>> {
+    move |mut sink| {
+        sink.write(RATE, None, std::iter::repeat_n(0.5, 4_800));
+        sinks.send(sink).ok();
         Ok(Opened {
             input: Microphone,
             name: "Test".into(),
@@ -689,42 +882,92 @@ fn quiet(sinks: mpsc::Sender<Sink>) -> impl FnOnce(Sink) -> eyre::Result<Opened<
     }
 }
 
-/// A microphone that is unplugged ends the recording with a file that is whole, and the app hears of it.
+/// A microphone that is unplugged ends the recording with a file that is whole and has all it gave before.
 #[gtest]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unplugged_microphone_ends_the_recording() -> eyre::Result<()> {
+    let (items, heard) = crossbeam_channel::unbounded();
+    let (sinks, sink) = crossbeam_channel::bounded(1);
+    let rate = block_in_place(|| listen(voice(sinks), &Handle::current(), items))?;
+    let (items, queue) = crossbeam_channel::unbounded();
+    let mut samples = 0;
+    while samples < 4_800 {
+        let item = block_in_place(|| heard.recv_timeout(LIMIT))?;
+        let Item::Voice {
+            recorded,
+            samples: part,
+        } = &item
+        else {
+            eyre::bail!("the microphone failed early");
+        };
+        if samples == 0 {
+            items.send(Item::Picture {
+                frame: frame(*recorded, &SMALL.start(), true),
+                gap: Gap::Session,
+                lost: 0,
+            })?;
+        }
+        samples += part.len();
+        items.send(item)?;
+    }
+    // All of it has arrived.
+    sink.recv_timeout(LIMIT)?.signs.fail("it was unplugged");
+    items.send(block_in_place(|| heard.recv_timeout(LIMIT))?)?;
+
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("demo.mkv");
-    let (sinks, sink) = mpsc::channel();
-    let (tell, news) = mpsc::channel();
-    let recorder = block_in_place(|| {
-        let tell = move |news| tell.send(news).unwrap_or_default();
-        Recorder::with(
-            Files::create(path.clone())?,
-            Some(quiet(sinks)),
-            &Handle::current(),
-            tell,
-        )
-    })?;
-    let now = Instant::now();
-    recorder
-        .feed()
-        .picture(&frame(now, &SMALL.start(), true), false, false);
-    let mut sink = sink.recv()?;
-    sink.write(RATE, None, std::iter::repeat_n(0.5, 4_800));
-    sink.signs.fail("it was unplugged");
-    let broke_off = block_in_place(|| news.recv())?;
-    assert_that!(broke_off, matches_pattern!(News::BrokeOff));
-    // What comes now has nowhere to go.
-    recorder
-        .feed()
-        .picture(&frame(now, SMALL.next, false), true, true);
-
-    let movie = Movie::open(&path)?;
-    expect_that!(movie.duration, some(anything()));
-    expect_that!(movie.index, eq(&[[0, 0]]));
-    let ended = block_in_place(|| finish(recorder)).map_err(|err| format!("{err:#}"));
+    let recording = Recording::new(Files::create(path.clone())?, Some(rate));
+    let ended = recording.write(&queue).map_err(|err| format!("{err:#}"));
     expect_that!(ended, err(contains_substring("it was unplugged")));
+    let movie = Movie::open(&path)?;
+    expect_that!(movie.duration, some(ge(100.0)));
+    expect_that!(movie.index, eq(&[[0, 0]]));
+    // Past the ringing of the filter at both edges
+    expect_that!(movie.microphone[100..4_700], each(near(0.5, 0.01)));
+    expect_that!(movie.microphone.get(4_900..), some(each(near(0.0, 0.01))));
+    Ok(())
+}
+
+/// The end of the app waits no longer than it has to for a disk that takes nothing, here with a full queue, and
+/// the thread ends by itself once it can.
+#[gtest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_that_hangs_does_not_hold_up_the_end() -> eyre::Result<()> {
+    let folder = tempfile::tempdir()?;
+    let files = Files::create(folder.path().join("demo.mkv"))?;
+    let (sinks, sink) = crossbeam_channel::bounded(1);
+    let (held, is_held) = crossbeam_channel::bounded(1);
+    let (release, released) = crossbeam_channel::bounded::<()>(0);
+    // The thread of the writer is the one that says that it broke off, so that is where it can be held.
+    let tell = move |news| {
+        if let News::BrokeOff = news {
+            held.send(()).ok();
+            released.recv().ok();
+        }
+    };
+    let runtime = Handle::current();
+    let recorder = block_in_place(|| Recorder::with(files, Some(voice(sinks)), &runtime, tell))?;
+    sink.recv_timeout(LIMIT)?.signs.fail("it was unplugged");
+    block_in_place(|| is_held.recv_timeout(LIMIT))?;
+
+    let feed = recorder.feed();
+    let now = Instant::now();
+    while feed.progress.lock().lost == 0 {
+        feed.picture(&frame(now, SMALL.next, false), true, true);
+    }
+    let ended = block_in_place(|| recorder.finish(Duration::from_millis(1)));
+    let ended = ended.map_err(|err| err.to_string());
+    expect_that!(ended, err(contains_substring("too slow")));
+
+    // ast-grep-ignore: no-explicit-drop
+    drop(release);
+    let gone = || loop {
+        // The queue goes with the thread.
+        if let Err(SendTimeoutError::Disconnected(_)) = feed.items.send_timeout(Item::End, LIMIT) {
+            return;
+        }
+    };
+    block_in_place(gone);
     Ok(())
 }
 
@@ -748,7 +991,7 @@ async fn nothing_is_left_of_a_recording_without_a_picture() -> eyre::Result<()> 
         expect_that!(mode & 0o777, eq(0o600));
     }
     expect_that!(start().is_err(), eq(true));
-    block_in_place(|| finish(recorder))?;
+    block_in_place(|| recorder.finish(LIMIT))?;
     expect_that!(path.exists(), eq(false));
 
     let none = |_| -> eyre::Result<Opened<Microphone>> { eyre::bail!("no microphone is there") };
@@ -757,7 +1000,11 @@ async fn nothing_is_left_of_a_recording_without_a_picture() -> eyre::Result<()> 
     expect_that!(refused.is_err(), eq(true));
     expect_that!(path.exists(), eq(false));
 
+    // Somebody took the empty one away and put another one there.
+    let recorder = start()?;
+    std::fs::remove_file(&path)?;
     std::fs::write(&path, "somebody else's")?;
+    block_in_place(|| recorder.finish(LIMIT))?;
     expect_that!(start().is_err(), eq(true));
     expect_that!(std::fs::read_to_string(&path)?, eq("somebody else's"));
     Ok(())

@@ -27,7 +27,7 @@ pub fn frames(time: Duration) -> u64 {
 
 /// A stream whose samples follow on each other.
 ///
-/// It is placed by when it began, and from there on by its samples alone.
+/// It is placed by when it began, and from there on by its samples alone, until it is [finished](Self::finish).
 /// The clock that took those is not quite the one here, so they are played a little faster or slower.
 pub struct Stream<const CHANNELS: usize> {
     resampler: Resampler<CHANNELS>,
@@ -35,7 +35,9 @@ pub struct Stream<const CHANNELS: usize> {
     rate: u32,
     /// Where its next frame goes, in frames since the recording began.
     end: u64,
-    /// How far ahead of the clock that is, smoothed, in seconds.
+    /// How many frames the filter still gives before the first sample.
+    early: usize,
+    /// How far ahead of the clock the end is, smoothed, in seconds.
     ahead: f64,
 }
 
@@ -49,15 +51,22 @@ pub struct Placed<const CHANNELS: usize> {
 impl<const CHANNELS: usize> Stream<CHANNELS> {
     /// Begins a stream at `rate` samples per second with what has `arrived` then.
     pub fn new(rate: u32, arrived: u64) -> Result<Self, ResamplerConstructionError> {
+        let resampler = Resampler::new(rate, RATE)?;
         Ok(Self {
-            resampler: Resampler::new(rate, RATE)?,
+            early: resampler.delay(),
+            resampler,
             rate,
             end: arrived,
             ahead: 0.0,
         })
     }
 
-    /// Leaves room for so many samples that are `missing`.
+    /// Returns where its next frame goes, in frames since the recording began.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Leaves room for so many samples that are `missing`, once what was before them is finished.
     pub fn skip(&mut self, missing: u64) {
         self.end += missing * u64::from(RATE) / u64::from(self.rate);
     }
@@ -70,18 +79,40 @@ impl<const CHANNELS: usize> Stream<CHANNELS> {
         floor: u64,
     ) -> Placed<CHANNELS> {
         self.end = self.end.max(floor);
-        let ahead = self.end.abs_diff(arrived);
         #[expect(
             clippy::cast_precision_loss,
             reason = "the distance is a few seconds, far below f64's exact range"
         )]
-        let ahead = ahead as f64 / f64::from(RATE);
-        let ahead = if self.end < arrived { -ahead } else { ahead };
+        let ahead = self.end.cast_signed().wrapping_sub(arrived.cast_signed()) as f64;
+        #[expect(clippy::cast_precision_loss, reason = "these are a few hundred frames")]
+        let early = self.early as f64;
+        // The samples before these go as far as the filter still holds them.
+        let ahead = (ahead + self.resampler.held() - early) / f64::from(RATE);
         self.ahead += (ahead.clamp(-FAR, FAR) - self.ahead) * SMOOTHING;
         self.resampler.catch_up(self.ahead);
 
         let mut frames = Vec::new();
         self.resampler.process(samples, |frame| frames.push(frame));
+        self.place(frames)
+    }
+
+    /// Returns all that it still has of the samples it took, which cannot go before `floor`.
+    ///
+    /// What it takes after that does not follow on them.
+    pub fn finish(&mut self, floor: u64) -> Placed<CHANNELS> {
+        self.end = self.end.max(floor);
+        let mut frames = Vec::new();
+        self.resampler.finish(|frame| frames.push(frame));
+        let placed = self.place(frames);
+        self.early = self.resampler.delay();
+        placed
+    }
+
+    /// Places the next `frames` that the filter gave.
+    fn place(&mut self, mut frames: Vec<[f32; CHANNELS]>) -> Placed<CHANNELS> {
+        let early = self.early.min(frames.len());
+        self.early -= early;
+        frames.drain(..early);
         let at = self.end;
         self.end += frames.len() as u64;
         Placed { at, frames }

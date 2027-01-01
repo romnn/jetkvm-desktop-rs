@@ -36,7 +36,8 @@ use crate::tasks::Tasks;
 use crate::unfinished::Unfinished;
 use crate::{Options, UserEvent, WindowGone, WindowProxy, keymap};
 
-/// One deadline covers the tasks of a stage and the writes that can outlive them.
+/// One deadline covers the tasks of a stage and the writes that can outlive them, and another one the end of
+/// the recording.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Shows the screen of the machine that the `options` name until the user closes the viewer, or of the one
@@ -61,7 +62,22 @@ pub fn run(
         let tell = move |news| tell(Envelope::Recording(news));
         Recorder::start(options, runtime.handle(), tell)
     });
-    let recorder = recorder.transpose()?;
+    let mut recorder = recorder.transpose()?;
+    let shown = show(event_loop, key, options, runtime, tell, &mut recorder);
+    // Without a viewer, nobody has ended it yet.
+    shown.and(end_recording(&mut recorder))
+}
+
+/// Shows the windows until the app ends, whose sessions go to the `recorder` too.
+fn show(
+    event_loop: EventLoop<Envelope>,
+    key: Key,
+    options: &Options,
+    runtime: &tokio::runtime::Runtime,
+    tell: impl Fn(Envelope) + Clone + Send + Sync + 'static,
+    recorder: &mut Option<Recorder>,
+) -> eyre::Result<()> {
+    let events = event_loop.create_proxy();
     if recorder.is_some() {
         let tell = tell.clone();
         // The file gets its index only as the app ends by itself.
@@ -102,10 +118,17 @@ pub fn run(
         start,
         device_events: false,
         recorder,
+        is_recording_lost: false,
         failure: None,
     };
     event_loop.run_app(&mut stages)?;
     stages.failure.map_or(Ok(()), Err)
+}
+
+/// Ends the recording, if there still is one.
+fn end_recording(recorder: &mut Option<Recorder>) -> eyre::Result<()> {
+    let recorder = recorder.take();
+    recorder.map_or(Ok(()), |recorder| recorder.finish(PATIENCE))
 }
 
 /// Names a stage, so that what is for one never reaches another.
@@ -146,7 +169,9 @@ struct Stages<'a> {
     start: Start<'a>,
     /// Whether raw device events are enabled for a held mouse.
     device_events: bool,
-    recorder: Option<Recorder>,
+    recorder: &'a mut Option<Recorder>,
+    /// Whether the recording broke off while there was no viewer to say so.
+    is_recording_lost: bool,
     /// Why the app ended before its time, or the recording did.
     failure: Option<eyre::Report>,
 }
@@ -484,19 +509,11 @@ impl Stages<'_> {
 
     /// Lets the TVs and the system hear what they have to before the app ends, and ends the recording.
     fn finish(&mut self) {
-        let Self {
-            start,
-            tvs,
-            recorder,
-            failure,
-            ..
-        } = self;
+        if let Err(err) = end_recording(self.recorder) {
+            self.failure.get_or_insert(err);
+        }
+        let Self { start, tvs, .. } = self;
         start.runtime.block_on(async {
-            if let Some(recorder) = recorder.take()
-                && let Err(err) = recorder.finish().await
-            {
-                failure.get_or_insert(err);
-            }
             start.resources.clipboard.close().await;
             while tvs.join_next().await.is_some() {}
         });
@@ -508,6 +525,12 @@ impl Stages<'_> {
             self.stage = stage;
             self.open(event_loop, last)
         });
+        if self.is_recording_lost
+            && let Stage::View(viewer) = &mut self.stage
+        {
+            self.is_recording_lost = false;
+            viewer.app.report_lost_recording();
+        }
         self.end_after_failure(event_loop, opened);
     }
 
@@ -724,11 +747,14 @@ impl ApplicationHandler<Envelope> for Stages<'_> {
             Envelope::WindowEnded(ended) => self.on_window_ended(event_loop, ended),
             Envelope::Interrupted => self.quit(event_loop),
             Envelope::Recording(news) => {
-                if let recording::News::BrokeOff = news {
+                let broke_off = matches!(news, recording::News::BrokeOff);
+                if broke_off {
                     self.start.resources.recording = None;
                 }
                 if let Stage::View(viewer) = &mut self.stage {
                     viewer.app.on_recording(&news);
+                } else {
+                    self.is_recording_lost |= broke_off;
                 }
             }
             Envelope::Access(event) => {

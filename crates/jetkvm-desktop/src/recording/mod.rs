@@ -12,12 +12,10 @@ pub mod tests;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, WrapErr as _};
+use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
 use jetkvm_desktop_client::microphone::GAP;
 use jetkvm_desktop_client::session::{EncodedFrame, KEYFRAME_RETRY};
@@ -25,7 +23,7 @@ use jetkvm_desktop_video::decode::Pictures;
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 
-use self::matroska::{Format, Matroska, PIECE, Source, Track};
+use self::matroska::{Format, Matroska, OVERDUE, PIECE, Source, Track};
 use self::sound::{Placed, Stream, frames};
 use crate::audio::codec::Decoder;
 use crate::audio::microphone::{self, Input, Opened, Reader, Sink, Which};
@@ -41,8 +39,8 @@ const KEYFRAMES: Duration = Duration::from_secs(60);
 /// How long a stream of sound may break off and still go on by its own clock.
 const BREAK: Duration = Duration::from_secs(1);
 
-/// How long the end of the app waits for the disk.
-const PATIENCE: Duration = Duration::from_secs(2);
+/// How long opening the microphone may take, which then has some seconds to give its first samples.
+const OPENING: Duration = Duration::from_secs(10);
 
 /// What the user wants to record.
 pub struct Options {
@@ -74,13 +72,14 @@ pub enum News {
 enum Item {
     Picture {
         frame: EncodedFrame,
-        /// Whether no picture is missing before it.
-        contiguous: bool,
+        gap: Gap,
+        /// How many items found no room since the last picture that did.
+        lost: u32,
     },
     Sound {
         packet: EncodedAudio,
-        /// Whether its session handed over another one before.
-        follows: bool,
+        /// Whether its session handed over none before that is here.
+        begins: bool,
     },
     Voice {
         /// When the first of its samples was recorded.
@@ -92,14 +91,35 @@ enum Item {
     End,
 }
 
+/// What is missing between a picture and the one before it, by how much of that the next one can use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Gap {
+    #[default]
+    None,
+    /// Pictures of the same session.
+    Loss,
+    /// Another session, whose parameter sets say nothing of this one.
+    Session,
+}
+
 /// Where the sessions hand over what is to be recorded.
 pub struct Feed {
-    items: SyncSender<Item>,
-    /// Whether the last picture found no room.
-    missed: AtomicBool,
+    items: Sender<Item>,
     /// Only the one session in use looks at it.
-    keyframes: Mutex<Keyframes>,
-    tell: Box<dyn Fn(News) + Send + Sync>,
+    progress: Mutex<Progress>,
+    tell: Arc<Tell>,
+}
+
+/// Takes the news of the recording.
+type Tell = dyn Fn(News) + Send + Sync;
+
+/// What the recording still has to learn with the next item that finds room, and the keyframes so far.
+#[derive(Default)]
+struct Progress {
+    gap: Gap,
+    begins: bool,
+    lost: u32,
+    keyframes: Keyframes,
 }
 
 impl std::fmt::Debug for Feed {
@@ -114,31 +134,46 @@ impl Feed {
     /// It is `contiguous` if none is missing before it, and `follows` if its session handed over another one
     /// before.
     pub fn picture(&self, frame: &EncodedFrame, contiguous: bool, follows: bool) {
-        let missed = self.missed.load(Ordering::Relaxed);
+        let mut progress = self.progress.lock();
+        let gap = match (follows, contiguous) {
+            (false, _) => Gap::Session,
+            (true, false) => Gap::Loss,
+            (true, true) => Gap::None,
+        };
+        let gap = progress.gap.max(gap);
         let item = Item::Picture {
             frame: frame.clone(),
-            contiguous: contiguous && !missed,
+            gap,
+            lost: progress.lost,
         };
-        let is_full = match self.items.try_send(item) {
-            Ok(()) => false,
-            Err(TrySendError::Full(_)) => true,
+        match self.items.try_send(item) {
+            Ok(()) => {
+                progress.gap = Gap::None;
+                progress.lost = 0;
+            }
+            Err(TrySendError::Full(_)) => {
+                progress.gap = gap.max(Gap::Loss);
+                progress.lost += 1;
+            }
             // The recording broke off.
             Err(TrySendError::Disconnected(_)) => return,
-        };
-        if is_full && !missed {
-            tracing::warn!("the disk is too slow for the recording, which misses pictures");
         }
-        self.missed.store(is_full, Ordering::Relaxed);
-        if self.keyframes.lock().are_due(frame, follows) {
+        if progress.keyframes.are_due(frame, follows) {
             (self.tell)(News::KeyframeWanted);
         }
     }
 
     /// Hands over the next packet of sound in the same way.
     pub fn sound(&self, packet: &EncodedAudio, follows: bool) {
+        let mut progress = self.progress.lock();
+        progress.begins |= !follows;
         let packet = packet.clone();
-        // What finds no room is a gap in the sound, which shows by the next packet's position.
-        self.items.try_send(Item::Sound { packet, follows }).ok();
+        let begins = progress.begins;
+        // The gap in the sound shows by the next packet's position.
+        match self.items.try_send(Item::Sound { packet, begins }) {
+            Ok(()) => progress.begins = false,
+            Err(_) => progress.lost += 1,
+        }
     }
 }
 
@@ -175,11 +210,11 @@ impl Keyframes {
     }
 }
 
-/// A recording, which ends when this is dropped.
+/// A recording, until it is [finished](Self::finish).
 pub struct Recorder {
     feed: Arc<Feed>,
-    /// Gone once it was told to end.
-    thread: Option<JoinHandle<eyre::Result<()>>>,
+    /// Says how it ended, once it did.
+    ended: Receiver<eyre::Result<()>>,
 }
 
 impl Recorder {
@@ -188,7 +223,7 @@ impl Recorder {
     ///
     /// # Errors
     ///
-    /// Fails when the file exists or cannot be created, and when the microphone cannot be recorded.
+    /// Fails when the file exists or cannot be created, and when nothing comes from the microphone.
     pub fn start(
         options: Options,
         runtime: &Handle,
@@ -210,108 +245,112 @@ impl Recorder {
         runtime: &Handle,
         tell: impl Fn(News) + Send + Sync + 'static,
     ) -> eyre::Result<Self> {
-        let (items, queue) = mpsc::sync_channel(QUEUE);
+        let (items, queue) = crossbeam_channel::bounded(QUEUE);
         let microphone = open
             .map(|open| listen(open, runtime, items.clone()))
             .transpose()
             .wrap_err("the microphone cannot be recorded")?;
-        let feed = Arc::new(Feed {
-            items,
-            missed: AtomicBool::new(false),
-            keyframes: Mutex::default(),
-            tell: Box::new(tell),
-        });
-        let thread = std::thread::Builder::new()
+        let tell: Arc<Tell> = Arc::new(tell);
+        let (end, ended) = crossbeam_channel::bounded(1);
+        // The app may end without this thread, which a disk can hold for as long as it likes.
+        std::thread::Builder::new()
             .name("recording".into())
             .spawn({
-                let feed = Arc::clone(&feed);
+                let tell = Arc::clone(&tell);
                 move || {
                     let written = Recording::new(files, microphone).write(&queue);
                     if let Err(err) = &written {
                         tracing::error!("the recording broke off: {err:#}");
-                        (feed.tell)(News::BrokeOff);
+                        tell(News::BrokeOff);
                     }
-                    written
+                    end.send(written).ok();
                 }
             })?;
-        Ok(Self {
-            feed,
-            thread: Some(thread),
-        })
+        let feed = Arc::new(Feed {
+            items,
+            progress: Mutex::default(),
+            tell,
+        });
+        Ok(Self { feed, ended })
     }
 
     pub fn feed(&self) -> Arc<Feed> {
         Arc::clone(&self.feed)
     }
 
-    /// Ends the recording, and waits a while for the disk to have all of it; fails if it broke off before.
-    pub async fn finish(mut self) -> eyre::Result<()> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
+    /// Ends the recording, and waits for the disk to have all of it, but no longer than the `patience` lasts.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it broke off before, or the disk did not have all of it in time.
+    pub fn finish(self, patience: Duration) -> eyre::Result<()> {
+        let deadline = Instant::now() + patience;
+        let sent = self.feed.items.send_deadline(Item::End, deadline);
+        let ended = match sent {
+            Err(SendTimeoutError::Timeout(_)) => Err(RecvTimeoutError::Timeout),
+            // It may have ended by itself.
+            Ok(()) | Err(SendTimeoutError::Disconnected(_)) => self.ended.recv_deadline(deadline),
         };
-        let feed = self.feed();
-        let end = tokio::task::spawn_blocking(move || end(&feed, thread));
-        let Ok(ended) = tokio::time::timeout(PATIENCE, end).await else {
-            let problem = "the disk is too slow for the end of the recording, which has no index";
+        ended.unwrap_or_else(|err| {
+            let problem = match err {
+                RecvTimeoutError::Timeout => "the disk was too slow for the end of the recording",
+                RecvTimeoutError::Disconnected => "the recording crashed",
+            };
             tracing::error!("{problem}");
-            eyre::bail!(problem);
-        };
-        ended?
+            Err(eyre::eyre!(problem))
+        })
     }
-}
-
-impl Drop for Recorder {
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            // The thread has logged why it failed.
-            end(&self.feed, thread).ok();
-        }
-    }
-}
-
-/// Lets the thread write what it still has, and waits for that.
-fn end(feed: &Feed, thread: JoinHandle<eyre::Result<()>>) -> eyre::Result<()> {
-    // It may have ended by itself.
-    feed.items.send(Item::End).ok();
-    let written = thread.join();
-    written.unwrap_or_else(|_| Err(eyre::eyre!("the recording crashed")))
 }
 
 /// Records from the microphone that `open` opens, on a thread of its own, for as long as somebody takes the
-/// `items`; returns its rate once it records.
+/// `items`; returns its rate once the first ones are there.
 fn listen<I: Input>(
     open: impl FnOnce(Sink) -> eyre::Result<Opened<I>> + Send + 'static,
     runtime: &Handle,
-    items: SyncSender<Item>,
+    items: Sender<Item>,
 ) -> eyre::Result<u32> {
-    let (started, outcome) = mpsc::channel();
+    let (started, outcome) = crossbeam_channel::bounded(1);
     runtime.spawn_blocking(move || {
-        let reader = Reader::open(open).and_then(|reader| reader.start().map(|()| reader));
-        let mut reader = match reader {
-            Ok(reader) => reader,
+        let first = Reader::open(open).and_then(|mut reader| {
+            reader.start()?;
+            // Some systems say only now that it does not work.
+            let first = loop {
+                if let Some(block) = reader.next_block()? {
+                    break block;
+                }
+            };
+            Ok((reader, first))
+        });
+        let (mut reader, first) = match first {
+            Ok(first) => first,
             Err(err) => {
                 started.send(Err(err)).ok();
                 return;
             }
         };
         started.send(Ok(reader.microphone.rate)).ok();
+        let mut next = Ok(Some(first));
         loop {
             // Nothing live waits for this thread, so it may wait for the disk.
-            let item = match reader.next_block() {
-                Ok(None) => continue,
-                Ok(Some(block)) => Item::Voice {
+            let sent = match next {
+                Ok(None) => Ok(()),
+                Ok(Some(block)) => items.send(Item::Voice {
                     recorded: block.recorded,
                     samples: block.samples().iter().map(|&sample| [sample]).collect(),
-                },
-                Err(err) => Item::MicrophoneFailed(err),
+                }),
+                Err(err) => {
+                    items.send(Item::MicrophoneFailed(err)).ok();
+                    return;
+                }
             };
-            let is_over = matches!(item, Item::MicrophoneFailed(_));
-            if items.send(item).is_err() || is_over {
+            if sent.is_err() {
                 return;
             }
+            next = reader.next_block();
         }
     });
-    outcome.recv()?
+    let started = outcome.recv_timeout(OPENING);
+    started.wrap_err("the system does not open it")?
 }
 
 /// The files of a recording: the one that the user named, and those after it.
@@ -357,8 +396,12 @@ impl Files {
 
 impl Drop for Files {
     /// Removes the file of a recording without a picture, so that the next one can have its name.
+    ///
+    /// One with something in it is another file, which somebody put there since.
     fn drop(&mut self) {
+        let is_empty = |path| std::fs::symlink_metadata(path).is_ok_and(|file| file.len() == 0);
         if self.first.take().is_some()
+            && is_empty(&self.path)
             && let Err(err) = std::fs::remove_file(&self.path)
         {
             tracing::warn!(%err, "the empty recording stays");
@@ -388,6 +431,8 @@ struct Recording {
     pictures: Option<Pictures>,
     /// Whether a picture is missing, so that the file can only go on with a keyframe.
     needs_keyframe: bool,
+    /// How many items found no room in the queue, as far as the log does not say so.
+    lost: u32,
     sound: Option<Sound>,
     voice: Option<Voice>,
 }
@@ -425,6 +470,7 @@ impl Recording {
             current: None,
             pictures: None,
             needs_keyframe: true,
+            lost: 0,
             sound: None,
             voice: None,
         }
@@ -434,8 +480,11 @@ impl Recording {
     fn write(mut self, queue: &Receiver<Item>) -> eyre::Result<()> {
         loop {
             match queue.recv_timeout(PIECE) {
-                Ok(Item::Picture { frame, contiguous }) => self.picture(&frame, contiguous)?,
-                Ok(Item::Sound { packet, follows }) => self.sound(&packet, follows)?,
+                Ok(Item::Picture { frame, gap, lost }) => {
+                    self.lost += lost;
+                    self.picture(&frame, gap)?;
+                }
+                Ok(Item::Sound { packet, begins }) => self.sound(&packet, begins)?,
                 Ok(Item::Voice { recorded, samples }) => self.voice(recorded, &samples)?,
                 Ok(Item::MicrophoneFailed(err)) => {
                     self.finish(Instant::now())?;
@@ -451,16 +500,28 @@ impl Recording {
 
     /// Lets the file go on to `now`, also while nothing comes.
     fn advance(&mut self, now: Instant) -> eyre::Result<()> {
-        if let Some(Current { file, began, .. }) = &mut self.current {
-            file.advance(now.saturating_duration_since(*began))?;
+        let (Some(current), Some(began)) = (&mut self.current, self.began) else {
+            return Ok(());
+        };
+        // A stream that is over hands over its last samples before silence takes their place.
+        let over = frames(now.saturating_duration_since(began + OVERDUE));
+        if let Some(mut sound) = self.sound.take_if(|sound| sound.stream.end() < over) {
+            current.finish(Source::Computer, &mut sound.stream);
         }
-        Ok(())
+        if let Some(mut voice) = self.voice.take_if(|voice| voice.stream.end() < over) {
+            current.finish(Source::Microphone, &mut voice.stream);
+        }
+        let time = now.saturating_duration_since(current.began);
+        current.file.advance(time)
     }
 
-    fn picture(&mut self, frame: &EncodedFrame, contiguous: bool) -> eyre::Result<()> {
-        self.needs_keyframe |= !contiguous;
+    fn picture(&mut self, frame: &EncodedFrame, gap: Gap) -> eyre::Result<()> {
+        self.advance(frame.received)?;
+        self.needs_keyframe |= gap != Gap::None;
         let codec = video_codec(frame.codec);
-        let pictures = self.pictures.take_if(|pictures| pictures.codec() == codec);
+        let pictures = self
+            .pictures
+            .take_if(|pictures| gap != Gap::Session && pictures.codec() == codec);
         let pictures = self
             .pictures
             .insert(pictures.unwrap_or_else(|| Pictures::new(codec)));
@@ -475,6 +536,7 @@ impl Recording {
         };
         if frame.keyframe {
             self.needs_keyframe = false;
+            self.report_loss();
             let format = Format::read(codec, &unit)?;
             let goes_on = |current: &Current| current.format.shows_like(&format);
             if !self.current.as_ref().is_some_and(goes_on) {
@@ -509,7 +571,18 @@ impl Recording {
         Ok(())
     }
 
-    fn sound(&mut self, packet: &EncodedAudio, follows: bool) -> eyre::Result<()> {
+    /// Says once what the disk was too slow for, as soon as the recording goes on.
+    fn report_loss(&mut self) {
+        let lost = std::mem::take(&mut self.lost);
+        if lost > 0 {
+            tracing::warn!(
+                "the disk was too slow for {lost} pictures and packets of sound, which the recording misses"
+            );
+        }
+    }
+
+    fn sound(&mut self, packet: &EncodedAudio, begins: bool) -> eyre::Result<()> {
+        self.advance(packet.received)?;
         let (Some(current), Some(began)) = (&mut self.current, self.began) else {
             return Ok(());
         };
@@ -520,8 +593,13 @@ impl Recording {
         let missing = self.sound.as_ref().and_then(|sound| {
             let missing = packet.position.checked_sub(sound.next)?;
             let most = BREAK.as_secs() * u64::from(rate);
-            (follows && sound.codec == codec && missing <= most).then_some(missing)
+            (!begins && sound.codec == codec && missing <= most).then_some(missing)
         });
+        if let Some(sound) = &mut self.sound
+            && missing != Some(0)
+        {
+            current.finish(Source::Computer, &mut sound.stream);
+        }
         let sound = match (&mut self.sound, missing) {
             (Some(sound), Some(missing)) => {
                 sound.stream.skip(missing);
@@ -538,21 +616,25 @@ impl Recording {
         sound.decoder.decode(&packet.data, &mut samples);
         sound.next = packet.position + samples.len() as u64;
         current.add(Source::Computer, &mut sound.stream, &samples, arrived);
-        self.advance(packet.received)
+        Ok(())
     }
 
     fn voice(&mut self, recorded: Instant, samples: &[[f32; 1]]) -> eyre::Result<()> {
+        self.advance(recorded)?;
         let (Some(current), Some(began), Some(rate)) =
             (&mut self.current, self.began, self.microphone)
         else {
             return Ok(());
         };
         let arrived = frames(recorded.saturating_duration_since(began));
-        // The system hands over the parts of one recording a little early or late.
-        let goes_on = |voice: &Voice| recorded.saturating_duration_since(voice.end) <= GAP;
         let end = recorded + microphone::length(samples.len(), rate);
+        // The system hands over the parts of one recording a little early or late.
+        let is_over = |voice: &mut Voice| recorded.saturating_duration_since(voice.end) > GAP;
+        if let Some(mut voice) = self.voice.take_if(is_over) {
+            current.finish(Source::Microphone, &mut voice.stream);
+        }
         let voice = match &mut self.voice {
-            Some(voice) if goes_on(voice) => voice,
+            Some(voice) => voice,
             voice => voice.insert(Voice {
                 stream: Stream::new(rate, arrived)?,
                 end,
@@ -560,15 +642,23 @@ impl Recording {
         };
         voice.end = end;
         current.add(Source::Microphone, &mut voice.stream, samples, arrived);
-        self.advance(recorded)
+        Ok(())
     }
 
     /// Ends the last file, if there is one, with all the sound there is by `now`.
     fn finish(&mut self, now: Instant) -> eyre::Result<()> {
-        if let Some(Current { file, began, .. }) = self.current.take() {
-            let end = now.saturating_duration_since(began);
-            let end = end.max(file.end_of_sound());
-            file.close(end)?;
+        self.report_loss();
+        self.advance(now)?;
+        if let Some(mut current) = self.current.take() {
+            if let Some(sound) = &mut self.sound {
+                current.finish(Source::Computer, &mut sound.stream);
+            }
+            if let Some(voice) = &mut self.voice {
+                current.finish(Source::Microphone, &mut voice.stream);
+            }
+            let end = now.saturating_duration_since(current.began);
+            let end = end.max(current.file.end_of_sound());
+            current.file.close(end)?;
         }
         Ok(())
     }
@@ -583,9 +673,25 @@ impl Current {
         samples: &[[f32; CHANNELS]],
         arrived: u64,
     ) {
-        // Nothing of a stream is left out, so what belongs before the end of the track goes behind it.
-        let floor = self.start + self.file.end(source);
-        let Placed { at, frames } = stream.take(samples, arrived, floor);
+        let placed = stream.take(samples, arrived, self.floor(source));
+        self.place(source, &placed);
+    }
+
+    /// Adds what the `stream` still has of its samples.
+    fn finish<const CHANNELS: usize>(&mut self, source: Source, stream: &mut Stream<CHANNELS>) {
+        let placed = stream.finish(self.floor(source));
+        self.place(source, &placed);
+    }
+
+    /// Returns where the track ends, in frames since the recording began.
+    ///
+    /// Nothing of a stream is left out, so what belongs before that goes behind it.
+    fn floor(&self, source: Source) -> u64 {
+        self.start + self.file.end(source)
+    }
+
+    fn place<const CHANNELS: usize>(&mut self, source: Source, placed: &Placed<CHANNELS>) {
+        let Placed { at, frames } = placed;
         self.file
             .sound(source, at - self.start, frames.as_flattened());
     }

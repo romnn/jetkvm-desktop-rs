@@ -38,6 +38,8 @@ pub struct Resampler<const CHANNELS: usize = 2> {
     sinc: Async<f32>,
     /// Frames that wait for a whole chunk.
     pending: Vec<[f32; CHANNELS]>,
+    /// How many output frames the filter still holds of the chunks it took.
+    held: f64,
     /// One chunk's output.
     output: Vec<[f32; CHANNELS]>,
 }
@@ -85,17 +87,44 @@ impl<const CHANNELS: usize> Resampler<CHANNELS> {
         )?;
         let output = vec![[0.0; CHANNELS]; sinc.output_frames_max()];
         let pending = Vec::with_capacity(sinc.input_frames_max() * 2);
-        Ok(Self {
+        let mut resampler = Self {
             sinc,
             pending,
+            held: 0.0,
             output,
-        })
+        };
+        resampler.reset();
+        Ok(resampler)
     }
 
     /// Starts over, as if silence came before.
     pub fn reset(&mut self) {
         self.sinc.reset();
         self.pending.clear();
+        self.held = count(self.delay());
+    }
+
+    /// Returns how many output frames it still holds, those of the silence before the input included.
+    pub fn held(&self) -> f64 {
+        self.held + count(self.pending.len()) * self.sinc.resample_ratio()
+    }
+
+    /// Hands all that it still holds to `emit`, as if silence came after, and starts over.
+    ///
+    /// Together with [`process`](Self::process), that is as many frames as the input lasts, behind the
+    /// [`delay`](Self::delay).
+    pub fn finish(&mut self, mut emit: impl FnMut([f32; CHANNELS])) {
+        let held = self.held().round();
+        // One chunk fills up the one that waits, and the other one is longer than half of the filter.
+        let silence = vec![[0.0; CHANNELS]; self.sinc.input_frames_max() * 2];
+        let mut frame = 0;
+        self.process(&silence, |samples| {
+            frame += 1;
+            if count(frame) <= held {
+                emit(samples);
+            }
+        });
+        self.reset();
     }
 
     /// Plays the input a little faster where the output is so many `seconds` behind the clock that it is to
@@ -137,16 +166,24 @@ impl<const CHANNELS: usize> Resampler<CHANNELS> {
                 break;
             };
             consumed += taken;
+            self.held += count(taken) * self.sinc.resample_ratio() - count(made);
             self.output.iter().take(made).copied().for_each(&mut emit);
         }
         self.pending.drain(..consumed);
     }
 
     /// How long the filter delays the audio, in output frames.
-    #[cfg(test)]
-    fn delay(&self) -> usize {
+    pub fn delay(&self) -> usize {
         self.sinc.output_delay()
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "these are the frames of a few packets, far below f64's exact range"
+)]
+fn count(frames: usize) -> f64 {
+    frames as f64
 }
 
 #[cfg(test)]
@@ -294,6 +331,43 @@ mod tests {
         }
         for folded in [27_000.0, 36_000.0, 45_000.0] {
             assert_that!(level(folded)?, lt(-60.0), "{folded} Hz");
+        }
+        Ok(())
+    }
+
+    /// However much was taken in, all of it comes out by the end, and the last sample of it too, where it
+    /// belongs; what comes next begins anew.
+    #[gtest]
+    fn the_end_hands_over_the_rest() -> color_eyre::eyre::Result<()> {
+        for rate in [8_000, 16_000, 44_100, 48_000, 96_000] {
+            let mut resampler = Resampler::<1>::new(rate, OUTPUT_RATE)?;
+            for length in [1, 79, 256, 960, 5_000] {
+                let mut input = vec![[0.0]; length];
+                input[length - 1] = [1.0];
+                let (mut output, delay) = (Vec::new(), resampler.delay());
+                // A clock that is followed changes the ratio on the way.
+                for (part, input) in input.chunks(100).enumerate() {
+                    resampler.catch_up(if part % 2 == 0 { 0.010 } else { -0.010 });
+                    resampler.process(input, |[sample]| output.push(sample));
+                }
+                resampler.finish(|[sample]| output.push(sample));
+                let lasts = count(length) * f64::from(OUTPUT_RATE) / f64::from(rate);
+                let sound = count(output.len() - delay);
+                expect_that!(
+                    sound,
+                    near(lasts, 2.0 + lasts * 0.001),
+                    "{length} at {rate} Hz"
+                );
+                let loudest = (0..output.len()).max_by(|&a, &b| output[a].total_cmp(&output[b]));
+                let loudest = count(loudest.unwrap_or(0)) - count(delay);
+                // To a sample or two of the input
+                let sample = 2.0 * f64::from(OUTPUT_RATE) / f64::from(rate);
+                expect_that!(
+                    loudest,
+                    near(lasts, sample + 2.0 + lasts * 0.001),
+                    "{length} at {rate} Hz"
+                );
+            }
         }
         Ok(())
     }

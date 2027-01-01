@@ -49,6 +49,20 @@ pub async fn permission() -> eyre::Result<()> {
 /// An audio endpoint, pinned to itself rather than to the default.
 pub type EndpointKey = cpal::Device;
 
+/// Describes `device`, whose `config` this reads.
+fn endpoint(
+    device: cpal::Device,
+    config: fn(&cpal::Device) -> Result<SupportedStreamConfig, cpal::Error>,
+) -> eyre::Result<Endpoint<EndpointKey>> {
+    let rate = config(&device)?.sample_rate();
+    let name = device.description()?.name().to_owned();
+    Ok(Endpoint {
+        key: device,
+        name,
+        rate,
+    })
+}
+
 /// WASAPI, through cpal.
 pub struct System {
     host: cpal::Host,
@@ -69,7 +83,7 @@ impl System {
     pub fn default_output(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         let default = self.host.default_output_device();
         default
-            .map(|default| self.endpoint(&default, cpal::Device::default_output_config))
+            .map(|default| endpoint(self.pinned(&default)?, cpal::Device::default_output_config))
             .transpose()
     }
 
@@ -77,37 +91,24 @@ impl System {
     pub fn default_microphone(&self) -> eyre::Result<Option<Endpoint<EndpointKey>>> {
         let default = self.host.default_input_device();
         default
-            .map(|default| self.endpoint(&default, cpal::Device::default_input_config))
+            .map(|default| endpoint(self.pinned(&default)?, cpal::Device::default_input_config))
             .transpose()
     }
 
     /// Returns every microphone endpoint that can be opened.
     pub fn microphones(&self) -> eyre::Result<Vec<Endpoint<EndpointKey>>> {
         let devices = self.host.input_devices()?;
-        let endpoint = |device| self.endpoint(&device, cpal::Device::default_input_config);
+        let endpoint = |device| endpoint(device, cpal::Device::default_input_config);
         Ok(devices.filter_map(|device| endpoint(device).ok()).collect())
     }
 
-    /// Finds the endpoint that `device` is now, also the system's default, whose `config` this reads.
-    fn endpoint(
-        &self,
-        device: &cpal::Device,
-        config: fn(&cpal::Device) -> Result<SupportedStreamConfig, cpal::Error>,
-    ) -> eyre::Result<Endpoint<EndpointKey>> {
-        // The default device follows the system's default; the enumerated one with its ID
-        // stays on this endpoint.
-        let id = device.id()?;
-        let device = self
-            .host
-            .device_by_id(&id)
-            .ok_or_eyre("the device went away")?;
-        let rate = config(&device)?.sample_rate();
-        let name = device.description()?.name().to_owned();
-        Ok(Endpoint {
-            key: device,
-            name,
-            rate,
-        })
+    /// Finds the device that is the `default` now.
+    ///
+    /// The default device follows the system's default; the enumerated one with its ID stays on this
+    /// endpoint.
+    fn pinned(&self, default: &cpal::Device) -> eyre::Result<cpal::Device> {
+        let device = self.host.device_by_id(&default.id()?);
+        device.ok_or_eyre("the default device went away")
     }
 
     /// Plays `feed` on `endpoint`.

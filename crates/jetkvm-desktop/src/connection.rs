@@ -1258,19 +1258,19 @@ async fn draw_pointer(shared: &Shared, session: &Session) {
     let mut recorded = shared.outlet.recorded.subscribe();
     loop {
         // Neither has a pointer of its own.
-        let drawn = !(*watched.borrow() || *recorded.borrow());
-        match pointer::draw(session, drawn).await {
+        let is_needed = *watched.borrow() || *recorded.borrow();
+        match pointer::draw(session, !is_needed).await {
             Ok(true) => {}
             Ok(false) => return tracing::debug!("the computer's pointer stays in the picture"),
             Err(CallError::SessionClosed) => return,
             Err(err) => {
-                tracing::warn!(%err, drawn, "the computer did not say that its pointer changed");
+                tracing::warn!(%err, is_needed, "the computer did not say that its pointer changed");
                 tokio::time::sleep(FIRST_RETRY).await;
                 continue;
             }
         }
         // Other news of either changes nothing.
-        while drawn != (*watched.borrow_and_update() || *recorded.borrow_and_update()) {
+        while is_needed == (*watched.borrow_and_update() || *recorded.borrow_and_update()) {
             let changed = tokio::select! {
                 changed = watched.changed() => changed,
                 changed = recorded.changed() => changed,
@@ -4044,9 +4044,7 @@ mod tests {
         show(&mut viewer, &app, &LARGE).await?;
         // Once the app has left, nothing more is handed over.
         app.leave().await?;
-        // This waits for the whole file, however long the disk takes.
-        // ast-grep-ignore: no-explicit-drop
-        drop(recorder);
+        recorder.finish(STEP_LIMIT).or_fail()?;
 
         let movie = Movie::open(&folder.path().join("demo.mkv")).or_fail()?;
         expect_that!(movie.size, eq(SMALL.size));
@@ -4059,6 +4057,10 @@ mod tests {
         let next = Movie::open(&folder.path().join("demo-2.mkv")).or_fail()?;
         expect_that!(next.size, eq(LARGE.size));
         expect_that!(next.pictures.len(), ge(1));
+        // A player can begin at each of them, also at that of the computer that came back.
+        for (movie, clip) in [(&movie, SMALL), (&next, LARGE)] {
+            expect_that!(movie.decode_index().or_fail()?, each(eq(&clip.size)));
+        }
         expect_that!(next.duration, some(anything()));
         Ok(())
     }
