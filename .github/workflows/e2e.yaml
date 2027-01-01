@@ -102,14 +102,14 @@ jobs:
               with:
                   name: programs
                   path: target/e2e-bin
-            # Ubuntu's mirror stands still at times, for longer than a job may take, so only a new runner image
-            # asks it for QEMU.
-            - name: Get the version of the runner image
-              run: echo "RUNNER_IMAGE=$ImageVersion" >> "$GITHUB_ENV"
+            # Ubuntu's mirror stands still at times, for longer than a job may take, so only a runner with other
+            # packages asks it for QEMU. Runners of one image version can differ in them.
+            - name: Identify the packages of the runner
+              run: echo "PACKAGES=$(dpkg-query --show | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
             - uses: actions/cache@v6
               with:
                   path: ~/qemu
-                  key: qemu-${{ env.RUNNER_IMAGE }}
+                  key: qemu-${{ env.PACKAGES }}
             - name: Install QEMU
               run: |
                   if [ ! -d ~/qemu ]; then
