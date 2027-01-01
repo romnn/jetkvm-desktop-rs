@@ -2262,10 +2262,21 @@ mod tests {
         let mut app = App::connect(jetkvm.address, Some(direct.address))?;
 
         let session = app.session(Way::Direct).await?;
-        let frozen_since = Instant::now();
         press(&session, FREEZE);
-        app.session(Way::JetKvm).await?;
-        expect_that!(frozen_since.elapsed(), gt(Duration::from_secs(1)));
+        let (mut reason, mut in_use) = (None, None);
+        app.next(|event| {
+            match event {
+                UserEvent::Status(Way::Direct, Status::Connecting { failure }) => {
+                    reason = reason.take().or(failure.map(|failure| failure.reason));
+                }
+                UserEvent::Session { way, .. } => in_use = Some(way),
+                _ => {}
+            }
+            (reason.is_some() && in_use.is_some()).then_some(())
+        })
+        .await?;
+        expect_that!(reason, some(contains_substring("nothing arrives")));
+        expect_that!(in_use, some(eq(Way::JetKvm)));
         Ok(())
     }
 

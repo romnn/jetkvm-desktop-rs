@@ -2823,7 +2823,7 @@ mod tests {
     async fn a_silent_computer_has_no_more_time_than_a_quick_one() -> googletest::Result<()> {
         const HANDSHAKE: Duration = Duration::from_secs(2);
 
-        let given_up_after = async |expected| -> googletest::Result<Duration> {
+        let given_up_after = async |expected, limit| -> googletest::Result<Duration> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let address = DeviceAddress::from(Endpoint::from(listener.local_addr()?));
             let begun = Instant::now();
@@ -2836,17 +2836,19 @@ mod tests {
                 let opened = open_at(&address, expected, None).await;
                 (opened.err(), begun.elapsed())
             };
-            let ((refused, after), socket): (_, googletest::Result<_>) =
-                tokio::join!(opens, device);
+            // On a busy computer both can be late, and then the one that is due first still wins.
+            let opens = tokio::time::timeout(limit, opens);
+            let (given_up, socket): (_, googletest::Result<_>) = tokio::join!(opens, device);
             let _socket = socket?;
+            let (refused, after) = given_up?;
             expect_that!(refused, some(matches_pattern!(ConnectError::Timeout)));
             Ok(after)
         };
         let (computer, any) = tokio::join!(
-            given_up_after(Expected::Computer(None)),
-            given_up_after(Expected::Any)
+            given_up_after(Expected::Computer(None), SETUP_STEP_TIMEOUT + HANDSHAKE / 2),
+            given_up_after(Expected::Any, 2 * SETUP_STEP_TIMEOUT)
         );
-        expect_that!(computer?, lt(SETUP_STEP_TIMEOUT + HANDSHAKE / 2));
+        computer?;
         expect_that!(any?, ge(SETUP_STEP_TIMEOUT + HANDSHAKE));
         Ok(())
     }
@@ -3004,15 +3006,15 @@ mod tests {
     /// A name that leads nowhere says so in words that help, with a port or without one.
     #[tokio::test]
     async fn an_unknown_name_says_so() -> googletest::Result<()> {
-        for address in ["attic.invalid", "attic.invalid:8080"] {
+        // DNS has no room for more than 63 characters between two dots, so the system refuses the name
+        // without asking the network, whose answer could take longer than a step.
+        let name = "a".repeat(64);
+        let expected = format!(
+            "nothing called {name} was found. Check the name, whether it is on, and your network"
+        );
+        for address in [name.clone(), format!("{name}:8080")] {
             let missing = open_at(&address.parse()?, Expected::Any, None).await.err();
-            let missing = missing.map(|err| err.to_string());
-            assert_that!(
-                missing,
-                some(eq(
-                    "nothing called attic.invalid was found. Check the name, whether it is on, and your network"
-                ))
-            );
+            assert_that!(missing.map(|err| err.to_string()), some(eq(&expected)));
         }
         Ok(())
     }

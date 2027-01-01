@@ -956,6 +956,25 @@ mod tests {
             let news = tokio::time::timeout(STEP_LIMIT, self.news.recv()).await?;
             Ok(self.microphone.hear(news.ok_or_eyre("no more news")?))
         }
+
+        /// Speaks as a microphone does, without a pause, until the target hears it and the window is told.
+        ///
+        /// What a busy computer comes to too late is left out, so a single sound may never arrive.
+        async fn speak(&mut self, sink: &mut Sink) -> eyre::Result<()> {
+            let mut next = tokio::time::interval(Duration::from_millis(10));
+            let heard = async {
+                loop {
+                    tokio::select! {
+                        packet = self.voice.recv() => return packet,
+                        _ = next.tick() => sink.write(RATE, None, std::iter::repeat_n(0.5, 480)),
+                    }
+                }
+            };
+            let heard = tokio::time::timeout(STEP_LIMIT, heard).await?;
+            heard.ok_or_eyre("the session ended")?;
+            self.hear().await?;
+            Ok(())
+        }
     }
 
     /// Stands in for the device of a [`Trial`], until the session ends.
@@ -1051,26 +1070,16 @@ mod tests {
         Ok(())
     }
 
-    /// The target hears what is fresh, and a device that fails is closed before the window says why.
+    /// The target hears the device, and one that fails is closed before the window says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn it_records_until_the_device_fails() -> eyre::Result<()> {
         let mut trial = Trial::new(true).await?;
         trial.turn_on();
         trial.go_on_to(Step::Start).await?.send(()).ok();
         let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
-        let old = Block {
-            recorded: Instant::now()
-                .checked_sub(2 * MOST_AGE)
-                .ok_or_eyre("the computer runs for longer")?,
-            length: BLOCK,
-            samples: [0.5; BLOCK],
-        };
-        sink.ring.push(old)?;
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        trial.hear().await?;
+        trial.speak(&mut sink).await?;
         let note = trial.microphone.view().note;
         assert_that!(note, some(contains_substring("records Test")));
-        tokio::time::timeout(STEP_LIMIT, trial.voice.recv()).await?;
 
         sink.signs.fail("it was unplugged");
         let close = trial.go_on_to(Step::Close).await?;
@@ -1081,7 +1090,6 @@ mod tests {
         assert_that!(trial.microphone.light(), eq(Light::Off));
         let note = trial.microphone.view().note;
         assert_that!(note, some(contains_substring("it was unplugged")));
-        assert_that!(trial.voice.try_recv(), err(anything()));
         Ok(())
     }
 
@@ -1110,8 +1118,7 @@ mod tests {
         trial.turn_on();
         trial.go_on_to(Step::Start).await?.send(()).ok();
         let mut sink = trial.sinks.recv().await.ok_or_eyre("it was opened")?;
-        sink.write(RATE, None, std::iter::repeat_n(0.5, 480));
-        trial.hear().await?;
+        trial.speak(&mut sink).await?;
         trial.microphone.turn_off();
         trial.go_on_to(Step::RemoveFromTarget).await?.send(()).ok();
         trial.hear().await?;

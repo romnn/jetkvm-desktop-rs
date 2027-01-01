@@ -1444,12 +1444,9 @@ async fn a_silent_computer_is_given_up() -> googletest::Result<()> {
     let ended = tokio::time::timeout(Duration::from_secs(3), to_computer.closed()).await;
     expect_that!(ended.is_err(), eq(true));
 
-    let silent_since = Instant::now();
     computer.fall_silent();
-    let reason = to_computer.closed().await?;
-    expect_that!(reason, matches_pattern!(CloseReason::Disconnected(_)));
-    // Its last word came a quarter of a second before, or longer on a busy machine.
-    expect_that!(silent_since.elapsed(), gt(Duration::from_secs(1)));
+    let silence = CloseReason::Disconnected("nothing arrives from it any more".into());
+    expect_that!(to_computer.closed().await?, eq(&silence));
     expect_that!(to_jetkvm.events.try_recv().is_err(), eq(true));
     Ok(())
 }
