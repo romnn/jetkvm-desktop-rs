@@ -34,8 +34,11 @@ use crate::pipeline::video_codec;
 /// three seconds with a microphone, and more without one.
 const QUEUE: usize = 1024;
 
-/// How long the pictures go on without a keyframe, to which players jump.
-const KEYFRAMES: Duration = Duration::from_secs(60);
+/// How long the pictures of OS Services go on without a keyframe, to which players jump.
+const KEYFRAMES: Duration = Duration::from_secs(5);
+
+/// The same through a JetKVM, which sends one every ten seconds by itself and holds up the picture when it is asked.
+const JETKVM_KEYFRAMES: Duration = Duration::from_secs(60);
 
 /// How long a stream of sound may break off and still go on by its own clock.
 const BREAK: Duration = Duration::from_secs(1);
@@ -199,8 +202,14 @@ impl Keyframes {
             self.last = Some(now);
             self.asked = None;
         }
+        // Only OS Services stamps its pictures.
+        let pause = if frame.left_at.is_some() {
+            KEYFRAMES
+        } else {
+            JETKVM_KEYFRAMES
+        };
         // One that was asked for is on its way for as long as the decoder gives it.
-        let is_due = is_past(self.last, KEYFRAMES) && is_past(self.asked, KEYFRAME_RETRY);
+        let is_due = is_past(self.last, pause) && is_past(self.asked, KEYFRAME_RETRY);
         if is_due {
             self.asked = Some(now);
         }

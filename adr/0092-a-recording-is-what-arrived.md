@@ -85,11 +85,16 @@ A screencast shows how somebody uses the other computer, with their voice in a t
 - **After a picture is missing, the file goes on with the next keyframe,** and the last picture stands until then, as
   in the viewer.
   The start and a new session are the same case, and a new session also uses no parameter sets of the last one.
-- **The recording asks for a keyframe when the session has sent none yet, and when the last one is a minute old,**
-  whoever asked for that.
-  Without any, a player that jumps to minute 30 decodes half an hour first.
-  Each one can hold up the live picture, through a JetKVM for some 300 ms
-  ([ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md)), so there are no more, also not for a slow disk.
+- **The recording asks for a keyframe when the session has sent none yet, and when the last one is old,** whoever asked
+  for that.
+  A player that jumps decodes everything from the keyframe before, which takes it 0.4 s for each second of a picture of
+  3024x1964, in software on four threads.
+  - **OS Services is asked five seconds after the last one.**
+    Twelve keyframes of 119 to 378 KiB took 14 to 28 ms to arrive in a real session, where other pictures took about
+    2 ms, and the pictures after them were no later than usual.
+  - **A JetKVM is asked only after a minute, which does not happen,** as it sends one every ten seconds by itself.
+    Asked for one, it holds up the live picture for some 300 ms
+    ([ADR 16](0016-a-loss-is-resent-or-costs-one-keyframe.md)).
 
 ### The pointer
 
@@ -130,18 +135,19 @@ An OS Services that does not know the call, and a JetKVM, have it in the picture
 - **Whole muxers for Matroska:** `webm` wraps libwebm in C++ and takes neither H.264 nor H.265, and the crates in
   Rust that take both began in the second half of 2026 and still change every few days.
   `mkv-element` is as good as `webm-iterable`, with a hundredth of its users.
-- **The muxer of FFmpeg** is C, and builds for macOS have no FFmpeg.
+- **The muxer of FFmpeg** is C, and a build for macOS without the calibration of
+  [ADR 93](0093-the-sound-of-a-tv-matches-its-picture-by-one-number.md) has no FFmpeg.
 - **Opus as it arrives,** which takes a fifth of the space: the sound of a JetKVM would be encoded again, and
   silence and a moved clock would need packets of our own.
 - **RTP times,** mapped to one clock: more even, but each session and each change of the source needs a new place on
   it, which only the arrival can tell.
-- **A keyframe every few seconds:** easier to edit, for a live picture that stutters as often.
+- **A keyframe every few seconds through a JetKVM too:** easier to edit, for a live picture that stutters as often.
 
 ## Consequences
 
 - The first packet of a stream places all of it.
   Where the network held that one, the sound is late by as much at first, and comes closer by a millisecond a second.
-- A jump in the file decodes up to a minute of pictures.
+- A jump in the file decodes up to five seconds of pictures, or ten through a JetKVM.
   An editor wants even pictures with more keyframes, which one command makes:
   `ffmpeg -i demo.mkv -map 0 -vf fps=60 -c:v libx264 -crf 16 -g 60 -c:a copy demo.mov`
 - Players play one track of sound at a time, so the microphone is silent until somebody chooses it or mixes them.

@@ -786,28 +786,37 @@ fn a_file_without_its_end_plays() -> eyre::Result<()> {
     Ok(())
 }
 
-/// A keyframe is asked for while the session has sent none, and a minute after the last one, whoever asked
-/// for that.
+/// A keyframe is asked for while the session has sent none, and some time after the last one, whoever asked for
+/// that.
+///
+/// OS Services is asked much sooner than a JetKVM, which would stop the picture for it.
 #[gtest]
-fn keyframes_are_asked_for_once_a_minute() {
-    let start = Instant::now();
-    let mut keyframes = Keyframes::default();
-    let mut are_due = |seconds: u64, keyframe, follows| {
-        let arrived = start + Duration::from_secs(seconds);
-        keyframes.are_due(&frame(arrived, &[], keyframe), follows)
-    };
-    expect_that!(are_due(0, false, false), eq(true));
-    expect_that!(are_due(1, false, true), eq(false));
-    // That one got lost.
-    expect_that!(are_due(2, false, true), eq(true));
-    expect_that!(are_due(3, true, true), eq(false));
-    expect_that!(are_due(50, true, true), eq(false));
-    expect_that!(are_due(109, false, true), eq(false));
-    expect_that!(are_due(110, false, true), eq(true));
-    expect_that!(are_due(111, true, true), eq(false));
-    // A new session that begins with one
-    expect_that!(are_due(112, true, false), eq(false));
-    expect_that!(are_due(113, false, true), eq(false));
+fn keyframes_are_asked_for_when_the_last_one_is_old() {
+    for (left_at, pause) in [(Some(0), 5), (None, 60)] {
+        let start = Instant::now();
+        let mut keyframes = Keyframes::default();
+        let mut are_due = |seconds: u64, keyframe, follows| {
+            let arrived = start + Duration::from_secs(seconds);
+            let frame = EncodedFrame {
+                left_at,
+                ..frame(arrived, &[], keyframe)
+            };
+            keyframes.are_due(&frame, follows)
+        };
+        expect_that!(are_due(0, false, false), eq(true));
+        expect_that!(are_due(1, false, true), eq(false));
+        // That one got lost.
+        expect_that!(are_due(2, false, true), eq(true));
+        expect_that!(are_due(3, true, true), eq(false));
+        // One that nobody here asked for
+        expect_that!(are_due(4, true, true), eq(false));
+        expect_that!(are_due(3 + pause, false, true), eq(false));
+        expect_that!(are_due(4 + pause, false, true), eq(true));
+        expect_that!(are_due(5 + pause, true, true), eq(false));
+        // A new session that begins with one
+        expect_that!(are_due(6 + pause, true, false), eq(false));
+        expect_that!(are_due(7 + pause, false, true), eq(false));
+    }
 }
 
 impl Trial {

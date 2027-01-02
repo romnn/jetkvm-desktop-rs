@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Skipping in a recording is quick** when it was made over a direct connection. The player had to decode up to a minute of pictures first, and now it is five seconds at most.
 - **A TV with AirPlay or Google Cast plays on when only the bitrate changes.** With an NVIDIA card in the other computer, the picture on the TV could be gone for one to two seconds then. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
 - **The sound on such a TV stays close to the picture.** A hiccup of the connection could make it later for good, by as much as the hiccup lasted. Now some of the sound may be missing instead. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
 - **This computer is silent while a TV plays.** Turn **Mute this computer** off in the list of the TVs to hear the sound on both, which is `mute-this-computer-on-tv = false` in the settings file. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
