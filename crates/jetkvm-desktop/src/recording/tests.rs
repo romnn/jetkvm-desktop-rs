@@ -5,6 +5,7 @@ use std::io::Cursor;
 use std::sync::atomic::AtomicU64;
 
 use googletest::prelude::*;
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::session::VideoCodec;
 use jetkvm_desktop_video::decode::VideoContext;
 use jetkvm_desktop_video::{AccessUnit, Codec};
@@ -792,16 +793,12 @@ fn a_file_without_its_end_plays() -> eyre::Result<()> {
 /// OS Services is asked much sooner than a JetKVM, which would stop the picture for it.
 #[gtest]
 fn keyframes_are_asked_for_when_the_last_one_is_old() {
-    for (left_at, pause) in [(Some(0), 5), (None, 60)] {
+    for (kind, pause) in [(Kind::Computer, 5), (Kind::JetKvm, 60)] {
         let start = Instant::now();
         let mut keyframes = Keyframes::default();
         let mut are_due = |seconds: u64, keyframe, follows| {
             let arrived = start + Duration::from_secs(seconds);
-            let frame = EncodedFrame {
-                left_at,
-                ..frame(arrived, &[], keyframe)
-            };
-            keyframes.are_due(&frame, follows)
+            keyframes.are_due(&frame(arrived, &[], keyframe), kind, follows)
         };
         expect_that!(are_due(0, false, false), eq(true));
         expect_that!(are_due(1, false, true), eq(false));
@@ -812,8 +809,9 @@ fn keyframes_are_asked_for_when_the_last_one_is_old() {
         expect_that!(are_due(4, true, true), eq(false));
         expect_that!(are_due(3 + pause, false, true), eq(false));
         expect_that!(are_due(4 + pause, false, true), eq(true));
-        expect_that!(are_due(5 + pause, true, true), eq(false));
-        // A new session that begins with one
+        // The next session has sent none yet, also when the last one was asked just now.
+        expect_that!(are_due(5 + pause, false, false), eq(true));
+        // One that begins with a keyframe
         expect_that!(are_due(6 + pause, true, false), eq(false));
         expect_that!(are_due(7 + pause, false, true), eq(false));
     }
@@ -851,7 +849,7 @@ fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
     let lost = || feed.lost.load(Ordering::Relaxed);
     let hand_over = |trial: &Trial, number: u64, data: &[u8], keyframe| {
         let frame = frame(trial.at(number * 20), data, keyframe);
-        feed.picture(&frame, number > 0, number > 0);
+        feed.picture(&frame, Kind::Computer, number > 0, number > 0);
     };
     hand_over(&trial, 0, &SMALL.start(), true);
     feed.sound(&tone(0, trial.at(0)), false);
@@ -885,9 +883,19 @@ fn a_full_queue_costs_only_the_recording() -> eyre::Result<()> {
 fn a_session_begins_anew_also_with_a_full_queue() -> eyre::Result<()> {
     let mut trial = Trial::new(None)?;
     let (feed, queue, _news) = trial.feed(1);
-    feed.picture(&frame(trial.at(0), &SMALL.start(), true), true, false);
+    feed.picture(
+        &frame(trial.at(0), &SMALL.start(), true),
+        Kind::Computer,
+        true,
+        false,
+    );
     // The next session, whose first ones are lost.
-    feed.picture(&frame(trial.at(20), SMALL.sets, false), true, false);
+    feed.picture(
+        &frame(trial.at(20), SMALL.sets, false),
+        Kind::Computer,
+        true,
+        false,
+    );
     feed.sound(&tone(0, trial.at(20)), false);
     trial.drain(&queue)?;
     feed.sound(&tone(1, trial.at(30)), true);
@@ -898,7 +906,12 @@ fn a_session_begins_anew_also_with_a_full_queue() -> eyre::Result<()> {
         (60, SMALL.start(), true),
         (80, SMALL.next.to_vec(), false),
     ] {
-        feed.picture(&frame(trial.at(time), &data, is_keyframe), true, true);
+        feed.picture(
+            &frame(trial.at(time), &data, is_keyframe),
+            Kind::Computer,
+            true,
+            true,
+        );
         trial.drain(&queue)?;
     }
     expect_that!(trial.close(100)?.times(), eq(&[0, 60, 80]));
@@ -1006,7 +1019,7 @@ async fn a_writer_that_hangs_does_not_hold_up_the_end() -> eyre::Result<()> {
     let feed = recorder.feed();
     let now = Instant::now();
     while feed.lost.load(Ordering::Relaxed) == 0 {
-        feed.picture(&frame(now, SMALL.next, false), true, true);
+        feed.picture(&frame(now, SMALL.next, false), Kind::Computer, true, true);
     }
     let ended = block_in_place(|| recorder.finish(Duration::from_millis(1)));
     let ended = ended.map_err(|err| err.to_string());

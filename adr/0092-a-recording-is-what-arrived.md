@@ -147,7 +147,7 @@ An OS Services that does not know the call, and a JetKVM, have it in the picture
 
 - The first packet of a stream places all of it.
   Where the network held that one, the sound is late by as much at first, and comes closer by a millisecond a second.
-- A jump in the file decodes up to five seconds of pictures, or ten through a JetKVM.
+- A jump in the file decodes about five seconds of pictures at most, or ten through a JetKVM.
   An editor wants even pictures with more keyframes, which one command makes:
   `ffmpeg -i demo.mkv -map 0 -vf fps=60 -c:v libx264 -crf 16 -g 60 -c:a copy demo.mov`
 - Players play one track of sound at a time, so the microphone is silent until somebody chooses it or mixes them.

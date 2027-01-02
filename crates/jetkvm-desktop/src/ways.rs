@@ -132,7 +132,7 @@ struct Active {
 impl Active {
     /// Lets nothing more of the session reach the `player` and the TVs.
     fn silence(&self, player: Option<&AudioWorker>) {
-        self.tap.set_in_use(false);
+        self.tap.end();
         if let Some(player) = player {
             player.end(&self.audio);
         }
@@ -258,7 +258,7 @@ impl Switch {
         if let (Some(player), Some(sound)) = (&self.player, sound) {
             player.play(sound);
         }
-        tap.set_in_use(true);
+        tap.begin(session.kind());
         match video {
             Some((decoder, video)) => decoder.attach(video),
             // Its decoder has asked for the keyframe it began with, which no TV got.

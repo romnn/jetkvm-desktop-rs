@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{self, WrapErr as _};
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::microphone::GAP;
 use jetkvm_desktop_client::session::{EncodedFrame, KEYFRAME_RETRY};
 use jetkvm_desktop_video::decode::Pictures;
@@ -132,11 +133,11 @@ impl std::fmt::Debug for Feed {
 }
 
 impl Feed {
-    /// Hands over the next picture, or loses it while the disk is behind; never waits.
+    /// Hands over the next picture from this `kind` of machine, or loses it while the disk is behind; never waits.
     ///
     /// It is `contiguous` if none is missing before it, and `follows` if its session handed over another one
     /// before.
-    pub fn picture(&self, frame: &EncodedFrame, contiguous: bool, follows: bool) {
+    pub fn picture(&self, frame: &EncodedFrame, kind: Kind, contiguous: bool, follows: bool) {
         let mut progress = self.progress.lock();
         let gap = match (follows, contiguous) {
             (false, _) => Gap::Session,
@@ -157,7 +158,7 @@ impl Feed {
             // The recording broke off.
             Err(TrySendError::Disconnected(_)) => return,
         }
-        if progress.keyframes.are_due(frame, follows) {
+        if progress.keyframes.are_due(frame, kind, follows) {
             (self.tell)(News::KeyframeWanted);
         }
     }
@@ -190,7 +191,7 @@ struct Keyframes {
 impl Keyframes {
     /// Notes a picture, and returns whether to ask for a keyframe now: when the session has sent none yet, or
     /// none for a while.
-    fn are_due(&mut self, frame: &EncodedFrame, follows: bool) -> bool {
+    fn are_due(&mut self, frame: &EncodedFrame, kind: Kind, follows: bool) -> bool {
         let now = frame.received;
         let is_past = |time: Option<Instant>, pause| {
             time.is_none_or(|time| now.saturating_duration_since(time) >= pause)
@@ -202,11 +203,9 @@ impl Keyframes {
             self.last = Some(now);
             self.asked = None;
         }
-        // Only OS Services stamps its pictures.
-        let pause = if frame.left_at.is_some() {
-            KEYFRAMES
-        } else {
-            JETKVM_KEYFRAMES
+        let pause = match kind {
+            Kind::Computer => KEYFRAMES,
+            Kind::JetKvm => JETKVM_KEYFRAMES,
         };
         // One that was asked for is on its way for as long as the decoder gives it.
         let is_due = is_past(self.last, pause) && is_past(self.asked, KEYFRAME_RETRY);

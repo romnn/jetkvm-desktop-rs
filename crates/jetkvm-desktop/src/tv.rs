@@ -11,6 +11,7 @@ use jetkvm_desktop_cast::{
 };
 use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::audio::EncodedAudio;
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -293,11 +294,12 @@ impl Outlet {
         }
     }
 
-    /// Hands over a picture, which `follows` on one that the same session handed over before.
-    fn video(&self, unit: &EncodedFrame, contiguous: bool, follows: bool) {
+    /// Hands over a picture of a session with a `kind` of machine, which `follows` on one that the same session
+    /// handed over before.
+    fn video(&self, unit: &EncodedFrame, kind: Kind, contiguous: bool, follows: bool) {
         let contiguous = contiguous && follows;
         if let Some(recording) = &self.recording {
-            recording.picture(unit, contiguous, follows);
+            recording.picture(unit, kind, contiguous, follows);
         }
         if let Some(feed) = self.feed.get() {
             feed.picture(Picture {
@@ -331,7 +333,8 @@ impl Outlet {
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
-    in_use: AtomicBool,
+    /// What the session is with, while it is the one in use.
+    in_use: Mutex<Option<Kind>>,
     /// Whether this session has handed over a picture already.
     video_started: AtomicBool,
     /// Whether it has handed over sound already.
@@ -342,14 +345,20 @@ impl SessionTap {
     pub fn new(outlet: Arc<Outlet>) -> Self {
         Self {
             outlet,
-            in_use: AtomicBool::new(false),
+            in_use: Mutex::new(None),
             video_started: AtomicBool::new(false),
             audio_started: AtomicBool::new(false),
         }
     }
 
-    pub fn set_in_use(&self, in_use: bool) {
-        self.in_use.store(in_use, Ordering::Relaxed);
+    /// Hands the media on from now on, as those of the session in use, which is with this `kind` of machine.
+    pub fn begin(&self, kind: Kind) {
+        *self.in_use.lock() = Some(kind);
+    }
+
+    /// Hands on nothing more.
+    pub fn end(&self) {
+        *self.in_use.lock() = None;
     }
 
     /// Whether a TV plays the stream, or is about to.
@@ -360,14 +369,15 @@ impl SessionTap {
 
 impl Tap for SessionTap {
     fn video(&self, unit: &EncodedFrame, contiguous: bool) {
-        if self.in_use.load(Ordering::Relaxed) {
+        let in_use = *self.in_use.lock();
+        if let Some(kind) = in_use {
             let follows = self.video_started.swap(true, Ordering::Relaxed);
-            self.outlet.video(unit, contiguous, follows);
+            self.outlet.video(unit, kind, contiguous, follows);
         }
     }
 
     fn audio(&self, packet: &EncodedAudio) {
-        if self.in_use.load(Ordering::Relaxed) {
+        if self.in_use.lock().is_some() {
             let follows = self.audio_started.swap(true, Ordering::Relaxed);
             self.outlet.audio(packet, follows);
         }
