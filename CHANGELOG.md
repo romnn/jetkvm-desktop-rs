@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **With a Cyrillic, Greek or other keyboard layout that has no V,** Ctrl+V waits for the text or picture that you just copied, as it does with a V. It could paste what was copied before. ([#381](https://github.com/romnn/jetkvm-desktop-rs/pull/381))
 - **Settings** says when the sound comes through the JetKVM instead of the direct connection. The other computer then has to play to the JetKVM's sound card to be heard. ([#379](https://github.com/romnn/jetkvm-desktop-rs/pull/379))
 - **Skipping in a recording is quick** when it was made over a direct connection. The player had to decode up to a minute of pictures first, and now it is about five seconds. ([#378](https://github.com/romnn/jetkvm-desktop-rs/pull/378))
 - **A TV with AirPlay or Google Cast plays on when only the bitrate changes.** With an NVIDIA card in the other computer, the picture on the TV could be gone for one to two seconds then. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
