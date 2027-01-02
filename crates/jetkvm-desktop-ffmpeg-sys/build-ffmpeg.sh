@@ -66,11 +66,11 @@ trap 'rm -rf "$work"' EXIT
 fetch() {
     # Without --retry-all-errors, curl gives up when the server resets the connection.
     curl -sSfL --retry 5 --retry-all-errors -o "$work/$2" "$1"
-    # A Mac has the one, and Linux and MSYS2 have the other.
-    if command -v sha256sum >/dev/null; then
-        echo "$3  $work/$2" | sha256sum -c --quiet
-    else
+    # Every Mac has the first, and the `sha256sum` of a newer one takes other options than that of Linux and MSYS2.
+    if command -v shasum >/dev/null; then
         echo "$3  $work/$2" | shasum -a 256 -c --quiet
+    else
+        echo "$3  $work/$2" | sha256sum -c --quiet
     fi
     tar -xf "$work/$2" -C "$work"
 }
