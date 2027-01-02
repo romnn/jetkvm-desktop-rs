@@ -332,6 +332,8 @@ Choose [another scaling]({{< ref "/docs/settings/picture.md#scaling" >}}), such 
 - **"The computer sends no audio"** can mean the other computer has no audio output connected.
   On a direct connection, sound can start when the output returns.
   On a JetKVM, turn the audio on under **Audio & Camera** on its web page.
+- **"Through the JetKVM, you hear only what the computer plays to the JetKVM's sound card":** the direct connection is not in use, and the other computer may still play to the output of OS Services.
+  Choose the JetKVM's sound card there, or [find out why the direct connection is missing]({{< ref "/docs/help/direct-messages.md#the-viewer-does-not-get-through" >}}).
 - **"Audio is silent" or "Audio is off for this connection":** the message goes on with the reason.
   Sound and microphone stay off when the viewer shows this computer.
 - **It plays on the wrong output:** choose the right one as the default of your system, and connect again.

@@ -1053,6 +1053,7 @@ impl App {
             &self.video_state,
             self.audio.status().as_ref(),
             self.muted,
+            self.target.route.direct.is_some() && self.connections.in_use == Some(Way::JetKvm),
             self.microphone.view(),
         )
     }

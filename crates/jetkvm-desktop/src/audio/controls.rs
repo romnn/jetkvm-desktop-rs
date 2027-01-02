@@ -41,11 +41,13 @@ pub struct Controls {
 }
 
 impl Controls {
+    /// Says what can be switched now, where `jetkvm_stands_in` for the direct connection that the user set up.
     pub fn new(
         playback: Playback,
         video: &VideoState,
         status: Option<&AudioStatus>,
         muted: bool,
+        jetkvm_stands_in: bool,
         voice: MicrophoneView<'_>,
     ) -> Self {
         let sound_denied = denied(
@@ -56,7 +58,7 @@ impl Controls {
         let (sound, sound_note) = match (sound_denied, status) {
             (Some(by), _) => (Control::Denied(by), None),
             (None, None) => (Control::Missing, None),
-            (None, Some(status)) => status.control(muted),
+            (None, Some(status)) => status.control(muted, jetkvm_stands_in),
         };
         let microphone = voice.control(playback, video);
         let microphone_note = match microphone {
@@ -150,7 +152,7 @@ impl Control {
 }
 
 impl AudioStatus {
-    fn control(&self, muted: bool) -> (Control, Option<String>) {
+    fn control(&self, muted: bool, jetkvm_stands_in: bool) -> (Control, Option<String>) {
         let note = match &self.output {
             Output::Off(reason) => {
                 return (
@@ -162,6 +164,11 @@ impl AudioStatus {
             // The target may start sending later, so the user can mute it now.
             Output::Ready if self.enabled == Some(false) && self.codec.is_none() => Some(
                 "The computer sends no audio. On a JetKVM, check Audio & Camera in the web interface."
+                    .into(),
+            ),
+            // A JetKVM sends nothing also while the computer is quiet, so nobody can tell that it plays elsewhere.
+            Output::Ready if jetkvm_stands_in => Some(
+                "Through the JetKVM, you hear only what the computer plays to the JetKVM's sound card."
                     .into(),
             ),
             Output::Ready => None,
@@ -188,14 +195,32 @@ mod tests {
             codec: None,
             output: Output::Ready,
         };
-        let (sound, note) = status.control(false);
+        let (sound, note) = status.control(false, false);
         assert_eq!(sound, Control::On(Change::Mute(true)));
         assert!(note.is_some());
         let muted = Control::Off(Change::Mute(false));
-        assert_eq!(status.control(true), (muted, note));
+        assert_eq!(status.control(true, false), (muted, note));
 
         status.codec = Some(AudioCodec::Opus);
-        assert_eq!(status.control(true), (muted, None));
+        assert_eq!(status.control(true, false), (muted, None));
+    }
+
+    /// Only who set up the direct way expects the sound of it, and another reason for the silence comes first.
+    #[test]
+    fn the_sound_switch_says_that_the_jetkvm_stands_in() {
+        let mut status = AudioStatus {
+            enabled: Some(true),
+            codec: None,
+            output: Output::Ready,
+        };
+        let note = |status: &AudioStatus, stands_in| {
+            let (_, note) = status.control(false, stands_in);
+            note.unwrap_or_default()
+        };
+        assert_eq!(note(&status, false), "");
+        assert!(note(&status, true).starts_with("Through the JetKVM"));
+        status.enabled = Some(false);
+        assert_eq!(note(&status, true), note(&status, false));
     }
 
     #[test]
@@ -217,7 +242,7 @@ mod tests {
             ..MicrophoneView::default()
         };
         let controls = |settings, video: &VideoState| {
-            Controls::new(settings, video, Some(&status), true, voice)
+            Controls::new(settings, video, Some(&status), true, false, voice)
         };
         let mut video = VideoState::default();
         let allowed = controls(playback, &video);
@@ -239,7 +264,14 @@ mod tests {
 
         video.guest_microphone_allowed = Some(false);
         video.before_sign_in = true;
-        let denied = Controls::new(playback, &video, None, false, MicrophoneView::default());
+        let denied = Controls::new(
+            playback,
+            &video,
+            None,
+            false,
+            false,
+            MicrophoneView::default(),
+        );
         assert_eq!(
             denied.restriction().as_deref(),
             Some("Sound and microphone off until sign-in.")
