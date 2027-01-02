@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, pos2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status as TvStatus, Tv, TvError};
+use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::{Progress, VideoRate};
@@ -412,6 +413,9 @@ pub fn snapshot(state: State, start: Instant) -> Snapshot {
         send_all_keys: false,
         hold_mouse: None,
         tv: tv::State::Off,
+        beep: SoundLag::default(),
+        sound_lag: None,
+        mute_on_tv: true,
         tv_failure: None,
         tvs_unforgotten: None,
         settings_unsaved: None,
@@ -520,6 +524,8 @@ pub fn with_tvs(normal: &Snapshot) -> Snapshot {
                 tv: tv("Living Room"),
                 stage: Stage::Connecting,
                 needs_h264: false,
+                has_sound: true,
+                is_test: false,
             }),
         }),
         ..normal.clone()
@@ -724,6 +730,13 @@ fn draw_the_side_window() -> eyre::Result<()> {
             playing.stage = Stage::Streaming;
         }
     });
+    let mut tests = on_tv(|status| {
+        if let Some(playing) = &mut status.playing {
+            playing.stage = Stage::Streaming;
+            playing.is_test = true;
+        }
+    });
+    tests.beep = SoundLag::from_millis(370)?;
     let looks = on_tv(|status| *status = TvStatus::default());
     let long = "The TV With a Name That Is Too Long for Its Row";
     let mut fails = on_tv(|status| status.playing = None);
@@ -777,6 +790,7 @@ fn draw_the_side_window() -> eyre::Result<()> {
             // The question opens the panel by itself.
             ("pin", &[][..], &with_tvs(&normal)),
             ("playing", &on_the_button, &plays),
+            ("test", &on_the_button, &tests),
             ("failed", &on_the_button, &fails),
             ("looking", &on_the_button, &looks),
         ] {

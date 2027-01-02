@@ -2,9 +2,15 @@
 //! `build-ffmpeg.sh` and bound by bindgen, for the Linux and Windows decoder of
 //! `jetkvm-desktop-video`.
 //!
-//! The crate is empty on other platforms, which decode without FFmpeg.
+//! With the feature `calibration` it also has `libavformat`, `libswscale` and `libswresample`, on macOS too, for the
+//! videos from which `jetkvm-desktop-cast-calibration` measures a TV.
+//! Otherwise the crate is empty on other platforms, which decode without FFmpeg.
 
-#![cfg(any(target_os = "linux", windows))]
+#![cfg(any(
+    target_os = "linux",
+    windows,
+    all(target_os = "macos", feature = "calibration")
+))]
 
 mod bindings {
     #![allow(

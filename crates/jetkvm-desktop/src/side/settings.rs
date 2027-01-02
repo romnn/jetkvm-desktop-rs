@@ -735,7 +735,7 @@ impl Field {
     }
 }
 
-fn switch(
+pub(super) fn switch(
     ui: &Ui,
     row: Rect,
     id: Id,

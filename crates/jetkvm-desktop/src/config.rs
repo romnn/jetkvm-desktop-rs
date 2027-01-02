@@ -12,13 +12,14 @@ use std::sync::Arc;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use etcetera::BaseStrategy as _;
+use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::pairing::PublicKey;
 use jetkvm_desktop_client::session::Cipher;
 use jetkvm_desktop_client::system_state::Broker;
 use jetkvm_desktop_client::video::{DirectVideo, Rates, Resolution};
 use jetkvm_desktop_video::Scaling;
-use serde::de::Error as _;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::task::block_in_place;
@@ -55,6 +56,8 @@ pub struct Settings {
     pub menu_bar_icon: Option<bool>,
     /// Whether the viewer starts unmuted.
     pub audio: Option<bool>,
+    /// Whether this computer is silent while a TV plays the stream.
+    pub mute_this_computer_on_tv: Option<bool>,
     /// Whether to receive sound, including for a TV.
     pub allow_sound: Option<bool>,
     /// Whether to offer the user's microphone.
@@ -163,18 +166,19 @@ impl VideoChoices {
     }
 }
 
-impl Settings {
-    /// Reads them from a `table` at this `place`, and adds the keys that this version does not know to `unknown`.
-    fn from_table(
-        table: Table,
-        place: Option<&str>,
-        unknown: &mut Vec<String>,
-    ) -> Result<Self, Error> {
-        serde_ignored::deserialize(Reading::from(DocumentMut::from(table)), |key| {
-            unknown.push(place.map_or_else(|| key.to_string(), |place| format!("{place}.{key}")));
-        })
-    }
+/// Reads settings from a `table` at this `place`, and adds the keys that this version does not know to
+/// `unknown`.
+fn read_table<T: DeserializeOwned>(
+    table: Table,
+    place: Option<&str>,
+    unknown: &mut Vec<String>,
+) -> Result<T, Error> {
+    serde_ignored::deserialize(Reading::from(DocumentMut::from(table)), |key| {
+        unknown.push(place.map_or_else(|| key.to_string(), |place| format!("{place}.{key}")));
+    })
+}
 
+impl Settings {
     /// Whether to open the Controls window when the viewer starts.
     pub fn open_at_launch(&self) -> bool {
         self.side_window.unwrap_or(true)
@@ -192,6 +196,9 @@ impl Settings {
             full_screen_bars: self.full_screen_bars.or(other.full_screen_bars),
             menu_bar_icon: self.menu_bar_icon.or(other.menu_bar_icon),
             audio: self.audio.or(other.audio),
+            mute_this_computer_on_tv: self
+                .mute_this_computer_on_tv
+                .or(other.mute_this_computer_on_tv),
             allow_sound: self.allow_sound.or(other.allow_sound),
             allow_microphone: self.allow_microphone.or(other.allow_microphone),
             software_decoding: self.software_decoding.or(other.software_decoding),
@@ -218,12 +225,44 @@ fn broker<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, 
     Ok(Some(address))
 }
 
+/// What the settings file says of a TV.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct TvSettings {
+    #[serde(deserialize_with = "sound_lag")]
+    sound_lag: SoundLag,
+}
+
+/// Reads how far a TV puts its sound behind its picture, checked here so that a mistake shows its line.
+fn sound_lag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SoundLag, D::Error> {
+    let millis = i16::deserialize(deserializer)?;
+    SoundLag::from_millis(millis).map_err(D::Error::custom)
+}
+
+/// How far the TV of this name puts its sound behind its picture, as the user saves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TvSoundLag {
+    pub tv: String,
+    pub sound_lag: SoundLag,
+}
+
+/// Returns the lines for the settings file that say so of the TV of this `name`, for a file that another program
+/// writes, such as a dotfile manager.
+pub fn sound_lag_lines(name: &str, sound_lag: SoundLag) -> String {
+    let name = toml_edit::Key::new(name);
+    indoc::formatdoc! {"
+        [tvs.{name}]
+        sound-lag = {sound_lag}"}
+}
+
 /// What the settings file says.
 #[derive(Debug, Default)]
 struct Contents {
     /// The settings for every JetKVM.
     settings: Settings,
     connections: BTreeMap<String, Connection>,
+    /// What it says of the TVs, by the name that each has in the list.
+    tvs: BTreeMap<String, TvSettings>,
     /// The keys that this version does not know, such as those of a newer one.
     unknown: Vec<String>,
 }
@@ -321,9 +360,23 @@ impl Contents {
                 connections.insert(name, connection);
             }
         }
+        let mut tvs = BTreeMap::new();
+        if let Some(tables) = root.remove("tvs") {
+            for (name, tv) in table("tvs", tables)? {
+                let place = format!("tvs.{name:?}");
+                let settings = table(&name, tv)
+                    .and_then(|table| read_table(table, Some(&place), &mut unknown))
+                    .map_err(|mut err| {
+                        err.add_key(place);
+                        err
+                    })?;
+                tvs.insert(name, settings);
+            }
+        }
         Ok(Self {
-            settings: Settings::from_table(root, None, &mut unknown)?,
+            settings: read_table(root, None, &mut unknown)?,
             connections,
+            tvs,
             unknown,
         })
     }
@@ -439,7 +492,7 @@ impl Connection {
         };
         Ok(Self {
             leads_to,
-            settings: Settings::from_table(table, Some(place), unknown)?,
+            settings: read_table(table, Some(place), unknown)?,
         })
     }
 }
@@ -751,6 +804,12 @@ impl Config {
 
     pub fn command_line(&self) -> &Settings {
         &self.command_line
+    }
+
+    /// How far the TV of this `name` puts its sound behind its picture, which is nothing unless the file says so.
+    pub fn sound_lag(&self, name: &str) -> SoundLag {
+        let tv = self.contents.tvs.get(name);
+        tv.map(|tv| tv.sound_lag).unwrap_or_default()
     }
 
     /// Clearing a connection's broker restores the one for every connection.
@@ -1427,6 +1486,8 @@ pub struct Writer {
 pub struct Edits {
     pub settings: Settings,
     pub address: Option<DeviceAddress>,
+    /// The sound lag of each TV by its name.
+    pub sound_lags: BTreeMap<String, SoundLag>,
     /// Keys to set or clear (`None`) in each video settings table.
     pub video: BTreeMap<(Way, &'static str), Option<toml_edit::Value>>,
 }
@@ -1525,6 +1586,9 @@ impl Writer {
                 let previous = unsaved.swap_remove(at).edits;
                 edits.settings = edits.settings.or(previous.settings);
                 edits.address = edits.address.or(previous.address);
+                for (tv, sound_lag) in previous.sound_lags {
+                    edits.sound_lags.entry(tv).or_insert(sound_lag);
+                }
                 for (key, value) in previous.video {
                     edits.video.entry(key).or_insert(value);
                 }
@@ -1586,6 +1650,9 @@ impl Place {
             None => String::new(),
         };
         let mut document: DocumentMut = text.parse().wrap_err("the file has a mistake")?;
+        for (tv, sound_lag) in &edits.sound_lags {
+            apply_sound_lag(&mut document, tv, *sound_lag)?;
+        }
         let destination = match &self.connection {
             Some(entry) => {
                 let now = Contents::parse(&text).wrap_err("the file has a mistake")?;
@@ -1659,6 +1726,33 @@ impl Place {
         }
         Ok(())
     }
+}
+
+/// Sets the sound lag of the TV with this `name`, which belongs to no connection, and keeps the comment behind it.
+fn apply_sound_lag(
+    document: &mut DocumentMut,
+    name: &str,
+    sound_lag: SoundLag,
+) -> eyre::Result<()> {
+    const KEY: &str = "sound-lag";
+    let mut tvs = Table::new();
+    // Only the tables in it get a line of their own.
+    tvs.set_implicit(true);
+    let tv = document
+        .entry("tvs")
+        .or_insert(Item::Table(tvs))
+        .as_table_like_mut()
+        .ok_or_eyre("`tvs` is not a table")?
+        .entry(name)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .ok_or_eyre("the TV is not a table")?;
+    let mut value = toml_edit::Value::from(i64::from(sound_lag.millis()));
+    if let Some(old) = tv.get(KEY).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    tv.insert(KEY, Item::Value(value));
+    Ok(())
 }
 
 /// Preserves comments on updated or removed keys in a video settings table.
@@ -2742,6 +2836,14 @@ mod tests {
                 "not a public key",
             ),
             (
+                indoc! {r#"
+                    [tvs."Living Room"]
+                    sound-lag = 800
+                "#},
+                2,
+                "expected a number of milliseconds from -500 to 500",
+            ),
+            (
                 indoc! {"
                     [connections.office]
                     direct = []
@@ -2819,6 +2921,94 @@ mod tests {
                 eq("someday"),
                 eq("connections.office.smell")
             ]
+        );
+        Ok(())
+    }
+
+    /// A TV has what the file says of its name, which can have anything in it, and nothing of its own
+    /// otherwise.
+    #[gtest]
+    fn a_tv_has_the_sound_lag_of_its_name() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let text = indoc! {r#"
+            scaling = "area"
+
+            [tvs."[LG] webOS TV"]
+            sound-lag = 370
+
+            [tvs.Kitchen]
+            sound-lag = -40
+            smell = 3
+        "#};
+        let config = Config::for_test(text, data.path())?;
+        let lag = |name| config.sound_lag(name);
+        expect_that!(lag("[LG] webOS TV"), eq(SoundLag::from_millis(370)?));
+        expect_that!(lag("Kitchen"), eq(SoundLag::from_millis(-40)?));
+        expect_that!(lag("Bedroom"), eq(SoundLag::default()));
+        expect_that!(
+            config.contents.unknown,
+            elements_are![eq(r#"tvs."Kitchen".smell"#)]
+        );
+        Ok(())
+    }
+
+    /// The lines that the test shows say the same once they are in the file, whatever the TV is called.
+    #[gtest]
+    fn the_lines_of_the_test_are_read_back() -> eyre::Result<()> {
+        let data = tempfile::tempdir()?;
+        let lag = SoundLag::from_millis(-120)?;
+        for name in ["[LG] webOS TV", r#"Ann's "big" \ TV"#, "Küche"] {
+            let config = Config::for_test(&sound_lag_lines(name, lag), data.path())?;
+            expect_that!(config.sound_lag(name), eq(lag), "{name}");
+        }
+        Ok(())
+    }
+
+    /// The sound lag of a TV is saved for every connection, in the table of the TV if there is one, and the rest of
+    /// the file stays as it is.
+    #[gtest]
+    fn the_sound_lag_of_a_tv_is_saved() -> eyre::Result<()> {
+        let before = indoc! {r#"
+            scaling = "area" # mine
+
+            # As filmed
+            [tvs."[LG] webOS TV"]
+            sound-lag = 370 # ms
+
+            [connections.office]
+            direct = "office"
+        "#};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, before)?;
+        let place = Place {
+            path: path.clone(),
+            connection: None,
+        };
+        let save = |tv: &str, millis| -> eyre::Result<String> {
+            let edits = Edits {
+                sound_lags: BTreeMap::from([(tv.into(), SoundLag::from_millis(millis)?)]),
+                ..Edits::default()
+            };
+            place.write(&edits)?;
+            Ok(std::fs::read_to_string(&path)?)
+        };
+        expect_that!(
+            save("[LG] webOS TV", 390)?,
+            eq(before.replace("370 # ms", "390 # ms").as_str())
+        );
+        let after = save("Kitchen", -40)?;
+        expect_that!(
+            after,
+            contains_substring(indoc! {"
+                [tvs.Kitchen]
+                sound-lag = -40
+            "})
+        );
+        let config = Config::for_test(&after, directory.path())?;
+        expect_that!(
+            config.sound_lag("[LG] webOS TV"),
+            eq(SoundLag::from_millis(390)?)
         );
         Ok(())
     }

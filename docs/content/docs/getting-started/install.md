@@ -108,6 +108,9 @@ cargo install --locked --git https://github.com/romnn/jetkvm-desktop-rs jetkvm-d
 On Linux and Windows, this also compiles the FFmpeg that the viewer links, from pinned sources that it downloads.
 That takes a few minutes more.
 
+The releases can also [measure the sound of a TV from a video]({{< ref "/docs/use/tv.md#measure-it-with-a-phone" >}}).
+For that, add `--features calibration` to the command, and on macOS run `brew install pkgconf` first.
+
 ## Next
 
 - **[Connect directly]({{< ref "/docs/direct" >}})** to Linux, a Mac or Windows 11, over Tailscale or your home network

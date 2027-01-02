@@ -6,9 +6,10 @@ use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre;
 use jetkvm_desktop_cast::{
-    Cast, Codec, Event, Failure, Feed, Options, Picture, PinRequest, Playing, Sound, Stage, Status,
-    Tv as Device,
+    Cast, Codec, Event, Failure, Feed, Options, Picture, PinRequest, Playing, Show, Sound, Stage,
+    Status, Tv as Device,
 };
+use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::audio::EncodedAudio;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
@@ -47,10 +48,20 @@ impl State {
         }
     }
 
+    /// Whether the search has found this TV, which plays without an app then.
+    pub fn finds(&self, tv: &Device) -> bool {
+        matches!(self, Self::On(status) if status.found.contains(tv))
+    }
+
     /// Whether a TV plays the stream.
     pub fn plays(&self) -> bool {
         self.playing()
             .is_some_and(|playing| playing.stage == Stage::Streaming)
+    }
+
+    /// Whether the sound comes from a TV.
+    pub fn has_sound(&self) -> bool {
+        self.playing().is_some_and(|playing| playing.has_sound)
     }
 }
 
@@ -79,6 +90,8 @@ pub struct Tv {
     unforgotten: Option<String>,
     /// Whether the TV that plays needs H.264.
     needs_h264: watch::Sender<bool>,
+    /// How much sooner than its flash the test sends each beep.
+    beep: watch::Sender<SoundLag>,
     window: WindowProxy,
 }
 
@@ -94,6 +107,7 @@ impl Tv {
             news: Arc::default(),
             unforgotten: None,
             needs_h264: watch::Sender::new(false),
+            beep: watch::Sender::default(),
             window,
         }
     }
@@ -189,7 +203,8 @@ impl Tv {
                 // Another attempt began, whichever way.
                 self.failure = None;
             }
-            self.outlet.watched.send_replace(playing.is_some());
+            let shows_stream = playing.is_some_and(|playing| !playing.is_test);
+            self.outlet.watched.send_replace(shows_stream);
             let needed = playing.is_some_and(|playing| playing.needs_h264);
             self.needs_h264.send_replace(needed);
             self.state = state;
@@ -206,10 +221,29 @@ impl Tv {
         self.unforgotten = outcome.err();
     }
 
-    pub fn play(&self, tv: Device) {
+    /// Plays the stream on `tv`, which puts its sound as far behind its picture.
+    pub fn play(&self, tv: Device, sound_lag: SoundLag) {
         if let Some(cast) = &self.cast {
-            cast.play(tv);
+            cast.play(tv, Show::Stream { sound_lag });
         }
+    }
+
+    /// Plays the test on `tv`, which begins with the `sound_lag` that it is known to have.
+    pub fn test(&self, tv: Device, sound_lag: SoundLag) {
+        self.beep.send_replace(sound_lag);
+        if let Some(cast) = &self.cast {
+            let sound_lag = self.beep.subscribe();
+            cast.play(tv, Show::Test { sound_lag });
+        }
+    }
+
+    /// How much sooner than its flash the test sends each beep.
+    pub fn beep(&self) -> SoundLag {
+        *self.beep.borrow()
+    }
+
+    pub fn move_beep(&self, sound_lag: SoundLag) {
+        self.beep.send_replace(sound_lag);
     }
 
     pub fn stop(&self) {
@@ -371,11 +405,7 @@ impl Decoding {
         let own = codec.sample_rate();
         let Some(rate) = rate.filter(|&rate| rate != own) else {
             let samples = frames.into_iter().map(mono).collect();
-            return Sound {
-                samples,
-                rate: own,
-                received: packet.received,
-            };
+            return Sound { samples, rate: own };
         };
         let rates = Rates {
             codec: own,
@@ -384,7 +414,6 @@ impl Decoding {
         Sound {
             samples: self.resample(&frames, rates),
             rate,
-            received: packet.received,
         }
     }
 

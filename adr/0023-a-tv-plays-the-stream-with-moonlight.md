@@ -23,6 +23,8 @@ Android.
 **`jetkvm-desktop-cast` speaks Moonlight's protocol as the computer it plays from.**
 It takes encoded pictures and packets of sound, and knows no window, UI, decoder or JetKVM protocol,
 which `depfence.toml` enforces.
+It plays the sound calibration of [ADR 93](0093-the-sound-of-a-tv-matches-its-picture-by-one-number.md), whose crate
+also reads videos with FFmpeg, and uses nothing of that part itself.
 The app connects it to the sessions, in `tv.rs`, and to the side window.
 
 - **The pictures are passed on as they are**, without decoding and encoding them again.

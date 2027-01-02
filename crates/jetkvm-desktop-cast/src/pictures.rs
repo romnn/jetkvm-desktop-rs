@@ -52,10 +52,10 @@ impl Pictures {
         }
     }
 
-    /// Returns the newest H.264 sequence parameter set, which describes the pictures.
-    pub(crate) fn h264_format(&self) -> Option<&[u8]> {
+    /// Whether there is an H.264 sequence parameter set, which describes the pictures.
+    pub(crate) fn has_h264_format(&self) -> bool {
         let ParameterSets(sets) = &self.sets;
-        sets.get(&7).map(Vec::as_slice)
+        sets.contains_key(&7)
     }
 
     /// Returns the keyframe with `slices` behind the newest parameter sets.

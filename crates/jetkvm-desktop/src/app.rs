@@ -4,7 +4,7 @@
 //! The picture gets the keyboard except for local shortcuts and Ctrl+Escape to leave full screen.
 //! The target hears of the release of each key whose press it got, as long as the session lasts.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use jetkvm_desktop_cast::Failure;
+use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::display;
 use jetkvm_desktop_client::hid::{AbsoluteCoordinate, ClientMessage, MouseButtons};
@@ -206,8 +207,14 @@ pub struct App {
     /// How media plays; whether video may be decoded in hardware decides the graphics
     /// device too.
     playback: Playback,
-    /// Whether the user muted the audio, across sessions; the player reads it.
-    muted: Arc<AtomicBool>,
+    /// Whether the user muted the audio, across sessions.
+    muted: bool,
+    /// Whether this computer is silent while a TV plays the stream.
+    mute_on_tv: bool,
+    /// The sound lags of TVs that the user saved since the settings were read, by the name of the TV.
+    sound_lags: BTreeMap<String, SoundLag>,
+    /// Whether this computer is silent now, for either reason; the player reads it.
+    silent: Arc<AtomicBool>,
     /// How the video is scaled to the window.
     scaling: Scaling,
     full_screen_bars: bars::Theme,
@@ -592,6 +599,7 @@ impl App {
             state_source,
             playback,
             muted,
+            mute_on_tv,
             scaling,
             full_screen_bars,
             cipher,
@@ -668,7 +676,10 @@ impl App {
             hud: hud.then(|| Hud::new(state_source.login_ignored)),
             broker: Some(state_source.broker),
             playback,
-            muted: Arc::new(AtomicBool::new(muted)),
+            muted,
+            mute_on_tv,
+            sound_lags: BTreeMap::new(),
+            silent: Arc::new(AtomicBool::new(muted)),
             scaling,
             full_screen_bars,
             cipher,
@@ -722,6 +733,24 @@ impl App {
         self.history.push(now, Values::default());
     }
 
+    /// How far the TV of this `name` puts its sound behind its picture, by what the user saved last.
+    fn sound_lag(&self, name: &str) -> SoundLag {
+        let saved = self.sound_lags.get(name).copied();
+        saved.unwrap_or_else(|| self.config.sound_lag(name))
+    }
+
+    fn sound_lag_of_playing(&self) -> Option<SoundLag> {
+        let playing = self.tv.state().playing()?;
+        Some(self.sound_lag(&playing.tv.name))
+    }
+
+    /// Tells the player whether this computer is silent now.
+    fn update_silence(&self) {
+        let tv_has_sound = self.mute_on_tv && self.tv.state().has_sound();
+        self.silent
+            .store(self.muted || tv_has_sound, Ordering::Relaxed);
+    }
+
     pub fn change_audio(&mut self, event_loop: &ActiveEventLoop, change: Change) {
         // The session or its controls may have changed since the user clicked.
         if !self.audio_controls().offers(change) {
@@ -729,7 +758,8 @@ impl App {
         }
         match change {
             Change::Mute(muted) => {
-                self.muted.store(muted, Ordering::Relaxed);
+                self.muted = muted;
+                self.update_silence();
                 let mut edits = Edits::default();
                 edits.settings.audio = Some(!muted);
                 self.save(edits);
@@ -1022,7 +1052,7 @@ impl App {
             self.playback,
             &self.video_state,
             self.audio.status().as_ref(),
-            self.muted.load(Ordering::Relaxed),
+            self.muted,
             self.microphone.view(),
         )
     }
@@ -1120,6 +1150,9 @@ impl App {
             send_all_keys: self.send_all_keys,
             hold_mouse: self.can_move_relatively().then_some(self.hold.manual),
             tv: self.tv.state().clone(),
+            beep: self.tv.beep(),
+            sound_lag: self.sound_lag_of_playing(),
+            mute_on_tv: self.mute_on_tv,
             tv_failure: self.tv.failure().cloned(),
             tvs_unforgotten: self.tv.unforgotten().map(ToOwned::to_owned),
             settings_unsaved: self.saving.problem().cloned(),
@@ -2399,6 +2432,15 @@ impl App {
                 self.send_all_keys = on;
                 settings.send_all_keys = Some(on);
             }
+            Setting::SoundLag(change) => {
+                self.sound_lags.insert(change.tv.clone(), change.sound_lag);
+                edits.sound_lags.insert(change.tv, change.sound_lag);
+            }
+            Setting::MuteOnTv(on) => {
+                self.mute_on_tv = on;
+                self.update_silence();
+                settings.mute_this_computer_on_tv = Some(on);
+            }
             Setting::AlwaysOnTop(on) => {
                 self.side_on_top = on;
                 self.keep_side_on_top();
@@ -2564,7 +2606,15 @@ impl App {
             }
             Action::LookForTvs(looks) => self.tv.look(looks),
             Action::EnterPin { request, pin } => self.tv.enter_pin(request, pin),
-            Action::PlayOnTv(tv) => self.tv.play(tv),
+            Action::PlayOnTv(tv) => {
+                let sound_lag = self.sound_lag(&tv.name);
+                self.tv.play(tv, sound_lag);
+            }
+            Action::TestTv(tv) => {
+                let sound_lag = self.sound_lag(&tv.name);
+                self.tv.test(tv, sound_lag);
+            }
+            Action::MoveBeep(sound_lag) => self.tv.move_beep(sound_lag),
             Action::StopTv => self.tv.stop(),
             Action::ForgetTvs => self.tv.forget_tvs(),
             Action::Prefer(preference) => {
@@ -3318,7 +3368,7 @@ impl App {
                 cipher: self.cipher,
                 silence_limit: SILENCE_LIMIT,
                 broker,
-                audio: self.playback.allow_sound.then(|| Arc::clone(&self.muted)),
+                audio: self.playback.allow_sound.then(|| Arc::clone(&self.silent)),
                 microphone: self.playback.allow_microphone,
                 tv: self.tv.link(),
             };
@@ -3468,9 +3518,10 @@ impl App {
                 }
             }
             UserEvent::TvsForgotten(outcome) => self.tv.on_forgotten(outcome),
-            // Neither of the TV's two changes the viewer.
+            // It says nothing over the picture.
             UserEvent::TvNews => {
                 self.tv.take_news();
+                self.update_silence();
                 self.share_clipboard();
                 return self.update_side();
             }

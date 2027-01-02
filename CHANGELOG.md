@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A TV with AirPlay or Google Cast plays on when only the bitrate changes.** With an NVIDIA card in the other computer, the picture on the TV could be gone for one to two seconds then. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
+- **The sound on such a TV stays close to the picture.** A hiccup of the connection could make it later for good, by as much as the hiccup lasted. Now some of the sound may be missing instead. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
+- **This computer is silent while a TV plays.** Turn **Mute this computer** off in the list of the TVs to hear the sound on both, which is `mute-this-computer-on-tv = false` in the settings file. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
+- **Match the sound of a TV to its picture.** Some TVs play it later, such as an LG TV by more than a third of a second. **Sound calibration** in the list of the TVs flashes and beeps on the TV and finds out by how much, and **Save** keeps that for this TV. `jetkvm-desktop measure-tv` can read it from a video of the TV too. It is `sound-lag` below `[tvs."NAME"]` in the settings file, for a TV with AirPlay or Google Cast. ([#377](https://github.com/romnn/jetkvm-desktop-rs/pull/377))
+
 ## v1.2.1
 
 - **Record a screencast.** `jetkvm-desktop --record demo.mkv` records the other computer's picture as it arrives, and its sound, until you leave the viewer. `--include-microphone` adds your voice in a track of its own, which the other computer does not hear, and `--include-microphone="Desk Mic"` takes another microphone than the default one. When the picture's size or codec changes, the recording goes on in `demo-2.mkv`. ([#372](https://github.com/romnn/jetkvm-desktop-rs/pull/372))

@@ -10,6 +10,10 @@ repository.workspace = true
 publish = false
 links = "ffmpeg"
 
+[features]
+# Also opens the videos that people make, to calibrate a TV from one, and not only streams of H.264 and H.265.
+calibration = []
+
 [lints]
 workspace = true
 

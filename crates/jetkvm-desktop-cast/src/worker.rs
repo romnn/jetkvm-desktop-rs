@@ -9,10 +9,10 @@ use tokio::sync::mpsc;
 use crate::claim::Claim;
 use crate::pictures::Pictures;
 use crate::playback::{self, Order};
-use crate::receivers::{Found, Pairings, Receivers};
+use crate::receivers::{Found, Pairings, Receiver, Receivers};
 use crate::report::Report;
 use crate::sounds::Sounds;
-use crate::{Command, Event, moonlight};
+use crate::{Command, Event, Show, moonlight};
 
 pub(crate) struct Worker<P> {
     /// The name the TVs show.
@@ -45,7 +45,7 @@ impl<P> Worker<P> {
                     (self.events)(Event::Forgot(forgotten));
                 }
                 // Nothing is there for them while nobody looks.
-                Command::EnterPin { .. } | Command::Play(_) | Command::Stop => continue,
+                Command::EnterPin { .. } | Command::Play { .. } | Command::Stop => continue,
             }
             self.pairings.end_accesses();
             self.claim.release();
@@ -123,6 +123,8 @@ async fn follow(
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
     let mut looks = true;
+    // The TV that was picked last.
+    let mut current: Option<Receiver> = None;
     loop {
         let command = tokio::select! {
             // First, so that a TV the user picked just before is not left out.
@@ -135,14 +137,18 @@ async fn follow(
                 report.enter_pin(request, pin);
                 continue;
             }
-            Some(Command::Play(tv)) => {
-                let Some(receiver) = found.get(&tv) else {
+            Some(Command::Play { tv, show }) => {
+                // The one that plays may have left the list meanwhile.
+                let known = current.clone().filter(|current| current.tv == tv);
+                let Some(mut receiver) = found.get(&tv).or(known) else {
                     // It left the list just before the user picked it, which ends no stream.
                     tracing::debug!(tv = tv.name, "the TV to play on is not there any more");
                     continue;
                 };
                 // From here on, so that nothing takes it for idle until the stream begins.
-                report.connect(&tv);
+                report.connect(&tv, matches!(show, Show::Test { .. }));
+                receiver.show = show;
+                current = Some(receiver.clone());
                 Order::Found(receiver)
             }
             Some(Command::Stop) => Order::Stop,
@@ -167,6 +173,15 @@ mod tests {
     use super::*;
     use crate::Tv;
     use googletest::prelude::*;
+    use jetkvm_desktop_cast_calibration::SoundLag;
+
+    fn play(tv: Tv) -> Command {
+        let sound_lag = SoundLag::default();
+        Command::Play {
+            tv,
+            show: Show::Stream { sound_lag },
+        }
+    }
 
     /// A TV that is not on the list is not played on, and picking it ends nothing that plays.
     #[tokio::test]
@@ -180,7 +195,7 @@ mod tests {
             id: "Kitchen._airplay._tcp.local".into(),
             name: "Kitchen".into(),
         };
-        commands.send(Command::Play(gone)).or_fail()?;
+        commands.send(play(gone)).or_fail()?;
         commands.send(Command::Stop).or_fail()?;
         commands.send(Command::ForgetTvs).or_fail()?;
 
@@ -205,7 +220,7 @@ mod tests {
         let tv = found.add_for_test("Kitchen");
         let (orders, mut ordered) = mpsc::unbounded_channel();
         let (commands, mut received) = mpsc::unbounded_channel();
-        commands.send(Command::Play(tv)).or_fail()?;
+        commands.send(play(tv)).or_fail()?;
         commands.send(Command::Look(false)).or_fail()?;
 
         let mut following = std::pin::pin!(follow(&report, &found, orders, &mut received));

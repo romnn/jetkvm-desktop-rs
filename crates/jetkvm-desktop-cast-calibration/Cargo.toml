@@ -1,0 +1,29 @@
+[package]
+name = "jetkvm-desktop-cast-calibration"
+description = "Measures how far a TV puts its sound behind its picture, with a test that it plays"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The test also shows QR codes with its time, and a video of the TV says how late the sound is.
+calibration = ["dep:crossbeam-channel", "dep:jetkvm-desktop-ffmpeg-sys", "dep:qrcode", "dep:rqrr", "dep:tracing"]
+
+[dependencies]
+crossbeam-channel = { version = "0.5.17", optional = true }
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
+jetkvm-desktop-ffmpeg-sys = { workspace = true, features = ["calibration"], optional = true }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"], optional = true }
+rqrr = { version = "0.11.0", default-features = false, optional = true }
+thiserror = "2.0.21"
+tracing = { version = "0.1.44", optional = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+googletest = "0.14.4"

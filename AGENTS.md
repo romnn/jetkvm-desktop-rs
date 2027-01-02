@@ -11,6 +11,8 @@ It has these crates, each named with the `jetkvm-desktop` prefix:
   setting it, as OS Services builds this crate too.
 - `crates/jetkvm-desktop-video`: hardware decoding per platform, and drawing frames with wgpu.
 - `crates/jetkvm-desktop-cast`: streaming to a TV, through Moonlight, AirPlay or Google Cast.
+- `crates/jetkvm-desktop-cast-calibration`: the test that says how late the sound of a TV is, and with the feature
+  `calibration`, reading that from a video of the TV.
 - `crates/jetkvm-desktop-ffmpeg-sys`: the static FFmpeg that the Linux and Windows decoder links,
   built from a pinned recipe, and its bindings.
 - `crates/jetkvm-desktop`: the viewer, its input and the side window, the only crate that knows winit

@@ -27,6 +27,8 @@ builds:
           - --release
           - --locked
           - --package=jetkvm-desktop
+          # Reads videos of a TV to measure its sound, which is off for other builds (ADR 93).
+          - --features=calibration
 
 archives:
     - id: *bin
@@ -78,5 +80,5 @@ homebrew_casks:
 release:
     draft: false
     extra_files:
-        # The FFmpeg source the Linux and Windows binaries were built from, as its licence asks.
+        # The FFmpeg source the binaries were built from, as its licence asks.
         - glob: target/ffmpeg/release/x86_64-unknown-linux-gnu/*/ffmpeg-*.tar.xz

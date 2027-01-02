@@ -13,8 +13,8 @@ reason = "the video crate decodes and draws frames and knows no window toolkit, 
 
 [[tool.cargo.forbid]]
 root = "jetkvm-desktop-cast"
-crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-client", "jetkvm-desktop-video", "jetkvm-desktop-ffmpeg-sys", "str0m"]
-reason = "the cast crate streams to TVs and knows no window, renderer, decoder, UI or JetKVM"
+crates = ["winit", "wgpu", "egui", "egui-*", "jetkvm-desktop-client", "jetkvm-desktop-video", "str0m"]
+reason = "the cast crate streams to TVs and knows no window, renderer, decoder, UI or JetKVM; FFmpeg is below it only through the calibration, which reads videos"
 
 [[tool.cargo.forbid]]
 root = "jetkvm-desktop-device"
@@ -43,8 +43,8 @@ reason = "only the app crate knows the UI library"
 
 [[tool.cargo.restrict]]
 crate = "jetkvm-desktop-ffmpeg-sys"
-only = ["jetkvm-desktop-video"]
-reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module"
+only = ["jetkvm-desktop-video", "jetkvm-desktop-cast-calibration"]
+reason = "FFmpeg's unsafe interface stays inside the video crate's decoder module and what reads the video of a TV"
 
 [[tool.cargo.restrict]]
 crate = "objc2-core-media"

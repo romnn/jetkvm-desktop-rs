@@ -30,6 +30,7 @@ maximal_features = true
 [workspace.dependencies]
 jetkvm-desktop-cast = { path = "crates/jetkvm-desktop-cast" }
 jetkvm-desktop-client = { path = "crates/jetkvm-desktop-client" }
+jetkvm-desktop-cast-calibration = { path = "crates/jetkvm-desktop-cast-calibration" }
 jetkvm-desktop-clipboard = { path = "crates/jetkvm-desktop-clipboard" }
 jetkvm-desktop-device = { path = "crates/jetkvm-desktop-device" }
 jetkvm-desktop-offscreen = { path = "crates/jetkvm-desktop-offscreen" }

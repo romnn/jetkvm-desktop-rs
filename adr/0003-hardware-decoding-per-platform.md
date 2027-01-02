@@ -52,7 +52,7 @@ Only the modules that wrap FFmpeg, VideoToolbox, CoreVideo, Media Foundation or 
 
 ## Consequences
 
-- macOS ships without FFmpeg.
+- macOS decodes without FFmpeg.
   The colour description comes from the format description VideoToolbox builds from the parameter sets, which every macOS release since 10.7 provides.
 - HEVC on Windows needs Microsoft's HEVC Video Extensions from the Microsoft Store.
   Without them, or on a GPU that cannot decode the stream through DXVA, decoding fails with an error that names the codec; there is no fallback.

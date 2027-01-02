@@ -54,7 +54,7 @@ pub(crate) async fn play<P>(
         id: launch.tv.to_string(),
         name: launch.tv.to_string(),
     };
-    report.connect(&tv);
+    report.connect(&tv, false);
     let mut control = Channel::new(stream.bind(CONTROL_PORT).await?, launch)?;
     let video = Port::open(&stream, VIDEO_PORT, launch.video_ping).await?;
     let audio = Port::open(&stream, AUDIO_PORT, launch.audio_ping).await?;
@@ -68,6 +68,8 @@ pub(crate) async fn play<P>(
                 tv,
                 stage: Stage::Streaming,
                 needs_h264: false,
+                has_sound: true,
+                is_test: false,
             };
             report.change(|status| status.playing = Some(playing));
             control.listen(&refresh).await;

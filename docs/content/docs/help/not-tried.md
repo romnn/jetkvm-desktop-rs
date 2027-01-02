@@ -55,7 +55,7 @@ If you do, say how it went, also when it works: in an issue [of the viewer](http
 
 ## A TV
 
-- **The viewer's own picture on a TV.**
-  A test clip has played on an Apple TV, in its Moonlight app.
-- **AirPlay and Google Cast with a TV.**
+- **The viewer's own picture in the Moonlight app of a TV.**
+  A test clip has played there on an Apple TV.
+- **AirPlay with another TV than one from LG,** and Google Cast with any.
   [Stream to a TV]({{< ref "/docs/use/tv.md" >}}) says what they were tried with.
