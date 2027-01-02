@@ -241,9 +241,9 @@ pub struct SessionOptions {
 /// decoder or the player, so it must return at once.
 /// What those two queues drop still arrives here.
 pub trait Tap: std::fmt::Debug + Send + Sync {
-    /// Takes an access unit; `contiguous` tells whether it follows on the last one, without a
-    /// loss on the network or a new session in between.
-    fn video(&self, unit: &EncodedFrame, contiguous: bool);
+    /// Takes an access unit from a machine of this `kind`; `contiguous` tells whether it follows on the
+    /// last one, without a loss on the network or a new session in between.
+    fn video(&self, unit: &EncodedFrame, kind: Kind, contiguous: bool);
 
     /// Takes an audio packet, which is contiguous in the same sense.
     fn audio(&self, packet: &EncodedAudio);
@@ -1607,7 +1607,7 @@ impl Peer {
             Err(TrySendError::Disconnected(_)) => {}
         }
         if let (Some(tap), Some(frame)) = (&self.tap, for_tap) {
-            tap.video(&frame, media.contiguous && self.tapped);
+            tap.video(&frame, self.kind, media.contiguous && self.tapped);
             self.tapped = true;
         }
     }

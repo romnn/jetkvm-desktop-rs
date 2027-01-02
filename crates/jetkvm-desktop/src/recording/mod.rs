@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{self, WrapErr as _};
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TrySendError};
 use jetkvm_desktop_client::audio::{AudioCodec, EncodedAudio};
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::microphone::GAP;
 use jetkvm_desktop_client::session::{EncodedFrame, KEYFRAME_RETRY};
 use jetkvm_desktop_video::decode::Pictures;
@@ -34,8 +35,11 @@ use crate::pipeline::video_codec;
 /// three seconds with a microphone, and more without one.
 const QUEUE: usize = 1024;
 
-/// How long the pictures go on without a keyframe, to which players jump.
-const KEYFRAMES: Duration = Duration::from_secs(60);
+/// How long the pictures of OS Services go on without a keyframe, to which players jump.
+const KEYFRAMES: Duration = Duration::from_secs(5);
+
+/// The same through a JetKVM, which sends one every ten seconds by itself and holds up the picture when it is asked.
+const JETKVM_KEYFRAMES: Duration = Duration::from_secs(60);
 
 /// How long a stream of sound may break off and still go on by its own clock.
 const BREAK: Duration = Duration::from_secs(1);
@@ -129,11 +133,11 @@ impl std::fmt::Debug for Feed {
 }
 
 impl Feed {
-    /// Hands over the next picture, or loses it while the disk is behind; never waits.
+    /// Hands over the next picture from this `kind` of machine, or loses it while the disk is behind; never waits.
     ///
     /// It is `contiguous` if none is missing before it, and `follows` if its session handed over another one
     /// before.
-    pub fn picture(&self, frame: &EncodedFrame, contiguous: bool, follows: bool) {
+    pub fn picture(&self, frame: &EncodedFrame, kind: Kind, contiguous: bool, follows: bool) {
         let mut progress = self.progress.lock();
         let gap = match (follows, contiguous) {
             (false, _) => Gap::Session,
@@ -154,7 +158,7 @@ impl Feed {
             // The recording broke off.
             Err(TrySendError::Disconnected(_)) => return,
         }
-        if progress.keyframes.are_due(frame, follows) {
+        if progress.keyframes.are_due(frame, kind, follows) {
             (self.tell)(News::KeyframeWanted);
         }
     }
@@ -187,7 +191,7 @@ struct Keyframes {
 impl Keyframes {
     /// Notes a picture, and returns whether to ask for a keyframe now: when the session has sent none yet, or
     /// none for a while.
-    fn are_due(&mut self, frame: &EncodedFrame, follows: bool) -> bool {
+    fn are_due(&mut self, frame: &EncodedFrame, kind: Kind, follows: bool) -> bool {
         let now = frame.received;
         let is_past = |time: Option<Instant>, pause| {
             time.is_none_or(|time| now.saturating_duration_since(time) >= pause)
@@ -199,8 +203,12 @@ impl Keyframes {
             self.last = Some(now);
             self.asked = None;
         }
+        let pause = match kind {
+            Kind::Computer => KEYFRAMES,
+            Kind::JetKvm => JETKVM_KEYFRAMES,
+        };
         // One that was asked for is on its way for as long as the decoder gives it.
-        let is_due = is_past(self.last, KEYFRAMES) && is_past(self.asked, KEYFRAME_RETRY);
+        let is_due = is_past(self.last, pause) && is_past(self.asked, KEYFRAME_RETRY);
         if is_due {
             self.asked = Some(now);
         }

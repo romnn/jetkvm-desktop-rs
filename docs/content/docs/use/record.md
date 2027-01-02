@@ -80,7 +80,7 @@ If it is H.265, editors from Apple need one more option:
 ffmpeg -i demo.mkv -map 0 -c copy -tag:v hvc1 demo.mov
 ```
 
-A computer sends few pictures while nothing moves, and the file has a keyframe only once a minute.
+A computer sends few pictures while nothing moves, and the file has a keyframe only about every five seconds, or ten through a JetKVM.
 If the editor stutters or the sound drifts away there, turn it into an even 60 pictures a second:
 
 ```sh

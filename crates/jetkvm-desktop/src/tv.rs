@@ -11,6 +11,7 @@ use jetkvm_desktop_cast::{
 };
 use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::audio::EncodedAudio;
+use jetkvm_desktop_client::discovery::Kind;
 use jetkvm_desktop_client::session::{EncodedFrame, Tap, VideoCodec};
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -293,11 +294,12 @@ impl Outlet {
         }
     }
 
-    /// Hands over a picture, which `follows` on one that the same session handed over before.
-    fn video(&self, unit: &EncodedFrame, contiguous: bool, follows: bool) {
+    /// Hands over a picture of a session with a `kind` of machine, which `follows` on one that the same session
+    /// handed over before.
+    fn video(&self, unit: &EncodedFrame, kind: Kind, contiguous: bool, follows: bool) {
         let contiguous = contiguous && follows;
         if let Some(recording) = &self.recording {
-            recording.picture(unit, contiguous, follows);
+            recording.picture(unit, kind, contiguous, follows);
         }
         if let Some(feed) = self.feed.get() {
             feed.picture(Picture {
@@ -359,10 +361,10 @@ impl SessionTap {
 }
 
 impl Tap for SessionTap {
-    fn video(&self, unit: &EncodedFrame, contiguous: bool) {
+    fn video(&self, unit: &EncodedFrame, kind: Kind, contiguous: bool) {
         if self.in_use.load(Ordering::Relaxed) {
             let follows = self.video_started.swap(true, Ordering::Relaxed);
-            self.outlet.video(unit, contiguous, follows);
+            self.outlet.video(unit, kind, contiguous, follows);
         }
     }
 
