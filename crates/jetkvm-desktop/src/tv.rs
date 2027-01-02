@@ -333,8 +333,7 @@ impl Outlet {
 #[derive(Debug)]
 pub struct SessionTap {
     outlet: Arc<Outlet>,
-    /// What the session is with, while it is the one in use.
-    in_use: Mutex<Option<Kind>>,
+    in_use: AtomicBool,
     /// Whether this session has handed over a picture already.
     video_started: AtomicBool,
     /// Whether it has handed over sound already.
@@ -345,20 +344,14 @@ impl SessionTap {
     pub fn new(outlet: Arc<Outlet>) -> Self {
         Self {
             outlet,
-            in_use: Mutex::new(None),
+            in_use: AtomicBool::new(false),
             video_started: AtomicBool::new(false),
             audio_started: AtomicBool::new(false),
         }
     }
 
-    /// Hands the media on from now on, as those of the session in use, which is with this `kind` of machine.
-    pub fn begin(&self, kind: Kind) {
-        *self.in_use.lock() = Some(kind);
-    }
-
-    /// Hands on nothing more.
-    pub fn end(&self) {
-        *self.in_use.lock() = None;
+    pub fn set_in_use(&self, in_use: bool) {
+        self.in_use.store(in_use, Ordering::Relaxed);
     }
 
     /// Whether a TV plays the stream, or is about to.
@@ -368,16 +361,15 @@ impl SessionTap {
 }
 
 impl Tap for SessionTap {
-    fn video(&self, unit: &EncodedFrame, contiguous: bool) {
-        let in_use = *self.in_use.lock();
-        if let Some(kind) = in_use {
+    fn video(&self, unit: &EncodedFrame, kind: Kind, contiguous: bool) {
+        if self.in_use.load(Ordering::Relaxed) {
             let follows = self.video_started.swap(true, Ordering::Relaxed);
             self.outlet.video(unit, kind, contiguous, follows);
         }
     }
 
     fn audio(&self, packet: &EncodedAudio) {
-        if self.in_use.lock().is_some() {
+        if self.in_use.load(Ordering::Relaxed) {
             let follows = self.audio_started.swap(true, Ordering::Relaxed);
             self.outlet.audio(packet, follows);
         }
