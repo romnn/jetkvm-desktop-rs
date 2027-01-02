@@ -34,10 +34,21 @@ pub enum PasteShortcut {
     ShiftInsert,
 }
 
+/// A key press that pastes on the target, as far as this keyboard tells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PastePress {
+    pub key: KeyUsage,
+    pub shortcut: PasteShortcut,
+    /// Whether the key says so here, rather than only its place.
+    pub is_certain: bool,
+}
+
 /// A physical V can type another letter, and keypad zero can mean Insert.
 #[derive(Debug, Clone, Copy)]
 enum PasteKey {
     V,
+    /// The place of V on a layout whose alphabet has none, such as Cyrillic or Greek.
+    PlaceOfV,
     Insert,
 }
 
@@ -48,6 +59,14 @@ impl PasteKey {
                 Some(Self::Insert)
             }
             (_, Key::Character("v" | "V")) => Some(Self::V),
+            // Programs go by the place of the key with such an alphabet.
+            // A Latin layout can have its V elsewhere, as Dvorak does, and the Latin letters end before Greek.
+            (KeyCode::KeyV, Key::Character(typed))
+                if typed
+                    .starts_with(|letter: char| letter >= '\u{370}' && letter.is_alphabetic()) =>
+            {
+                Some(Self::PlaceOfV)
+            }
             _ => None,
         }
     }
@@ -259,11 +278,7 @@ impl Keys {
     }
 
     /// Only the outgoing press can authorize a paste, after any waiting modifiers went down.
-    pub fn paste(
-        &self,
-        stroke: Stroke,
-        report: &ClientMessage,
-    ) -> Option<(KeyUsage, PasteShortcut)> {
+    pub fn paste(&self, stroke: Stroke, report: &ClientMessage) -> Option<PastePress> {
         let paste = stroke.paste?;
         let ClientMessage::Keypress { key, pressed: true } = *report else {
             return None;
@@ -281,13 +296,18 @@ impl Keys {
         let shift = holds(0xE1, 0xE5);
         let alt = holds(0xE2, 0xE6);
         let command = holds(0xE3, 0xE7);
-        let shortcut = match (paste, control, shift, alt, command) {
-            (PasteKey::V, true, false, false, false) => PasteShortcut::ControlV,
-            (PasteKey::V, false, false, false, true) => PasteShortcut::CommandV,
-            (PasteKey::Insert, false, true, false, false) => PasteShortcut::ShiftInsert,
+        let v = matches!(paste, PasteKey::V | PasteKey::PlaceOfV);
+        let shortcut = match (v, control, shift, alt, command) {
+            (true, true, false, false, false) => PasteShortcut::ControlV,
+            (true, false, false, false, true) => PasteShortcut::CommandV,
+            (false, false, true, false, false) => PasteShortcut::ShiftInsert,
             _ => return None,
         };
-        Some((key, shortcut))
+        Some(PastePress {
+            key,
+            shortcut,
+            is_certain: !matches!(paste, PasteKey::PlaceOfV),
+        })
     }
 
     /// Takes Ctrl+Escape until release and releases any Control keys sent to the target.
@@ -1488,7 +1508,11 @@ pub(crate) mod tests {
         expect_that!(keys.paste(v, &reports[0]), none());
         expect_that!(
             keys.paste(v, &reports[1]),
-            some(eq((keymap::usage(KeyV).unwrap(), shortcut)))
+            some(eq(PastePress {
+                key: keymap::usage(KeyV).unwrap(),
+                shortcut,
+                is_certain: true,
+            }))
         );
         let up = Stroke {
             state: Released,
@@ -1516,7 +1540,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Extra modifiers, a different letter at the V position and a keypad digit grant no permission.
+    /// Extra modifiers, what a Latin layout has at the V position and a keypad digit are no paste.
     #[gtest]
     fn the_shortcuts_that_paste_are_known() {
         use ElementState::Pressed;
@@ -1538,7 +1562,10 @@ pub(crate) mod tests {
             (ShiftRight, Insert, insert.clone(), Some(ShiftInsert)),
             (ShiftLeft, Numpad0, insert, Some(ShiftInsert)),
             (ControlLeft, Period, text("v"), Some(control)),
-            (ControlLeft, KeyV, text("м"), None),
+            // Dvorak, Bépo and Bone have their V elsewhere.
+            (ControlLeft, KeyV, text("k"), None),
+            (ControlLeft, KeyV, text("."), None),
+            (ControlLeft, KeyV, text("ä"), None),
             (ShiftRight, Numpad0, text("0"), None),
             (ShiftLeft, KeyV, text("V"), None),
             (ControlLeft, KeyC, text("c"), None),
@@ -1554,10 +1581,28 @@ pub(crate) mod tests {
             deliver(&mut keys, stroke(held, Pressed), &[]);
             let reports = deliver(&mut keys, event, &[]);
             let paste = reports.iter().find_map(|report| keys.paste(event, report));
-            let expected = expected.map(|shortcut| (keymap::usage(code).unwrap(), shortcut));
+            let expected = expected.map(|shortcut| PastePress {
+                key: keymap::usage(code).unwrap(),
+                shortcut,
+                is_certain: true,
+            });
             expect_that!(paste, eq(expected), "{held:?} {code:?}");
             keys.leave();
             expect_that!(keys.paste(event, &press), none());
+        }
+        // Cyrillic and Greek have no V, so only its place tells.
+        for letter in ["м", "ω"] {
+            let mut keys = Keys::default();
+            deliver(&mut keys, stroke(ControlLeft, Pressed), &[]);
+            let event = typed(KeyV, &text(letter));
+            let reports = deliver(&mut keys, event, &[]);
+            let paste = reports.iter().find_map(|report| keys.paste(event, report));
+            let place = PastePress {
+                key: keymap::usage(KeyV).unwrap(),
+                shortcut: control,
+                is_certain: false,
+            };
+            expect_that!(paste, some(eq(place)), "{letter}");
         }
         let v = typed(KeyV, &text("v"));
         let alt_gr = Stroke {

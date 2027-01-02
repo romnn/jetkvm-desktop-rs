@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use winit::event::{DropEntry, DropEvent};
 
 use crate::clipboard::{Held, Questions, Share, Snapshot, System, Unsent};
-use crate::input::PasteShortcut;
+use crate::input::{PastePress, PasteShortcut};
 use crate::notices::Message;
 use crate::tasks::Tasks;
 use crate::{UserEvent, WindowProxy};
@@ -351,7 +351,7 @@ impl PasteRequest {
         local: &Share<S>,
         usage: &watch::Sender<Usage<T>>,
         pastes: &mpsc::Sender<Self>,
-        shortcut: PasteShortcut,
+        press: PastePress,
     ) -> impl Future<Output = PasteResult> + use<T, S> {
         let deadline = tokio::time::Instant::now() + PASTE_PATIENCE;
         let (answer, response) = oneshot::channel();
@@ -362,8 +362,8 @@ impl PasteRequest {
             slot.send(Self {
                 generation: usage.borrow().generation,
                 questions,
-                shortcut,
-                copy: local.capture(local.count(), deadline),
+                shortcut: press.shortcut,
+                copy: local.capture(local.count(), deadline, press.is_certain),
                 deadline,
                 answer,
             });
@@ -440,17 +440,19 @@ impl ClipboardSync {
     }
 
     /// A known absence of sharing leaves the target's own shortcuts alone.
-    pub fn paste(&self, key: KeyUsage, shortcut: PasteShortcut, tasks: &mut Tasks) -> bool {
+    pub fn paste(&self, press: PastePress, tasks: &mut Tasks) -> bool {
         let paste = match &*self.usage.borrow() {
             Usage {
                 focused: true,
                 target: Some(session),
                 allows,
                 ..
-            } if allows.is_none_or(|allows| shortcut.shares(allows)) => session.paste(key),
+            } if allows.is_none_or(|allows| press.shortcut.shares(allows)) => {
+                session.paste(press.key)
+            }
             _ => return false,
         };
-        let answer = PasteRequest::request(&self.local, &self.usage, &self.pastes, shortcut);
+        let answer = PasteRequest::request(&self.local, &self.usage, &self.pastes, press);
         let window = self.window.clone();
         tasks.spawn(async move {
             match answer.await {
@@ -1975,7 +1977,20 @@ mod tests {
         }
 
         fn press(&self, shortcut: PasteShortcut) -> impl Future<Output = PasteResult> + use<> {
-            PasteRequest::request(&self.share, &self.usage, &self.pastes, shortcut)
+            self.press_with(shortcut, true)
+        }
+
+        fn press_with(
+            &self,
+            shortcut: PasteShortcut,
+            is_certain: bool,
+        ) -> impl Future<Output = PasteResult> + use<> {
+            let press = PastePress {
+                key: KeyUsage(0x19),
+                shortcut,
+                is_certain,
+            };
+            PasteRequest::request(&self.share, &self.usage, &self.pastes, press)
         }
 
         /// Pastes on the target, and returns what the viewer says if that is left out.
@@ -3330,7 +3345,7 @@ mod tests {
         let _slow = shared.local.slow.lock().await;
         shared.set(true, true).await;
         let deadline = tokio::time::Instant::now() + PASTE_PATIENCE;
-        let mut copy = shared.share.capture(shared.share.count(), deadline);
+        let mut copy = shared.share.capture(shared.share.count(), deadline, true);
         shared.settle().await;
         tokio::time::advance(PASTE_PATIENCE).await;
         shared.settle().await;
@@ -3475,6 +3490,35 @@ mod tests {
             assert_that!(shared.press(paste).await.is_ok(), eq(true));
             shared.assert("secret", "secret");
         }
+    }
+
+    /// The place of a key is enough to wait for a copy, and never to send a password.
+    #[tokio::test(start_paused = true)]
+    async fn the_place_of_v_sends_a_text_but_no_password() {
+        let shared = Shared::new("here", "there").switch("there", true);
+        shared.set(true, true).await;
+        shared.local.copy("text");
+        let press = |is_certain| shared.press_with(PasteShortcut::ControlV, is_certain);
+        assert_that!(press(false).await.is_ok(), eq(true));
+        shared.assert("text", "text");
+
+        shared.local.copy_password("secret");
+        assert_that!(
+            press(false).await.err(),
+            some(eq(&Message::NOT_PASTED_PASSWORD))
+        );
+        shared.assert("secret", "text");
+
+        shared.local.copy_password("secret");
+        assert_that!(press(true).await.is_ok(), eq(true));
+        shared.assert("secret", "secret");
+
+        // Such a press leaves the note alone that a password from before the switch stays here.
+        let shared = shared.switch("third", true);
+        shared.set(true, true).await;
+        let answer = shared.press_with(PasteShortcut::ControlV, false).await;
+        assert_that!(answer.err(), some(eq(&Message::NOT_PASTED_PRIVATE)));
+        shared.assert("secret", "third");
     }
 
     #[tokio::test(start_paused = true)]
