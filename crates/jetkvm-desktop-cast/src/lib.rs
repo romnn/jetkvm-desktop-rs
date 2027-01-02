@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use jetkvm_desktop_cast_calibration::SoundLag;
+
+use tokio::sync::{mpsc, watch};
 
 use crate::claim::Claim;
 use crate::pictures::Pictures;
@@ -86,8 +88,6 @@ pub struct Sound {
     pub samples: Vec<f32>,
     /// How many there are per second: 8000, 12000, 16000, 24000 or 48000.
     pub rate: u32,
-    /// When its packet arrived.
-    pub received: Instant,
 }
 
 /// A TV's question for the PIN it shows, by its number among all there ever were, so that none is
@@ -157,6 +157,25 @@ pub struct Playing {
     /// Whether it plays H.264 only and was fed something else, which has to change until it is
     /// done.
     pub needs_h264: bool,
+    /// Whether it plays the sound, which a TV may not take, and goes on with through a gap in the pictures.
+    pub has_sound: bool,
+    /// Whether it plays the [`Show::Test`] in the place of the stream.
+    pub is_test: bool,
+}
+
+/// What a TV is to play.
+#[derive(Debug, Clone)]
+pub enum Show {
+    /// The stream from the feed.
+    Stream {
+        /// How far the TV puts its sound behind its picture, which the times make up for.
+        sound_lag: SoundLag,
+    },
+    /// The test that says how far that is.
+    Test {
+        /// How much sooner than its flash each beep is sent, which may change while it plays.
+        sound_lag: watch::Receiver<SoundLag>,
+    },
 }
 
 /// How far a TV is that is to play the stream.
@@ -255,7 +274,7 @@ pub struct Options {
 enum Command {
     Look(bool),
     EnterPin { request: PinRequest, pin: String },
-    Play(Tv),
+    Play { tv: Tv, show: Show },
     Stop,
     ForgetTvs,
 }
@@ -406,9 +425,9 @@ impl Cast {
         self.send(Command::EnterPin { request, pin });
     }
 
-    /// Plays the stream on this TV of [`Status::found`], in place of any other.
-    pub fn play(&self, tv: Tv) {
-        self.send(Command::Play(tv));
+    /// Plays the `show` on this TV of [`Status::found`], in place of any other.
+    pub fn play(&self, tv: Tv, show: Show) {
+        self.send(Command::Play { tv, show });
     }
 
     /// Ends the stream, on whichever TV it plays.
@@ -464,7 +483,6 @@ mod tests {
         let silence = |(), _, _| Sound {
             samples: Vec::new(),
             rate: 48_000,
-            received: Instant::now(),
         };
         let (busy, is_busy) = std::sync::mpsc::channel();
         let (let_go, held) = std::sync::mpsc::channel();
@@ -504,7 +522,6 @@ mod tests {
         let silence = |(), _, _| Sound {
             samples: Vec::new(),
             rate: 48_000,
-            received: Instant::now(),
         };
         let (told, events) = std::sync::mpsc::channel();
         let tell = move |event| {

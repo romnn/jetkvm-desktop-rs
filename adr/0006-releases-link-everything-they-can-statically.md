@@ -38,7 +38,9 @@ They link FFmpeg statically, built by `scripts/build-ffmpeg.sh` from pinned, che
 `FFMPEG_DIR` names the prefix for `ffmpeg-sys-next`, and the `static-ffmpeg` feature of `jetkvm-desktop-video` makes it link that prefix statically.
 Development builds and CI link the system's FFmpeg without the feature, so building from source needs only the distribution's development packages.
 
-macOS and Windows link no FFmpeg (ADR 3).
+macOS decodes without FFmpeg (ADR 3), and links it only to read the videos of
+[ADR 93](0093-the-sound-of-a-tv-matches-its-picture-by-one-number.md).
+Windows links the one of [ADR 20](0020-windows-decodes-through-the-same-ffmpeg.md).
 
 Every archive carries the LGPL text and a notice, and every release attaches the FFmpeg source it was built from.
 

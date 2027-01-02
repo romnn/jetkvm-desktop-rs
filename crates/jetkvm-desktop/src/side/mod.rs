@@ -19,6 +19,7 @@ mod power;
 pub mod preview;
 mod settings;
 pub mod snapshot;
+mod sound_calibration;
 pub mod theme;
 mod tvs;
 pub mod view;

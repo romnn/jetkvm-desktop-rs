@@ -24,22 +24,35 @@ fn main() -> eyre::Result<()> {
     println!("cargo::rerun-if-changed=build-ffmpeg.sh");
     println!("cargo::rerun-if-changed=wrapper.h");
     println!("cargo::rerun-if-env-changed={CACHE}");
-    // FFmpeg is a dependency on Linux and Windows alone; elsewhere the crate is empty.
+    // A Mac needs FFmpeg for the videos alone; on other systems the crate is empty.
     let os = env::var("CARGO_CFG_TARGET_OS")?;
-    if os != "linux" && os != "windows" {
+    let is_mac = os == "macos" && cfg!(feature = "calibration");
+    if os != "linux" && os != "windows" && !is_mac {
         return Ok(());
     }
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let out = PathBuf::from(env::var("OUT_DIR")?);
+    // Asked for its version, zig leaves an empty `a.o` in the current directory, which is the source.
+    env::set_current_dir(&out)?;
     let target = env::var("TARGET")?;
     let recipe = manifest.join("build-ffmpeg.sh");
+    let reads = if cfg!(feature = "calibration") {
+        "calibration"
+    } else {
+        "streams"
+    };
 
     // The C tools Cargo uses, which honor `CC_<target>` and its kin: the system's for a build
     // on this machine, cargo-zigbuild's zig for a release.
     // Without the flags `cc` adds for the profile, so debug and release share one FFmpeg.
     let mut build = cc::Build::new();
-    build.no_default_flags(true);
+    if is_mac {
+        // They name the processor and the oldest macOS, which Apple's compiler does not know by itself.
+        build.opt_level(2).debug(false);
+    } else {
+        build.no_default_flags(true);
+    }
     let compiler = command_line(&build.get_compiler().to_command());
     let archiver = command_line(&build.get_archiver());
     let ranlib = command_line(&build.get_ranlib());
@@ -55,6 +68,7 @@ fn main() -> eyre::Result<()> {
     fs::read(&recipe)?.hash(&mut hasher);
     target.hash(&mut hasher);
     compiler.hash(&mut hasher);
+    reads.hash(&mut hasher);
     let key = format!("{:016x}", hasher.finish());
     let cache = env::var_os(CACHE).map_or_else(|| out.join("ffmpeg"), PathBuf::from);
     let prefix = cache.join(&target).join(key);
@@ -65,6 +79,7 @@ fn main() -> eyre::Result<()> {
             .arg(&os)
             .arg(env::var("CARGO_CFG_TARGET_ARCH")?)
             .arg(shell_path(&prefix))
+            .arg(reads)
             .env("CC", &compiler)
             .env("AR", &archiver)
             .env("RANLIB", &ranlib)
@@ -87,12 +102,21 @@ fn main() -> eyre::Result<()> {
         "cargo::rustc-link-search=native={}",
         prefix.join("lib").display()
     );
+    if cfg!(feature = "calibration") {
+        // In front of the two that they call into.
+        println!("cargo::rustc-link-lib=static=avformat");
+        println!("cargo::rustc-link-lib=static=swscale");
+        println!("cargo::rustc-link-lib=static=swresample");
+    }
     println!("cargo::rustc-link-lib=static=avcodec");
     println!("cargo::rustc-link-lib=static=avutil");
+    if cfg!(feature = "calibration") {
+        println!("cargo::rustc-link-lib=static=dav1d");
+    }
     if os == "linux" {
         // The stubs come after FFmpeg, whose calls into libva they resolve.
         println!("cargo::rustc-link-lib=static=va_stubs");
-    } else {
+    } else if os == "windows" {
         // FFmpeg's random seed comes from bcrypt; its other Windows calls are kernel32's, which
         // every Windows binary links.
         println!("cargo::rustc-link-lib=bcrypt");
@@ -139,6 +163,11 @@ fn generate_bindings(manifest: &Path, prefix: &Path, out: &Path, os: &str) -> ey
             "--target={}-w64-mingw32",
             env::var("CARGO_CFG_TARGET_ARCH")?
         ));
+    }
+    if cfg!(feature = "calibration") {
+        builder = builder
+            .clang_arg("-DCALIBRATION")
+            .allowlist_item("avformat_.*|sws_.*|swr_.*");
     }
     builder
         .header(manifest.join("wrapper.h").display().to_string())

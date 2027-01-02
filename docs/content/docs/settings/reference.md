@@ -18,6 +18,7 @@ What the viewer writes itself, such as its key, is in [a folder of its own]({{< 
 |---|---|---|
 | `scaling` | `"bilinear"` | [how the picture is fitted to the window]({{< ref "/docs/settings/picture.md#scaling" >}}) |
 | `audio` | `true` | `false` starts muted and you can unmute in the side window |
+| `mute-this-computer-on-tv` | `true` | keeps this computer silent [while a TV plays]({{< ref "/docs/use/tv.md" >}}), and `false` plays the sound on both |
 | `allow-sound` | `true` | `false` keeps the viewer from requesting sound, opening an output or sending sound to a TV |
 | `allow-microphone` | `true` | `false` keeps the viewer from offering your microphone, asking permission to record or opening the microphone |
 | `always-on-top` | `false` | keeps the side window on top, but not under Wayland, and not over a picture in full screen |
@@ -57,6 +58,17 @@ bitrate = 2.5 # Mbit/s
 
 [connections.office.video.jetkvm]
 bitrate = 5 # Mbit/s, with the global frame rate
+```
+
+A TV that plays the stream [without an app]({{< ref "/docs/use/tv.md#without-an-app-on-the-tv" >}}) has a table with its name from the list:
+
+| Key | Default | What it does |
+|---|---|---|
+| `sound-lag` | `0` | how many milliseconds [the TV plays the sound after the picture]({{< ref "/docs/use/tv.md#sound-that-does-not-match-the-picture" >}}), from `-500` to `500`, which the viewer makes up for |
+
+```toml {title="~/.config/jetkvm-desktop/config.toml"}
+[tvs."Living Room"]
+sound-lag = 370 # milliseconds
 ```
 
 A connection, `[connections.NAME]`, also has:
@@ -110,6 +122,7 @@ These do one thing and end:
 - `jetkvm-desktop --version` prints the version.
 - `jetkvm-desktop --print-key` prints [the public key]({{< ref "/docs/direct/who-can-connect.md#keys-and-files" >}}) of the viewer.
 - `jetkvm-desktop --set-password` and `--remove-password` set and remove [the password of the viewer itself]({{< ref "/docs/direct/who-can-connect.md#a-password-for-the-viewer-itself" >}}).
+- `jetkvm-desktop measure-tv <VIDEO>` says from a video of a TV [how late its sound is]({{< ref "/docs/use/tv.md#measure-it-with-a-phone" >}}).
 - `jetkvm-desktop machine --help` has the commands for [pairing]({{< ref "/docs/direct/who-can-connect.md#pair-a-viewer" >}}), [power]({{< ref "/docs/jetkvm/power.md#from-a-terminal-or-a-script" >}}) and [a shell]({{< ref "/docs/use/terminal.md" >}}).
 
 ## Encryption

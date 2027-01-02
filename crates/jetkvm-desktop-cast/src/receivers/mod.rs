@@ -8,6 +8,7 @@
 
 mod attempt;
 mod pairings;
+mod times;
 
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -15,6 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use jetkvm_desktop_cast_calibration::SoundLag;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, timeout};
@@ -26,7 +28,7 @@ use crate::receivers::attempt::Attempt;
 use crate::refresh::Refresh;
 use crate::report::Report;
 use crate::sounds::Sounds;
-use crate::{FAREWELL, Failure, Tv, TvError};
+use crate::{FAREWELL, Failure, Show, Tv, TvError};
 
 pub(crate) use pairings::Pairings;
 
@@ -53,12 +55,14 @@ const CAST_RATE: u32 = 48_000;
 /// A TV that was found, and how to play on it.
 #[derive(Debug, Clone)]
 pub(crate) struct Receiver {
-    tv: Tv,
+    pub(crate) tv: Tv,
     /// What names it to tvpipe as the one to play on.
     target: String,
     /// The rate of the sound it takes.
     rate: u32,
     delay: Duration,
+    /// What it is to play.
+    pub(crate) show: Show,
     /// Whether it wants a PIN before anything else: it shows one, and is not paired.
     wants_pin: bool,
 }
@@ -82,6 +86,9 @@ impl Receiver {
                 target: format!("cast:{address}"),
                 rate: CAST_RATE,
                 delay: DELAY,
+                show: Show::Stream {
+                    sound_lag: SoundLag::default(),
+                },
                 wants_pin: false,
             });
         }
@@ -98,6 +105,9 @@ impl Receiver {
             },
             rate: AIRPLAY_RATE,
             delay: if is_apple_tv { APPLE_TV_DELAY } else { DELAY },
+            show: Show::Stream {
+                sound_lag: SoundLag::default(),
+            },
             wants_pin: airplay.pin && airplay.paired != Some(true),
         })
     }
@@ -177,6 +187,9 @@ impl Found {
                 target: format!("airplay:{name}"),
                 rate: AIRPLAY_RATE,
                 delay: DELAY,
+                show: Show::Stream {
+                    sound_lag: SoundLag::default(),
+                },
                 wants_pin: false,
             },
         });
@@ -203,6 +216,14 @@ fn options(pairings: &Arc<Pairings>) -> tvpipe::Options {
         .reconnect(Duration::ZERO)
 }
 
+/// How what ran beside the thread ended, unless it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Done,
+    /// A stream got pictures of another format than it began with, which need a new one.
+    NewFormat,
+}
+
 /// What plays the stream on the TVs that were found.
 pub(crate) struct Receivers {
     pairings: Arc<Pairings>,
@@ -210,7 +231,7 @@ pub(crate) struct Receivers {
     /// The pairing, or the end of a stream, that runs beside this thread.
     ///
     /// The next one waits for it, so that no two write the pairings or are on the TV at once.
-    work: Option<JoinHandle<Result<(), TvError>>>,
+    work: Option<JoinHandle<Result<Ended, TvError>>>,
 }
 
 impl Receivers {
@@ -233,7 +254,7 @@ impl Receivers {
         pictures: &mut Pictures,
         sounds: &mut Sounds<P>,
     ) -> Option<Order> {
-        report.connect(&receiver.tv);
+        report.connect(&receiver.tv, matches!(receiver.show, Show::Test { .. }));
         let mut attempt = Attempt {
             receivers: self,
             receiver: &receiver,
@@ -266,20 +287,24 @@ impl Receivers {
         if let Some(stream) = self.stream.take() {
             self.work = Some(spawn_blocking(move || {
                 let played = stream.started().is_some();
-                let ended = stream.stop();
-                ended.map(|_| ()).map_err(|err| match err.kind() {
+                let Err(err) = stream.stop() else {
+                    return Ok(Ended::Done);
+                };
+                match err.kind() {
+                    // Before it plays, this is about what the TV takes.
+                    ErrorKind::Unsupported if played => Ok(Ended::NewFormat),
                     // tvpipe ends with this whichever way it lost a TV that played.
-                    ErrorKind::Protocol if played => TvError::Gone,
-                    _ => TvError::new(&err),
-                })
+                    ErrorKind::Protocol if played => Err(TvError::Gone),
+                    _ => Err(TvError::new(&err)),
+                }
             }));
         }
     }
 
     /// Waits until nothing runs beside this thread any more, and returns how it ended.
-    async fn finish_work(&mut self) -> Result<(), TvError> {
+    async fn finish_work(&mut self) -> Result<Ended, TvError> {
         let Some(work) = &mut self.work else {
-            return Ok(());
+            return Ok(Ended::Done);
         };
         let ended = work.await;
         self.work = None;

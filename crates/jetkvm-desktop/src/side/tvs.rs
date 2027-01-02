@@ -4,7 +4,9 @@ use egui::{Align2, Id, Popup, PopupCloseBehavior, Rect, RectAlign, Ui, vec2};
 use jetkvm_desktop_cast::{Failure, PinRequest, Playing, Stage, Status, Tv};
 
 use super::TVS;
-use super::snapshot::{Action, Snapshot};
+use super::settings::switch;
+use super::snapshot::{Action, Setting, Snapshot};
+use super::sound_calibration;
 use super::theme::{self, Face, Palette};
 use super::view::{
     TEXT, button, floating, heading, input, link, note, read, rows, write, write_short,
@@ -134,7 +136,31 @@ fn panel(ui: &mut Ui, snapshot: &Snapshot, palette: &Palette, actions: &mut Vec<
     egui::ScrollArea::vertical()
         .max_height(room - 40.0)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| list(ui, lines, palette, actions));
+        .show(ui, |ui| {
+            list(ui, lines, palette, actions);
+            ui.add_space(8.0);
+            for row in rows(ui, 1, palette) {
+                const MUTE: &str = "Mute this computer";
+                name(ui, row, MUTE, palette);
+                let change = Action::Change(Setting::MuteOnTv(!snapshot.mute_on_tv));
+                let id = Id::unique(MUTE);
+                actions.extend(switch(
+                    ui,
+                    row,
+                    id,
+                    MUTE,
+                    snapshot.mute_on_tv,
+                    Some(change),
+                    palette,
+                ));
+            }
+            // One that came with the Moonlight app is not among those that were found, and has no test.
+            if let Some(playing) = snapshot.tv.playing()
+                && (playing.is_test || snapshot.tv.finds(&playing.tv))
+            {
+                sound_calibration::show(ui, playing, snapshot, palette, actions);
+            }
+        });
     ui.add_space(16.0);
 }
 
@@ -218,6 +244,7 @@ fn hint(status: &Status, failure: Option<&Failure>) -> Option<String> {
         tv,
         stage,
         needs_h264,
+        ..
     }) = &status.playing
     {
         let name = &tv.name;

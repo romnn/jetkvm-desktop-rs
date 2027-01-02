@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use jetkvm_desktop_cast::{Failure, PinRequest, Tv};
+use jetkvm_desktop_cast_calibration::SoundLag;
 use jetkvm_desktop_client::address::DeviceAddress;
 use jetkvm_desktop_client::display::GuestDisplay;
 use jetkvm_desktop_client::guest::VideoRate;
@@ -17,7 +18,7 @@ use super::history::History;
 use super::path::{Cable, Jetkvm, Path};
 use crate::audio::controls;
 use crate::computers::{Computers, Go};
-use crate::config::VideoChoices;
+use crate::config::{TvSoundLag, VideoChoices};
 use crate::connection::{Setback, Status, Why};
 use crate::guest::{Services, Transfer};
 use crate::machine::{Controls, Offer, QuestionId};
@@ -97,6 +98,12 @@ pub struct Snapshot {
     /// Whether the manual "Hold the mouse" switch is on, or `None` when relative mouse is unavailable.
     pub hold_mouse: Option<bool>,
     pub tv: tv::State,
+    /// How much sooner than its flash the test of the TV sends each beep.
+    pub beep: SoundLag,
+    /// What the settings say of the TV that plays, if one does.
+    pub sound_lag: Option<SoundLag>,
+    /// Whether this computer is silent while a TV plays the stream.
+    pub mute_on_tv: bool,
     /// Why the TV that was to play last does not.
     pub tv_failure: Option<Failure>,
     /// Why the TVs the user wanted to forget are still paired, if they are.
@@ -185,6 +192,9 @@ pub enum Setting {
     MenuBarIcon(bool),
     SendAllKeys(bool),
     AlwaysOnTop(bool),
+    /// Whether this computer is silent while a TV plays the stream.
+    MuteOnTv(bool),
+    SoundLag(TvSoundLag),
     OpenAtLaunch(bool),
     SoftwareDecoding(bool),
     Address(DeviceAddress),
@@ -222,6 +232,10 @@ pub enum Action {
     },
     /// Plays the stream on a TV that was found.
     PlayOnTv(Tv),
+    /// Plays the test on a TV, in the place of the stream.
+    TestTv(Tv),
+    /// Has the test send its beeps that much sooner than their flashes.
+    MoveBeep(SoundLag),
     /// Ends the stream on the TV.
     StopTv,
     ForgetTvs,

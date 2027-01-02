@@ -200,6 +200,12 @@ struct Options {
 #[derive(Debug, clap::Subcommand)]
 enum Command {
     Machine(MachineOptions),
+    /// Says from a video of a TV, made while it played the sound calibration, how late its sound is.
+    #[cfg(feature = "calibration")]
+    MeasureTv {
+        /// The video, as the phone made it.
+        video: PathBuf,
+    },
 }
 
 /// Hands a window what other threads tell it, for as long as it is there.
@@ -374,6 +380,27 @@ fn run(options: &Options) -> eyre::Result<()> {
     dispatch(options, Folder::of_user()?, terminal_password::prompt())
 }
 
+/// Prints what the `video` of a TV says of its sound, and what to do with that.
+#[cfg(feature = "calibration")]
+fn measure_tv(video: &std::path::Path) -> eyre::Result<()> {
+    use color_eyre::eyre::WrapErr as _;
+    use jetkvm_desktop_cast_calibration::measure::{Measured, measure};
+
+    let measured = measure(video).wrap_err_with(|| video.display().to_string())?;
+    let Measured {
+        sound_lag,
+        spread,
+        beeps,
+    } = measured;
+    println!("sound-lag = {sound_lag}");
+    println!();
+    println!("This is from {beeps} beeps, which lie within {spread} ms of each other.");
+    println!(
+        r#"Put the line below [tvs."NAME"] in your settings file, with the name of the TV in the viewer."#
+    );
+    Ok(())
+}
+
 /// Whether this comes from none of the [`SECRETIVE`], whatever `RUST_LOG` says.
 fn is_loggable(metadata: &tracing::Metadata<'_>) -> bool {
     let target = metadata.target();
@@ -390,6 +417,10 @@ fn dispatch(options: &Options, folder: Folder, prompt: Option<Prompt<'_>>) -> ey
         println!("{}", terminal_password::remove(&folder, prompt)?);
         return Ok(());
     }
+    #[cfg(feature = "calibration")]
+    if let Some(Command::MeasureTv { video }) = &options.command {
+        return measure_tv(video);
+    }
     let key = Key::find(folder)?;
     if options.print_key {
         let unlocked = terminal_password::open(key, prompt)?;
@@ -402,6 +433,9 @@ fn dispatch(options: &Options, folder: Folder, prompt: Option<Prompt<'_>>) -> ey
         .enable_all()
         .build()?;
     let result = match &options.command {
+        // It was done before this.
+        #[cfg(feature = "calibration")]
+        Some(Command::MeasureTv { .. }) => Ok(()),
         Some(Command::Machine(machine)) => {
             let config = options.config(terminal_password::open(key, prompt)?)?;
             machine::command::run(machine, &config, &runtime)
@@ -488,6 +522,7 @@ impl Options {
             full_screen_bars,
             menu_bar_icon: _,
             audio,
+            mute_this_computer_on_tv,
             allow_sound,
             allow_microphone,
             software_decoding,
@@ -523,6 +558,7 @@ impl Options {
                 tearing: tearing.unwrap_or(true),
             },
             muted: !audio.unwrap_or(true),
+            mute_on_tv: mute_this_computer_on_tv.unwrap_or(true),
             scaling: scaling.unwrap_or_default(),
             full_screen_bars: full_screen_bars.unwrap_or_default(),
             cipher: cipher.unwrap_or_default(),
@@ -618,6 +654,8 @@ pub struct Preferences {
     pub playback: Playback,
     /// Whether the audio starts muted.
     pub muted: bool,
+    /// Whether this computer is silent while a TV plays the stream.
+    pub mute_on_tv: bool,
     /// How the video is scaled, until the user picks another way.
     pub scaling: Scaling,
     /// What to show beside the picture in full screen.
@@ -708,7 +746,7 @@ mod tests {
                 let config = Config::read(Some(path.clone()), data, options.settings())?;
                 let target = match &options.command {
                     Some(Command::Machine(machine)) => config.find(machine.address())?,
-                    None => options.target(&config)?.ok_or_eyre("no target")?,
+                    _ => options.target(&config)?.ok_or_eyre("no target")?,
                 };
                 expect_that!(target.settings.cipher, some(eq(cipher)), "{arguments:?}");
             }

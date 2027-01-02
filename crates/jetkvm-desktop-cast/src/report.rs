@@ -49,12 +49,14 @@ impl<'a> Report<'a> {
         }
     }
 
-    /// Tells that `tv` is about to play the stream.
-    pub(crate) fn connect(&self, tv: &Tv) {
+    /// Tells that `tv` is about to play the stream, or the test in its place.
+    pub(crate) fn connect(&self, tv: &Tv, is_test: bool) {
         let playing = Playing {
             tv: tv.clone(),
             stage: Stage::Connecting,
             needs_h264: false,
+            has_sound: false,
+            is_test,
         };
         self.change(|status| status.playing = Some(playing));
     }

@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
-use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, Sound};
+use jetkvm_desktop_cast::{Cast, Codec, Event, Options, Picture, Show, Sound};
+use jetkvm_desktop_cast_calibration::SoundLag;
 
 /// The start code and header of an access unit delimiter in each codec.
 const H264_DELIMITER: &[u8] = &[0, 0, 0, 1, 9];
@@ -55,7 +56,6 @@ fn main() -> eyre::Result<()> {
             Some(rate) => at_rate(&samples, rate),
             None => samples,
         },
-        received: Instant::now(),
     };
     let (cast, feed) = Cast::start(options, decode, {
         let restart = Arc::clone(&restart);
@@ -95,7 +95,8 @@ fn main() -> eyre::Result<()> {
                         && let Some(tv) = status.found.into_iter().find(|tv| tv.name == *name)
                     {
                         wanted = None;
-                        cast.play(tv);
+                        let sound_lag = SoundLag::default();
+                        cast.play(tv, Show::Stream { sound_lag });
                     }
                 }
             }

@@ -32,6 +32,11 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   A TV that has not answered for 30 seconds leaves the list.
   Moonlight needs fixed ports, which another program may have, or a connection the system happened to
   give one of them; it tries again until they are free, while the TVs that need none play.
+- **This computer is silent while a TV plays the sound,** whichever way.
+  Both are often in one room, and the TV plays the same sound some tenths of a second later.
+  The user can turn that off, with a switch in the list of the TVs or `mute-this-computer-on-tv` in the settings
+  file.
+  Whether the user muted the viewer itself is kept apart, and counts alone again once the TV stops.
 - **One copy of the app has the TVs at a time**, which a file lock settles; another window says so and
   gets them once the first lets go.
   They share the files that say who is paired, so a second one could bring back a TV the first has just
@@ -62,7 +67,24 @@ It was first released in November 2026, after ADR 23 had found no maintained one
   of them, so nothing that was underway brings a TV back.
   When the disk refuses, the panel says so, and nothing makes up for it later: by then another window
   may have paired a TV.
-- **Another size begins another stream**, as tvpipe settles it when a stream starts.
+- **tvpipe alone says when the pictures need another stream**, as another size does: it ends the one
+  that plays, and the next one begins at once.
+  Nothing else compares their format.
+  NVIDIA's encoder states its bitrate in every keyframe, so what only looks like another format comes
+  with every change of the bitrate, and the TV is without a picture for 1.5 seconds while a stream begins.
+- **The times that tvpipe gets stay close to when it gets them**, so that no hiccup on the network adds to the
+  delay for good.
+  tvpipe takes the times of the pictures and the sound for a steady clock, which it moves later for good once
+  anything is more than 100 ms late.
+  Sound that goes back in time can be late for good too, on a TV that only keeps to the order of the samples.
+  So the times stay well within that, with room for what tvpipe itself takes:
+    - **A picture has the time of its arrival**, but never one more than 50 ms before it is handed over.
+    - **The sound follows on the sound before**, by its length, and never goes back.
+      Once it falls more than 20 ms behind, it begins anew, at least 51 ms on, as tvpipe follows no smaller
+      step.
+    - **Sound whose time would be more than 51 ms after it is handed over is left out.**
+      After a hiccup some sound may be missing, instead of all the sound after it being as late as the hiccup
+      was long.
 - **FairPlay is left to those who build from source.**
   Some receivers take a stream only with Apple's FairPlay.
   tvpipe has that as a feature under the LGPL, which our `fairplay` feature passes on.
@@ -72,12 +94,13 @@ It was first released in November 2026, after ADR 23 had found no maintained one
 ## Consequences
 
 - An Apple TV 4K of the third generation with tvOS 27 played 1080p60 through tvpipe without FairPlay,
-  although it announces it.
+  although it announces it, and an LG TV with webOS plays the viewer's stream over AirPlay.
   Google Cast has not been tried on a device yet, only with Chromium's
   [standalone receiver](https://chromium.googlesource.com/openscreen).
 - The delay is larger than with Moonlight: the picture and the sound are scheduled 170 ms ahead on an Apple TV
   and 300 ms ahead on any other TV.
-  Both get the same, and both count from when they arrived, so that neither is put behind the other here.
+  Both get the same, and both count from about when they are handed over: a picture from up to 50 ms before
+  that, and the sound from up to 20 ms before to 51 ms after.
   By itself, tvpipe schedules the picture 100 ms and the sound 170 ms ahead with AirPlay, and both 300 ms on an
   LG TV, which its list of the TVs does not tell from others.
   With 100 ms its authors measured about a quarter of a second from screen to screen.
@@ -90,8 +113,13 @@ It was first released in November 2026, after ADR 23 had found no maintained one
 - Macs are on the list too, as they take AirPlay.
 - tvpipe brings `ring` beside `aws-lc-rs`, each with its own `rustls` provider, and no other new crate.
 - H.265 would need support in tvpipe, which has it for files only.
+- tvpipe can still move its clock when the computer itself holds its threads up for longer than the room left.
+  It would not with a clock that the program sets, which it does not offer.
+- A clock that runs differently on the other computer costs a moment of sound every few minutes.
 
 ## References
 
 - `crates/jetkvm-desktop-cast/src/`: `receivers/`, `playback.rs`, `refresh.rs`, `report.rs` and
   `worker.rs`.
+- tvpipe's clock: `MediaClock::schedule` in `src/media/clock.rs`, and `AUDIO_RESYNC` in
+  `src/media/input.rs`.

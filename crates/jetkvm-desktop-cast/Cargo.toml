@@ -24,6 +24,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 indoc = "2.0.8"
+jetkvm-desktop-cast-calibration.workspace = true
 mdns-sd = "0.22.1"
 opus-rs = "0.1.42"
 parking_lot = "0.13.0"
@@ -35,7 +36,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tracing = "0.1.44"
-tvpipe = { version = "0.4.1", default-features = false, features = ["airplay", "cast"] }
+tvpipe = { version = "0.4.1", default-features = false, features = ["airplay", "cast", "h264"] }
 url = "2.5.9"
 x509-parser = "0.18.1"
 
@@ -47,3 +48,5 @@ color-eyre = "0.6.5"
 googletest = "0.14.4"
 tokio = { version = "1.54.1", features = ["test-util"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# The page for a browser, which takes a stream like a TV does.
+tvpipe = { version = "0.4.1", default-features = false, features = ["player"] }
