@@ -300,7 +300,14 @@ impl<S: System> Share<S> {
     }
 
     /// Pin the copy at the key press and read it independently of outstanding transfers.
-    pub fn capture(&self, count: u64, deadline: Instant) -> oneshot::Receiver<Snapshot> {
+    ///
+    /// A secret is left out unless the press may send one.
+    pub fn capture(
+        &self,
+        count: u64,
+        deadline: Instant,
+        may_send_secret: bool,
+    ) -> oneshot::Receiver<Snapshot> {
         let (send, receive) = oneshot::channel();
         let clipboard = self.clipboard.clone();
         let secrets = self.secrets;
@@ -311,7 +318,10 @@ impl<S: System> Share<S> {
             if send.is_closed() || (clipboard.count)() != count {
                 return;
             }
-            let held = clipboard.read_held(&mut kept, count, secrets).await;
+            let held = match clipboard.read_held(&mut kept, count, secrets).await {
+                Held::Secret(_) if !may_send_secret => Held::Withheld,
+                held => held,
+            };
             if (clipboard.count)() == count {
                 let _ = send.send(Snapshot { count, held });
             }

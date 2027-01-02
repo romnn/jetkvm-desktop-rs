@@ -1933,9 +1933,9 @@ impl App {
         }
         if let Some(session) = self.session.as_ref().filter(|_| takes_input) {
             for report in reports {
-                if let Some((key, shortcut)) = self.keys.paste(stroke, &report)
+                if let Some(press) = self.keys.paste(stroke, &report)
                     && let Some(clipboard) = &self.clipboard
-                    && clipboard.paste(key, shortcut, &mut self.tasks)
+                    && clipboard.paste(press, &mut self.tasks)
                 {
                     continue;
                 }
