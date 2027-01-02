@@ -13,7 +13,6 @@ use fluent_uri::Uri;
 use jetkvm_desktop_client::discovery;
 use jetkvm_desktop_client::download::{self, Copied};
 use jetkvm_desktop_client::guest::{self, ClipboardStatus, FileDropError, Progress, VideoRate};
-use jetkvm_desktop_client::hid::KeyUsage;
 use jetkvm_desktop_client::session::{CallError, Session};
 use jetkvm_desktop_client::state::{GuestClipboard, GuestInput, GuestOs, VideoState};
 use jetkvm_desktop_clipboard::{CopiedText, Error, Kind};
@@ -1632,6 +1631,7 @@ mod tests {
     use super::*;
     use crate::clipboard::{Asked, LocalClipboard};
     use googletest::prelude::*;
+    use jetkvm_desktop_client::hid::KeyUsage;
     use jetkvm_desktop_client::state::{GuestFile, OsServices};
     use jetkvm_desktop_clipboard::Received;
     use parking_lot::Mutex;
