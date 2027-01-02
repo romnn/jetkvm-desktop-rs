@@ -40,6 +40,7 @@ There is one shortcut to paste and no notice for an ordinary copy.
 - The viewer recognizes the shortcut delivered to the target after mapping modifiers, without extra modifiers.
   It goes by the letter that the key makes here.
   Where the alphabet has no V, as with a Cyrillic or Greek layout, it goes by the place of the key, as programs do then.
+  While the viewer captures the keys on Windows, it goes by the name that Windows gives the key, which is V there with such a layout too.
   A Mac target uses Cmd+V and other targets use Ctrl+V.
   Shift+Insert also pastes on Windows and Linux.
   Linux and unknown targets must confirm that a write also sets the primary selection for Shift+Insert.

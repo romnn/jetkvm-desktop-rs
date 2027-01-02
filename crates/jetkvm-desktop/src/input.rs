@@ -60,7 +60,7 @@ impl PasteKey {
             }
             (_, Key::Character("v" | "V")) => Some(Self::V),
             // Programs go by the place of the key with such an alphabet.
-            // A Latin layout can have its V elsewhere, as Dvorak does, and the Latin letters end before Greek.
+            // Only letters from Greek on count, as a Latin layout can have its V elsewhere, as Dvorak does.
             (KeyCode::KeyV, Key::Character(typed))
                 if typed
                     .starts_with(|letter: char| letter >= '\u{370}' && letter.is_alphabetic()) =>

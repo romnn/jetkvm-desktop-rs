@@ -68,7 +68,7 @@ Use the shortcut that pastes on the other computer, without extra modifiers.
 
 The viewer [swaps Command and Control on a Mac]({{< ref "/docs/use/keyboard-and-mouse.md#from-a-mac" >}}).
 With a keyboard layout that has no V, such as Cyrillic or Greek, press the key in its place.
-That sends no [marked password](#what-is-not-shared), so switch to a layout with a V to paste one.
+To paste a [marked password](#what-is-not-shared), switch to a layout with a V before you press it.
 If the other computer does not report its operating system, the viewer assumes the Linux and Windows shortcut for ordinary text.
 In that case, marked passwords stay here even with password sharing enabled.
 
